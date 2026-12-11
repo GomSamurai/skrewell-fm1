@@ -1,0 +1,9 @@
+{
+  "what": "4-track 64-step chaotic groovebox inspired by Reaktor Skrewell. Pairs a 4-voice 8-lever chaotic synth with a 6-voice algorithmic drum kit, acid bass, 3-osc lead, 5-stage FX rack, live drum and synth performance keys, 24 presets, and a fullscreen 240x240 reactive visualizer.",
+  "author": "GoM (T-Brothers)",
+  "kinds": ["groove"],
+  "play": "https://gomsamurai.github.io/skrewell-fm1/web/",
+  "cheat": "https://gomsamurai.github.io/skrewell-fm1/docs/cheatsheet.html",
+  "image": "docs/card.png",
+  "color": "#FF2E54"
+}

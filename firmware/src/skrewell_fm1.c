@@ -1,0 +1,3329 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/* Skrewell-FM1 "GoM x T-Brothers Masterpiece":
+ *   - 4-Track 64-Step Groovebox (Skrewell + 6-Voice Drum Kit + Acid Bass + Chord/Bell Lead)
+ *   - Multi-Subpage Navigation on all 8 FM-1 Section Buttons (29 contextual sub-pages)
+ *   - Single-Strip 240x104 Dirty-Region Split-HUD + 5 AGC Visualizers + 4 UI Themes
+ *   - 3-Act Spectacular "T-BROTHERS x GoM" Boot Intro + 3-Page Hold-HOME Help
+ * Built on Dinghy / Felucca platform for M-VAVE FM-1 (JieLi AC791N). */
+#include <stdint.h>
+
+#define APP_NAME "SKREWELL"
+#define STORE_MAGIC 0x57524B53u /* "SKRW" */
+#define CV_MAX (240u * 104u)
+
+static void app_idle(void);
+static void clock_rt(uint32_t st);
+#define LCD_IDLE app_idle
+#define MIDI_RT_HOOK(st) clock_rt(st)
+#define LCD_MIRROR 1
+#include "platform.c"
+#define SKR_FREESTANDING 1
+
+#include "../../src/skrewell_dsp.c"
+#include "../../src/skrewell_fx.c"
+#include "../../src/skrewell_drums.c"
+#include "../../src/skrewell_synth.c"
+#include "../../src/skrewell_mod.c"
+
+/* ---- Large audio buffers in .pool (278 KiB + 48.75 KiB canvas = 326.75 KiB of 336 KiB) */
+static int16_t skr_comb_pool[SKR_NLEV][SKR_DELAY_LEN] __attribute__((section(".pool")));
+static int16_t skr_stut_pool[2][SKR_FX_STUT_LEN]     __attribute__((section(".pool")));
+static int16_t skr_del_pool[2][SKR_FX_DEL_LEN]       __attribute__((section(".pool")));
+static int16_t skr_rev_pool[SKR_FX_REV_LEN]          __attribute__((section(".pool")));
+static int16_t skr_chorus_pool[2][SKR_FX_CHORUS_LEN] __attribute__((section(".pool")));
+
+static skr_engine_t g_eng;
+static skr_fx_t     g_fx;
+static skr_drums_t  g_drums;
+static skr_synth_t  g_syn;
+static skr_mod_t    g_mod;
+
+/* Masterpiece mix, UI & routing controls */
+static volatile uint16_t skrw_mix_lvl = 720u; /* 0..1023 */
+static uint8_t perf_keys_mode = 0u;           /* 1 = keys 1..12 trigger Live FX directly */
+#define THEME_COUNT 5u
+static uint8_t ui_theme = 0u;                 /* 0..4: CRIMSON, CYBER, AMBER, ICE, MONO */
+static volatile uint8_t cpu_guard_skip_rev;
+static volatile uint8_t cpu_guard_skip_lead;
+static uint8_t cpu_over_rev, cpu_over_lead;
+static uint8_t cpu_cool_rev, cpu_cool_lead;
+
+/* Audio ISR / main loop telemetry, guards & lock-free trigger mailboxes */
+static volatile uint32_t cpu_us_last, cpu_us_peak;
+static volatile uint8_t  audio_ready = 0u;
+static volatile uint8_t  saving_mute = 0u;
+static volatile int16_t  wave_snap_l[64], wave_snap_r[64];
+
+static volatile uint8_t  trig_drm_mask = 0u, trig_drm_acc = 0u;
+static volatile uint8_t  trig_bass_req = 0u, trig_bass_note = 41u, trig_bass_acc = 0u, trig_bass_slide = 0u;
+static volatile uint8_t  trig_lead_req = 0u, trig_lead_note = 65u, trig_lead_chord = 0u;
+static volatile uint8_t  trig_env_req = 0u;
+static volatile int8_t   pend_preset = -1;
+static uint8_t last_syn_note = 41u;
+static uint8_t seq_tool_trk = 4u; /* 0..3 single track, 4 = ALL */
+static uint8_t viz_fullscreen = 0u;
+static uint32_t viz_hud_ms = 0u;
+static uint8_t syn_acc_lock = 0u;
+static uint8_t solo_track_mask = 0u;
+
+/* Exact M-VAVE FM-1 F3..G5 Keyboard Map: 16 White keys + 11 Black keys */
+static const uint8_t WHITE_KEYS[16] = {0u, 2u, 4u, 6u, 7u, 9u, 11u, 12u, 14u, 16u, 18u, 19u, 21u, 23u, 24u, 26u};
+static const uint8_t BLACK_KEYS[11] = {1u, 3u, 5u, 8u, 10u, 13u, 15u, 17u, 20u, 22u, 25u};
+
+static int32_t key_to_white(uint32_t k)
+{
+    uint32_t i;
+    for (i = 0u; i < 16u; i++) if (WHITE_KEYS[i] == k) return (int32_t)i;
+    return -1;
+}
+
+static int32_t key_to_black(uint32_t k)
+{
+    uint32_t i;
+    for (i = 0u; i < 11u; i++) if (BLACK_KEYS[i] == k) return (int32_t)i;
+    return -1;
+}
+
+static void set_key_led(uint32_t id, uint8_t mode)
+{
+    fm1_led_key(id, mode >= 2u);
+    fm1_led_key_glow(id, mode == 1u);
+}
+
+/* Walk consecutive scale degrees (deg in -16..+16) so 16 White keys play unique notes */
+static int8_t scale_degree_semitone(int32_t deg, uint8_t scale_id)
+{
+    uint16_t mask = (scale_id < 7u) ? SCALE_MASKS[scale_id] : 0x0FFFu;
+    int32_t cur = 0, rem;
+    if (mask == 0x0FFFu) return (int8_t)deg;
+    rem = deg;
+    while (rem > 0 && cur < 36) {
+        int32_t oct, semi;
+        cur++;
+        oct = cur >= 0 ? (cur / 12) : -(((-cur) + 11) / 12);
+        semi = cur - oct * 12;
+        if ((mask >> semi) & 1u) rem--;
+    }
+    while (rem < 0 && cur > -36) {
+        int32_t oct, semi;
+        cur--;
+        oct = cur >= 0 ? (cur / 12) : -(((-cur) + 11) / 12);
+        semi = cur - oct * 12;
+        if ((mask >> semi) & 1u) rem++;
+    }
+    return (int8_t)cur;
+}
+
+/* ---- Clock & MIDI kit integration */
+static void app_tick(uint32_t tick, uint32_t ofs)
+{
+    (void)ofs;
+    if (g_mod.ext_clk_active) {
+        if (tick == 0u) {
+            uint8_t safe_len = (g_mod.pat_len >= 16u && g_mod.pat_len <= SKR_SEQ_STEPS) ? g_mod.pat_len : 32u;
+            g_mod.seq_step = (uint8_t)(safe_len - 1u);
+        }
+        if ((tick % 6u) == 0u) {
+            g_mod.ext_step_pulse = 1u;
+        }
+    }
+}
+#define CLOCK_TICK(tick, ofs) app_tick(tick, ofs)
+#include "kit_clock.h"
+
+enum {
+    PAGE_HOME = 0, PAGE_EDIT = 1, PAGE_FX = 2, PAGE_LFO = 3,
+    PAGE_ENV  = 4, PAGE_ARP  = 5, PAGE_SEQ = 6, PAGE_GLO = 7
+};
+static uint32_t page = PAGE_HOME;
+static uint8_t  sub[8] = {0}; /* Sub-page index per section */
+static uint8_t  seq_drum_lane = 0u; /* 0..5 (BD..PC) */
+
+static void req_drum(uint8_t mask, uint8_t acc)
+{
+    if (!mask) return;
+    trig_drm_acc = (uint8_t)(trig_drm_acc | (acc ? 1u : 0u));
+    trig_drm_mask = (uint8_t)(trig_drm_mask | mask);
+    RING_PUBLISH();
+}
+static void req_bass(uint8_t note, uint8_t acc, uint8_t slide)
+{
+    last_syn_note = note;
+    trig_bass_note = note;
+    trig_bass_acc = acc ? 1u : 0u;
+    trig_bass_slide = slide ? 1u : 0u;
+    RING_PUBLISH();
+    trig_bass_req = 1u;
+    RING_PUBLISH();
+}
+static void req_lead(uint8_t note, uint8_t chord)
+{
+    last_syn_note = note;
+    trig_lead_note = note;
+    trig_lead_chord = chord ? 1u : 0u;
+    RING_PUBLISH();
+    trig_lead_req = 1u;
+    RING_PUBLISH();
+}
+
+static uint32_t midi_held_mask;
+static uint8_t  chord_latch;
+static uint32_t panel_held_mask;
+
+static void sync_held_mask(void)
+{
+    g_mod.held_mask = (panel_held_mask | midi_held_mask) & 0x07FFFFFFu;
+}
+
+static void on_midi_note(uint32_t on, uint32_t note, uint32_t vel)
+{
+    int32_t k = (int32_t)note - 53;
+    (void)vel;
+    if (on && page == PAGE_ARP && sub[PAGE_ARP] >= 1u) {
+        req_drum((uint8_t)(1u << (note % DRM_NUM_VOICES)), (uint8_t)(vel >= 100u));
+        return;
+    }
+    if (on && page == PAGE_ENV && sub[PAGE_ENV] == 2u) {
+        req_bass((uint8_t)(note < 24u ? 24u : (note > 84u ? 84u : note)), (uint8_t)(vel >= 100u), 0u);
+        return;
+    }
+    if (on && page == PAGE_ENV && sub[PAGE_ENV] == 3u) {
+        req_lead((uint8_t)(note < 36u ? 36u : (note > 100u ? 100u : note)), (uint8_t)(vel >= 100u));
+        return;
+    }
+    if (k < 0) k = ((k % 12) + 12) % 12;
+    if (k > 26) k = 12 + (k % 12);
+    if (on) midi_held_mask |= (1u << (uint32_t)k);
+    else    midi_held_mask &= ~(1u << (uint32_t)k);
+    sync_held_mask();
+}
+
+static void on_midi_cc(uint32_t cc, uint32_t val)
+{
+    uint16_t v10 = (uint16_t)((val * 1023u) / 127u);
+    if (cc == 74u) g_eng.patch.macro_cutoff = v10;
+    else if (cc == 71u || cc == 16u) g_eng.patch.flow = v10;
+    else if (cc == 73u || cc == 17u) g_eng.patch.macro_pitch = v10;
+    else if (cc == 72u || cc == 18u) g_eng.patch.macro_delay = v10;
+    else if (cc == 19u) g_syn.bass_cut = v10;
+    else if (cc == 20u) g_syn.lead_cut = v10;
+    else if (cc == 21u) g_drums.master_lvl = v10;
+    else if (cc == 22u) g_drums.sidechain = v10;
+    else if (cc == 23u) g_fx.master_glue = v10;
+    else if (cc == 24u) g_eng.comb_freeze = (val >= 64u) ? 1u : 0u;
+    else if (cc == 91u) g_fx.rev_mix = v10;
+    else if (cc == 93u) g_fx.chorus_mix = v10;
+    else if (cc == 94u) g_fx.delay_mix = v10;
+}
+
+static void on_midi_panic(void)
+{
+    midi_held_mask = 0u;
+    panel_held_mask = 0u;
+    sync_held_mask();
+    saving_mute = 1u;
+    RING_PUBLISH();
+    fm1_delay_ms(10);
+    skr_reset_audio(&g_eng);
+    skr_fx_reset(&g_fx);
+    skr_drums_reset(&g_drums);
+    skr_synth_reset(&g_syn);
+    RING_PUBLISH();
+    saving_mute = 0u;
+}
+
+#define MIDI_NOTE(on, note, vel) on_midi_note(on, note, vel)
+#define MIDI_CC(n, v) on_midi_cc(n, v)
+#define MIDI_PANIC() on_midi_panic()
+#include "kit_midi.h"
+#include "kit_mirror.h"
+#define BACKUP_STOP() (on_midi_panic(), clock_stop())
+#include "kit_backup.h"
+
+/* ---- Audio Interrupt (44.1 kHz, 256 stereo frames / 5.8 ms) */
+static void app_audio(int32_t *out, uint32_t n)
+{
+    uint32_t t0, us, i, step;
+    clock_audio(n);
+    if (!audio_ready || saving_mute) return;
+
+    t0 = fm1_ticks();
+    if (pend_preset >= 0) {
+        skr_load_preset(&g_eng, (uint32_t)pend_preset);
+        pend_preset = -1;
+    }
+    if (trig_env_req) {
+        skr_mod_trigger_env(&g_mod);
+        trig_env_req = 0u;
+    }
+    if (trig_drm_mask) {
+        uint8_t dm = trig_drm_mask, da = trig_drm_acc;
+        trig_drm_mask = 0u;
+        trig_drm_acc = 0u;
+        skr_drums_trigger(&g_drums, dm, da);
+    }
+    if (trig_bass_req) {
+        uint8_t bn = trig_bass_note, ba = trig_bass_acc, bs = trig_bass_slide;
+        trig_bass_req = 0u;
+        skr_synth_trig_bass(&g_syn, bn, ba, bs);
+    }
+    if (trig_lead_req) {
+        uint8_t ln = trig_lead_note, lc = trig_lead_chord;
+        trig_lead_req = 0u;
+        skr_synth_trig_lead(&g_syn, ln, lc, g_mod.scale_id);
+    }
+    skr_mod_tick(&g_mod, &g_eng, &g_fx, &g_drums, &g_syn, n);
+
+    if (skrw_mix_lvl > 0u && !(g_mod.track_mute_mask & 1u)) {
+        skr_render(&g_eng, out, n);
+        if (skrw_mix_lvl < 1020u) {
+            int32_t sm = (int32_t)(skrw_mix_lvl << 5);
+            for (i = 0; i < n; i++) {
+                out[2u * i]      = (out[2u * i] * sm) >> 15;
+                out[2u * i + 1u] = (out[2u * i + 1u] * sm) >> 15;
+            }
+        }
+    }
+
+    if (g_syn.to_fx && ((g_mod.track_mute_mask & 12u) != 12u)) {
+        uint16_t saved_bl = g_syn.bass_lvl;
+        if (g_mod.track_mute_mask & 4u) g_syn.bass_lvl = 0u;
+        skr_synth_render(&g_syn, out, n, (uint8_t)(cpu_guard_skip_lead || ((g_mod.track_mute_mask & 8u) != 0u)));
+        g_syn.bass_lvl = saved_bl;
+    }
+
+    /* Kick Sidechain Ducking (pumps Skrewell & Synths cleanly around the kick!) */
+    {
+        uint16_t sc_amt = (g_drums.live_fx_mask & DRM_FX_SLAM)
+                          ? (g_drums.sidechain > 760u ? g_drums.sidechain : 760u)
+                          : g_drums.sidechain;
+        if (g_drums.to_fx && sc_amt > 0u && g_drums.bd_env > 64) {
+            int32_t sc = 32767 - ((((int32_t)g_drums.bd_env >> 4) * (int32_t)sc_amt) >> 6);
+            if (sc < 4096) sc = 4096;
+            for (i = 0; i < n; i++) {
+                out[2u * i]      = (out[2u * i] * sc) >> 15;
+                out[2u * i + 1u] = (out[2u * i + 1u] * sc) >> 15;
+            }
+        }
+    }
+    if (g_drums.to_fx && !(g_mod.track_mute_mask & 2u)) skr_drums_render(&g_drums, out, n);
+
+    {
+        uint8_t saved_perf = g_fx.perf_flags;
+        if (g_syn.live_fx_mask & SYN_FX_ECHO) g_fx.perf_flags |= PERF_ECHO_THROW;
+        if (cpu_guard_skip_rev) {
+            uint16_t saved_rev = g_fx.rev_mix;
+            g_fx.rev_mix = 0u;
+            skr_fx_process(&g_fx, out, n, g_mod.bpm);
+            g_fx.rev_mix = saved_rev;
+        } else {
+            skr_fx_process(&g_fx, out, n, g_mod.bpm);
+        }
+        g_fx.perf_flags = saved_perf;
+    }
+
+    if (!g_syn.to_fx && ((g_mod.track_mute_mask & 12u) != 12u)) {
+        uint16_t saved_bl = g_syn.bass_lvl;
+        if (g_mod.track_mute_mask & 4u) g_syn.bass_lvl = 0u;
+        skr_synth_render(&g_syn, out, n, (uint8_t)(cpu_guard_skip_lead || ((g_mod.track_mute_mask & 8u) != 0u)));
+        g_syn.bass_lvl = saved_bl;
+    }
+    {
+        uint16_t sc_amt = (g_drums.live_fx_mask & DRM_FX_SLAM)
+                          ? (g_drums.sidechain > 760u ? g_drums.sidechain : 760u)
+                          : g_drums.sidechain;
+        if (!g_drums.to_fx && sc_amt > 0u && g_drums.bd_env > 64) {
+            int32_t sc = 32767 - ((((int32_t)g_drums.bd_env >> 4) * (int32_t)sc_amt) >> 6);
+            if (sc < 4096) sc = 4096;
+            for (i = 0; i < n; i++) {
+                out[2u * i]      = (out[2u * i] * sc) >> 15;
+                out[2u * i + 1u] = (out[2u * i + 1u] * sc) >> 15;
+            }
+        }
+    }
+    if (!g_drums.to_fx && !(g_mod.track_mute_mask & 2u)) skr_drums_render(&g_drums, out, n);
+
+    skr_fx_master_glue(out, n, g_fx.master_glue);
+
+    if (midi_vol < 127u) {
+        int32_t mv = midi_vol_q15();
+        for (i = 0; i < n; i++) {
+            out[2u * i]      = (out[2u * i] * mv) >> 15;
+            out[2u * i + 1u] = (out[2u * i + 1u] * mv) >> 15;
+        }
+    }
+
+    step = n >> 6;
+    if (!step) step = 1u;
+    for (i = 0; i < 64u; i++) {
+        uint32_t si = i * step;
+        if (si >= n) si = n - 1u;
+        wave_snap_l[i] = (int16_t)out[2u * si];
+        wave_snap_r[i] = (int16_t)out[2u * si + 1u];
+    }
+
+    us = (fm1_ticks() - t0) / FM1_TICKS_PER_US;
+    cpu_us_last = us;
+    if (us > cpu_us_peak) cpu_us_peak = us;
+
+    if (us > 5200u) {
+        if (++cpu_over_lead >= 4u) { cpu_guard_skip_lead = 1u; cpu_cool_lead = 64u; }
+    } else {
+        cpu_over_lead = 0u;
+        if (cpu_guard_skip_lead && (us < 4600u || (cpu_cool_lead && --cpu_cool_lead == 0u))) {
+            cpu_guard_skip_lead = 0u;
+        }
+    }
+
+    if (us > 4800u && g_fx.rev_mix > 0u) {
+        if (++cpu_over_rev >= 2u) { cpu_guard_skip_rev = 1u; cpu_cool_rev = 64u; }
+    } else {
+        cpu_over_rev = 0u;
+        if (cpu_guard_skip_rev && (us < 4200u || (cpu_cool_rev && --cpu_cool_rev == 0u))) {
+            cpu_guard_skip_rev = 0u;
+        }
+    }
+}
+
+/* ---- RAM Scene Snapshots (8 instant recall scenes) & Flash Persistence ---- */
+typedef struct {
+    uint8_t valid;
+    skr_patch_t patch;
+    uint16_t drive, fold, crush, shimmer, tilt, tilt_res;
+    uint16_t ch_rate, ch_depth, ch_mix, ch_fbk, autopan;
+    uint8_t gate_mode, kit_id, bass_wave, lead_wave, del_sync, comb_freeze;
+    uint16_t del_time, del_fbk, del_damp, del_mix, rev_size, rev_damp, rev_mix, master_glue, stereo_width;
+    uint16_t skrw_mix, drum_mix, bass_lvl, lead_lvl;
+    uint8_t voice_mute_mask, drum_mute_mask, track_mute_mask;
+} skr_scene_t;
+
+static skr_scene_t ram_scenes[8];
+
+static void capture_scene(skr_scene_t *sc)
+{
+    sc->valid = 1u;
+    sc->patch = g_eng.patch;
+    sc->drive = g_fx.drive; sc->fold = g_fx.fold; sc->crush = g_fx.crush; sc->shimmer = g_fx.shimmer;
+    sc->tilt = g_fx.tilt; sc->tilt_res = g_fx.tilt_res;
+    sc->ch_rate = g_fx.chorus_rate; sc->ch_depth = g_fx.chorus_depth; sc->ch_mix = g_fx.chorus_mix; sc->ch_fbk = g_fx.chorus_fbk;
+    sc->gate_mode = g_fx.gate_mode; sc->autopan = g_fx.autopan;
+    sc->del_sync = g_fx.delay_sync;
+    sc->del_time = g_fx.delay_time; sc->del_fbk = g_fx.delay_fbk; sc->del_damp = g_fx.delay_damp; sc->del_mix = g_fx.delay_mix;
+    sc->rev_size = g_fx.rev_size; sc->rev_damp = g_fx.rev_damp; sc->rev_mix = g_fx.rev_mix;
+    sc->master_glue = g_fx.master_glue; sc->stereo_width = g_eng.stereo_width; sc->comb_freeze = g_eng.comb_freeze;
+    sc->skrw_mix = skrw_mix_lvl; sc->drum_mix = g_drums.master_lvl;
+    sc->bass_lvl = g_syn.bass_lvl; sc->lead_lvl = g_syn.lead_lvl;
+    sc->kit_id = g_drums.kit_id; sc->bass_wave = g_syn.bass_wave; sc->lead_wave = g_syn.lead_wave;
+    sc->voice_mute_mask = g_eng.voice_mute_mask; sc->drum_mute_mask = g_drums.mute_mask;
+    sc->track_mute_mask = g_mod.track_mute_mask;
+}
+
+static void apply_scene(const skr_scene_t *sc)
+{
+    if (!sc->valid) return;
+    g_eng.patch = sc->patch;
+    g_fx.drive = sc->drive; g_fx.fold = sc->fold; g_fx.crush = sc->crush; g_fx.shimmer = sc->shimmer;
+    g_fx.tilt = sc->tilt; g_fx.tilt_res = sc->tilt_res;
+    g_fx.chorus_rate = sc->ch_rate; g_fx.chorus_depth = sc->ch_depth; g_fx.chorus_mix = sc->ch_mix; g_fx.chorus_fbk = sc->ch_fbk;
+    g_fx.gate_mode = sc->gate_mode; g_fx.autopan = sc->autopan;
+    g_fx.delay_sync = sc->del_sync;
+    g_fx.delay_time = sc->del_time; g_fx.delay_fbk = sc->del_fbk; g_fx.delay_damp = sc->del_damp; g_fx.delay_mix = sc->del_mix;
+    g_fx.rev_size = sc->rev_size; g_fx.rev_damp = sc->rev_damp; g_fx.rev_mix = sc->rev_mix;
+    g_fx.master_glue = sc->master_glue; g_eng.stereo_width = sc->stereo_width; g_eng.comb_freeze = sc->comb_freeze & 1u;
+    skrw_mix_lvl = sc->skrw_mix; g_drums.master_lvl = sc->drum_mix;
+    g_syn.bass_lvl = sc->bass_lvl; g_syn.lead_lvl = sc->lead_lvl;
+    g_drums.kit_id = sc->kit_id % DRM_NUM_KITS;
+    g_syn.bass_wave = sc->bass_wave % 5u;
+    g_syn.lead_wave = sc->lead_wave % 5u;
+    g_eng.voice_mute_mask = sc->voice_mute_mask & 15u;
+    g_drums.mute_mask = sc->drum_mute_mask & 0x3Fu;
+    g_mod.track_mute_mask = sc->track_mute_mask & 15u;
+}
+
+#define SKR_SAVE_VER 4u
+typedef struct {
+    uint8_t ver, preset_idx, ch, oct, user_slot, viz_mode, scale_id, ui_theme;
+    uint8_t perf_keys_mode, pat_len, swing, step_prob, bank_follow, drums_to_fx, synths_to_fx, sync_int;
+    uint16_t bpm, chaos_drift, morph_speed;
+    skr_scene_t scene;
+    skr_lfo_t lfo[SKR_NUM_LFOS];
+    uint8_t env_mode, arp_mode, arp_div, arp_oct;
+    uint16_t env_atk, env_dec, env_sus, env_rel;
+    int16_t env_flow;
+    /* Pro Drum & Synth tone parameters */
+    uint16_t bd_punch, bd_decay, sd_snap, hat_tone, bd_lvl, sd_lvl, hat_lvl, perc_lvl, drum_drv, sidechain;
+    uint16_t bass_cut, bass_res, bass_dec, bass_sub, lead_cut, lead_res, lead_det, lead_rel;
+    /* Full 64-step 4-track pattern data */
+    skr_seq_step_t  steps[SKR_SEQ_STEPS];
+    uint8_t         drum_steps[SKR_SEQ_STEPS];
+    skr_bass_step_t bass_steps[SKR_SEQ_STEPS];
+    skr_lead_step_t lead_steps[SKR_SEQ_STEPS];
+} skr_save_t;
+
+_Static_assert(sizeof(skr_save_t) <= SECTOR_MAX, "skr_save_t must fit inside 1 flash sector");
+
+static struct {
+    uint8_t ver, ch, oct, preset, user_slot, viz_mode, scale_id, ui_theme;
+    uint16_t bpm;
+} g_set = { SKR_SAVE_VER, 0, 0, 0, 0, 0, 0, 0, 120u };
+static uint8_t cur_preset = 0u;
+
+static void safe_save_user(uint32_t slot)
+{
+    static skr_save_t blob;
+    uint32_t i;
+    memset(&blob, 0, sizeof(blob));
+    blob.ver = SKR_SAVE_VER;
+    blob.preset_idx = cur_preset;
+    blob.ch = g_set.ch; blob.oct = g_set.oct;
+    blob.user_slot = g_set.user_slot; blob.viz_mode = g_set.viz_mode;
+    blob.scale_id = g_mod.scale_id; blob.ui_theme = ui_theme;
+    blob.perf_keys_mode = perf_keys_mode;
+    blob.pat_len = g_mod.pat_len; blob.swing = g_mod.swing;
+    blob.step_prob = g_mod.step_prob; blob.bank_follow = g_mod.bank_follow;
+    blob.drums_to_fx = g_drums.to_fx; blob.synths_to_fx = g_syn.to_fx;
+    blob.sync_int = (uint8_t)(clk_sync_int ? 1u : 0u);
+    blob.bpm = g_mod.bpm; blob.chaos_drift = g_mod.chaos_drift; blob.morph_speed = g_eng.morph_speed;
+    capture_scene(&blob.scene);
+    for (i = 0; i < SKR_NUM_LFOS; i++) blob.lfo[i] = g_mod.lfo[i];
+    blob.env_mode = g_mod.env.mode; blob.env_atk = g_mod.env.attack; blob.env_dec = g_mod.env.decay;
+    blob.env_sus = g_mod.env.sustain; blob.env_rel = g_mod.env.release; blob.env_flow = g_mod.env.env_to_flow;
+    blob.arp_mode = g_mod.arp.mode; blob.arp_div = g_mod.arp.div_idx; blob.arp_oct = g_mod.arp.octaves;
+
+    blob.bd_punch = g_drums.bd_punch; blob.bd_decay = g_drums.bd_decay;
+    blob.sd_snap = g_drums.sd_snap; blob.hat_tone = g_drums.hat_tone;
+    blob.bd_lvl = g_drums.bd_lvl; blob.sd_lvl = g_drums.sd_lvl; blob.hat_lvl = g_drums.hat_lvl;
+    blob.perc_lvl = g_drums.perc_lvl; blob.drum_drv = g_drums.drive; blob.sidechain = g_drums.sidechain;
+    blob.bass_cut = g_syn.bass_cut; blob.bass_res = g_syn.bass_res; blob.bass_dec = g_syn.bass_dec; blob.bass_sub = g_syn.bass_sub;
+    blob.lead_cut = g_syn.lead_cut; blob.lead_res = g_syn.lead_res; blob.lead_det = g_syn.lead_det; blob.lead_rel = g_syn.lead_rel;
+
+    for (i = 0; i < SKR_SEQ_STEPS; i++) {
+        blob.steps[i] = g_mod.steps[i];
+        blob.drum_steps[i] = g_mod.drum_steps[i];
+        blob.bass_steps[i] = g_mod.bass_steps[i];
+        blob.lead_steps[i] = g_mod.lead_steps[i];
+    }
+
+    saving_mute = 1u;
+    RING_PUBLISH();
+    fm1_delay_ms(10);
+    settings_save(&g_set, sizeof(g_set));
+    blob_save(slot & 7u, &blob, sizeof(blob));
+    RING_PUBLISH();
+    saving_mute = 0u;
+}
+
+static void apply_theme(uint8_t t);
+
+static void safe_load_user(uint32_t slot)
+{
+    static skr_save_t blob;
+    uint32_t i;
+    if (blob_load(slot & 7u, &blob, sizeof(blob)) == 0 && blob.ver == SKR_SAVE_VER) {
+        saving_mute = 1u;
+        RING_PUBLISH();
+        fm1_delay_ms(10);
+        apply_scene(&blob.scene);
+        for (i = 0; i < SKR_NUM_LFOS; i++) g_mod.lfo[i] = blob.lfo[i];
+        g_mod.env.mode = blob.env_mode; g_mod.env.attack = blob.env_atk; g_mod.env.decay = blob.env_dec;
+        g_mod.env.sustain = blob.env_sus; g_mod.env.release = blob.env_rel; g_mod.env.env_to_flow = blob.env_flow;
+        g_mod.arp.mode = blob.arp_mode; g_mod.arp.div_idx = blob.arp_div; g_mod.arp.octaves = blob.arp_oct;
+        g_mod.scale_id = blob.scale_id % 7u;
+        ui_theme = blob.ui_theme % THEME_COUNT;
+        g_set.ui_theme = ui_theme;
+        apply_theme(ui_theme);
+        perf_keys_mode = blob.perf_keys_mode & 1u;
+        g_mod.pat_len = (blob.pat_len == 16u || blob.pat_len == 32u || blob.pat_len == 48u || blob.pat_len == 64u) ? blob.pat_len : 32u;
+        g_mod.swing = blob.swing > 50u ? 50u : blob.swing;
+        g_mod.step_prob = (blob.step_prob < 10u || blob.step_prob > 100u) ? 100u : blob.step_prob;
+        g_mod.bank_follow = blob.bank_follow & 1u;
+        g_mod.chaos_drift = blob.chaos_drift;
+        g_eng.morph_speed = blob.morph_speed < 20u ? 240u : blob.morph_speed;
+        g_drums.to_fx = blob.drums_to_fx & 1u;
+        g_syn.to_fx = blob.synths_to_fx & 1u;
+        clock_set_sync(blob.sync_int);
+
+        g_drums.bd_punch = blob.bd_punch; g_drums.bd_decay = blob.bd_decay;
+        g_drums.sd_snap = blob.sd_snap; g_drums.hat_tone = blob.hat_tone;
+        g_drums.bd_lvl = blob.bd_lvl; g_drums.sd_lvl = blob.sd_lvl; g_drums.hat_lvl = blob.hat_lvl;
+        g_drums.perc_lvl = blob.perc_lvl; g_drums.drive = blob.drum_drv; g_drums.sidechain = blob.sidechain;
+        g_syn.bass_cut = blob.bass_cut; g_syn.bass_res = blob.bass_res; g_syn.bass_dec = blob.bass_dec; g_syn.bass_sub = blob.bass_sub;
+        g_syn.lead_cut = blob.lead_cut; g_syn.lead_res = blob.lead_res; g_syn.lead_det = blob.lead_det; g_syn.lead_rel = blob.lead_rel;
+
+        for (i = 0; i < SKR_SEQ_STEPS; i++) {
+            g_mod.steps[i] = blob.steps[i];
+            g_mod.drum_steps[i] = blob.drum_steps[i];
+            g_mod.bass_steps[i] = blob.bass_steps[i];
+            g_mod.lead_steps[i] = blob.lead_steps[i];
+        }
+        g_mod.bpm = blob.bpm < 40u ? 120u : (blob.bpm > 240u ? 240u : blob.bpm);
+        clk_tempo = g_mod.bpm;
+        cur_preset = blob.preset_idx % SKR_NUM_PRESETS;
+        RING_PUBLISH();
+        saving_mute = 0u;
+    }
+}
+
+/* ---- Colours, Themes, Pages & String Helpers */
+enum { VIZ_XY = 0, VIZ_VECTOR = 1, VIZ_SCOPE = 2, VIZ_SPEC = 3, VIZ_RADAR = 4, VIZ_COUNT = 5 };
+
+static const uint8_t SUB_COUNT[8] = {4u, 3u, 6u, 3u, 5u, 4u, 5u, 3u};
+
+static const char *const PAGE_TAG[8]   = {"HM", "ED", "FX", "LF", "EN", "AR", "SQ", "GL"};
+static const char *const TOPO_NAME[4]  = {"LOOP", "PRE ", "BARE", "FOLD"};
+static const char *const BAR_NAME[8]   = {"PITCH", "FM", "AMP", "AM", "CUT/HP", "TYP/LP", "TIME", "FBK"};
+static const char *const LFO_WNAME[5]  = {"SIN", "TRI", "SAW", "SQR", "CHS"};
+static const char *const MOD_DNAME[9]  = {"OFF", "FLOW", "PTCH", "CUT", "DEL", "TILT", "DRV", "BASS", "LEAD"};
+static const char *const ENV_MNAME[3]  = {"DRONE", "GATE", "TRIG"};
+static const char *const ARP_MNAME[6]  = {"OFF", "UP", "DOWN", "UPDN", "RAND", "CHAOS"};
+static const char *const ARP_DNAME[4]  = {"1/4", "1/8", "1/16", "1/32"};
+static const char *const SCALE_NAME[7] = {"CHROM", "MINOR", "DORIAN", "PHRYG", "PENT", "WHOLE", "5THS"};
+static const char *const GATE_NAME[6]  = {"OFF", "1/8", "1/16", "1/32", "EUCL", "CHS"};
+static const char *const LIVE_NAME[8]  = {"OFF", "ST1/4", "ST1/8", "ST1/16", "ST1/32", "FREEZ", "REV", "TAPE"};
+static const char *const KIT_NAME[6]   = {"TECHNO", "808", "INDUS", "GLITCH", "909", "ACID"};
+static const char *const BWAVE_NAME[5] = {"SUB", "SAW", "SQR", "FMACD", "REESE"};
+static const char *const LWAVE_NAME[5] = {"DETUN", "FMBEL", "MINCH", "5THPD", "PLUCK"};
+static const char *const DSYNC_NAME[5] = {"FREE", "1/16", "1/8", "3/16", "1/4"};
+static const char *const TRK_NAME[5]   = {"SKRW", "DRUM", "BASS", "LEAD", "ALL"};
+static const char *const LANE_NAME[6]  = {"BD", "SD", "CH", "OH", "CP", "PC"};
+static const char *const THEME_NAME[THEME_COUNT] = {"CRIMSON", "CYBER", "AMBER", "ICE", "MONO"};
+static const char *const VIZ_NAME[5]   = {"XY", "VEC", "SCP", "SPC", "RDR"};
+
+static uint16_t SK_BG, SK_HDR, SK_PANEL, SK_CARD, SK_BDR;
+static uint16_t SK_ACC, SK_CYA, SK_AMB, SK_PNK, SK_TXT, SK_DIM, SK_RED;
+static uint16_t SK_CRIMSON, SK_CRIM_DIM;
+static uint16_t VCOL[4], VCOL_DIM[4], VCOL_MID[4];
+
+static uint16_t rgb_scale(uint16_t c, uint32_t a)
+{
+    uint32_t r = (((c >> 11) & 31u) * a) >> 8;
+    uint32_t g = (((c >> 5) & 63u) * a) >> 8;
+    uint32_t b = ((c & 31u) * a) >> 8;
+    if (r > 31u) r = 31u;
+    if (g > 63u) g = 63u;
+    if (b > 31u) b = 31u;
+    return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
+static uint16_t rgb_lerp(uint16_t a, uint16_t b, uint32_t t)
+{
+    uint32_t inv = 255u - t;
+    uint32_t r = ((((a >> 11) & 31u) * inv) + (((b >> 11) & 31u) * t) + 127u) >> 8;
+    uint32_t g = ((((a >> 5) & 63u) * inv) + (((b >> 5) & 63u) * t) + 127u) >> 8;
+    uint32_t bl = (((a & 31u) * inv) + ((b & 31u) * t) + 127u) >> 8;
+    if (r > 31u) r = 31u;
+    if (g > 63u) g = 63u;
+    if (bl > 31u) bl = 31u;
+    return (uint16_t)((r << 11) | (g << 5) | bl);
+}
+
+static inline void cv_pset_a(int32_t x, int32_t y, uint16_t fg, uint32_t a4)
+{
+    int32_t sy;
+    if (a4 == 0u) return;
+    if (a4 >= 15u) { cv_pset(x, y, fg); return; }
+    sy = y + cv_oy;
+    if ((uint32_t)x < cv_w && (uint32_t)sy < cv_h) {
+        uint32_t idx = (uint32_t)sy * cv_w + (uint32_t)x;
+        uint16_t bg = swap16(cv_px[idx]);
+        uint32_t inv = 15u - a4;
+        uint32_t r = (((bg >> 11) & 31u) * inv + ((fg >> 11) & 31u) * a4 + 7u) / 15u;
+        uint32_t g = (((bg >> 5) & 63u) * inv + ((fg >> 5) & 63u) * a4 + 7u) / 15u;
+        uint32_t b = ((bg & 31u) * inv + (fg & 31u) * a4 + 7u) / 15u;
+        cv_px[idx] = swap16((uint16_t)((r << 11) | (g << 5) | b));
+    }
+}
+
+static int32_t cv_text_over(int32_t x, int32_t y, const felucca_font_t *f, const char *s, uint16_t fg)
+{
+    for (; *s; s++) {
+        uint32_t gi = glyph(f, (uint8_t)*s), gx, gy, w, bpr;
+        const uint8_t *gd;
+        w = f->bw[gi];
+        bpr = (w + 1u) / 2u;
+        gd = f->data + f->off[gi];
+        for (gy = 0; gy < f->h; gy++) {
+            for (gx = 0; gx < w; gx++) {
+                uint32_t v = gd[gy * bpr + (gx >> 1)];
+                v = (gx & 1u) ? (v & 15u) : (v >> 4);
+                if (v) cv_pset_a(x - (int32_t)f->pad + (int32_t)gx, y + (int32_t)gy, fg, v);
+            }
+        }
+        x += f->adv[gi];
+    }
+    return x;
+}
+
+static void cv_text_cx(int32_t cx, int32_t y, const felucca_font_t *f, const char *s, uint16_t fg)
+{
+    int32_t tw = text_w(f, s);
+    cv_text_over(cx - (tw >> 1), y, f, s, fg);
+}
+
+static void cv_pill(int32_t x, int32_t y, int32_t w, int32_t h, uint16_t fill, uint16_t bdr)
+{
+    if (w < 4 || h < 4) return;
+    cv_rect(x + 1, y, w - 2, h, fill);
+    cv_rect(x, y + 1, 1, h - 2, fill);
+    cv_rect(x + w - 1, y + 1, 1, h - 2, fill);
+    if (bdr != fill) {
+        cv_rect(x + 1, y, w - 2, 1, bdr);
+        cv_rect(x + 1, y + h - 1, w - 2, 1, bdr);
+        cv_rect(x, y + 1, 1, h - 2, bdr);
+        cv_rect(x + w - 1, y + 1, 1, h - 2, bdr);
+    }
+}
+
+static void cv_line_thick(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint16_t c)
+{
+    int32_t dx = x1 > x0 ? x1 - x0 : x0 - x1;
+    int32_t dy = y1 > y0 ? y1 - y0 : y0 - y1;
+    cv_line(x0, y0, x1, y1, c);
+    if (dx >= dy) cv_line(x0, y0 + 1, x1, y1 + 1, c);
+    else          cv_line(x0 + 1, y0, x1 + 1, y1, c);
+}
+
+static void cv_hex(int32_t cx, int32_t cy, int32_t r, uint8_t rot,
+                   uint16_t c, uint8_t thick, uint8_t dots, uint16_t dot_c)
+{
+    int32_t vx[6], vy[6];
+    uint32_t i;
+    if (r < 2) return;
+    for (i = 0u; i < 6u; i++) {
+        uint8_t ang = (uint8_t)(((i * 256u + 3u) / 6u + rot) & 255u);
+        vx[i] = cx + (((int32_t)SKR_SINE_Q15[ang] * r) >> 15);
+        vy[i] = cy - (((int32_t)SKR_SINE_Q15[(ang + 64u) & 255u] * r) >> 15);
+    }
+    for (i = 0u; i < 6u; i++) {
+        uint32_t j = (i + 1u) % 6u;
+        if (thick) cv_line_thick(vx[i], vy[i], vx[j], vy[j], c);
+        else       cv_line(vx[i], vy[i], vx[j], vy[j], c);
+    }
+    if (dots) {
+        for (i = 0u; i < 6u; i++) cv_rect(vx[i] - 1, vy[i] - 1, 3, 3, dot_c);
+    }
+}
+
+static void apply_theme(uint8_t t)
+{
+    uint32_t i;
+    t %= THEME_COUNT;
+    SK_CRIMSON = RGB(236, 32, 50);
+    SK_CRIM_DIM = RGB(92, 12, 22);
+    SK_RED = RGB(255, 68, 84);
+    if (t == 1u) { /* CYBER */
+        SK_BG = RGB(5, 6, 10); SK_HDR = RGB(14, 17, 26);
+        SK_PANEL = RGB(10, 12, 18); SK_CARD = RGB(18, 22, 34); SK_BDR = RGB(38, 44, 66);
+        SK_CYA = RGB(75, 225, 195); SK_ACC = RGB(180, 140, 255);
+        SK_AMB = RGB(255, 180, 84); SK_PNK = RGB(255, 107, 157);
+        SK_TXT = RGB(236, 240, 248); SK_DIM = RGB(104, 114, 140);
+    } else if (t == 2u) { /* AMBER */
+        SK_BG = RGB(7, 5, 4); SK_HDR = RGB(22, 15, 10);
+        SK_PANEL = RGB(14, 10, 7); SK_CARD = RGB(26, 18, 12); SK_BDR = RGB(58, 40, 26);
+        SK_CYA = RGB(255, 195, 75); SK_ACC = RGB(255, 128, 64);
+        SK_AMB = RGB(255, 224, 120); SK_PNK = RGB(230, 92, 68);
+        SK_TXT = RGB(250, 238, 215); SK_DIM = RGB(138, 108, 84);
+    } else if (t == 3u) { /* ICE */
+        SK_BG = RGB(4, 7, 12); SK_HDR = RGB(10, 20, 32);
+        SK_PANEL = RGB(8, 14, 24); SK_CARD = RGB(14, 24, 38); SK_BDR = RGB(32, 54, 82);
+        SK_CYA = RGB(110, 238, 255); SK_ACC = RGB(96, 160, 255);
+        SK_AMB = RGB(215, 244, 255); SK_PNK = RGB(165, 130, 255);
+        SK_TXT = RGB(238, 248, 255); SK_DIM = RGB(96, 124, 156);
+    } else if (t == 4u) { /* MONO */
+        SK_BG = RGB(5, 5, 6); SK_HDR = RGB(18, 18, 22);
+        SK_PANEL = RGB(11, 11, 14); SK_CARD = RGB(22, 22, 27); SK_BDR = RGB(48, 48, 56);
+        SK_CYA = RGB(242, 242, 248); SK_ACC = RGB(175, 175, 190);
+        SK_AMB = RGB(255, 255, 255); SK_PNK = RGB(145, 145, 158);
+        SK_TXT = RGB(244, 244, 248); SK_DIM = RGB(118, 118, 130);
+    } else { /* 0: CRIMSON (Signature Minimalist Red + Obsidian) */
+        SK_BG = RGB(6, 7, 10); SK_HDR = RGB(14, 15, 22);
+        SK_PANEL = RGB(11, 13, 19); SK_CARD = RGB(18, 20, 29); SK_BDR = RGB(42, 46, 62);
+        SK_CYA = RGB(236, 36, 56); SK_ACC = RGB(96, 225, 210);
+        SK_AMB = RGB(255, 186, 82); SK_PNK = RGB(185, 130, 255);
+        SK_TXT = RGB(244, 246, 252); SK_DIM = RGB(116, 122, 144);
+    }
+    VCOL[0] = SK_CYA; VCOL[1] = SK_ACC; VCOL[2] = SK_AMB; VCOL[3] = SK_PNK;
+    for (i = 0u; i < 4u; i++) {
+        VCOL_DIM[i] = rgb_scale(VCOL[i], 112u);
+        VCOL_MID[i] = VCOL[i];
+    }
+}
+
+static uint16_t spec_peak[SKR_SPEC_BANDS];
+
+static char *put_str(char *p, const char *s) { while (*s) *p++ = *s++; *p = 0; return p; }
+static char *put_u32(char *p, uint32_t v)
+{
+    char b[12];
+    uint32_t n = 0u;
+    do { b[n++] = (char)('0' + (v % 10u)); v /= 10u; } while (v);
+    while (n) *p++ = b[--n];
+    *p = 0;
+    return p;
+}
+static char *put_i32(char *p, int32_t v)
+{
+    if (v < 0) { *p++ = '-'; v = -v; }
+    return put_u32(p, (uint32_t)v);
+}
+
+static int32_t enc_step(int32_t val, int32_t d, int32_t step, int32_t lo, int32_t hi)
+{
+    val += d * step;
+    return val < lo ? lo : (val > hi ? hi : val);
+}
+
+static uint32_t edit_fn = 0u;
+static uint32_t seq_bank = 0u;      /* 0..3 (A..D = 16 steps each) */
+static uint32_t seq_step_ofs = 0u;  /* 0..15 within current bank */
+static uint8_t  scene_sel = 0u;     /* 0..7 */
+static uint32_t help_page = 0u;
+static uint32_t banner_ms = 0u;
+static char banner_txt[28] = "";
+static uint8_t dirty_hdr = 1u, dirty_stage = 1u, dirty_dock = 1u;
+
+static void set_banner(const char *msg)
+{
+    uint32_t i = 0u;
+    while (msg[i] && i < 26u) { banner_txt[i] = msg[i]; i++; }
+    banner_txt[i] = 0;
+    banner_ms = fm1_ms;
+    viz_hud_ms = fm1_ms;
+    dirty_dock = 1u;
+}
+
+/* ---- Minimalist Animated Crimson Hexagon Boot Intro (~5.2 s): T-BROTHERS x GoM ---- */
+static void draw_gom_hero(int32_t cx, int32_t cy, uint16_t main_c, uint16_t red_c,
+                          uint16_t bg_c, int32_t clip_half_w)
+{
+    cv_text_over(cx - 30, cy - 16, &FONT_L, "G", main_c);
+    cv_hex(cx, cy + 2, 9, 0u, red_c, 1u, 0u, red_c);
+    cv_rect(cx - 1, cy + 1, 2, 2, main_c);
+    cv_text_over(cx + 15, cy - 16, &FONT_L, "M", main_c);
+
+    if (clip_half_w >= 0 && clip_half_w < 46) {
+        int32_t lx = cx - clip_half_w;
+        int32_t rx = cx + clip_half_w;
+        if (lx > cx - 48) cv_rect(cx - 48, cy - 18, lx - (cx - 48), 36, bg_c);
+        if (rx < cx + 48) cv_rect(rx, cy - 18, (cx + 48) - rx, 36, bg_c);
+        if (clip_half_w > 1) {
+            cv_rect(lx, cy - 12, 1, 24, red_c);
+            cv_rect(rx, cy - 12, 1, 24, red_c);
+        }
+    }
+}
+
+static void run_boot_intro(void)
+{
+    const uint16_t INTRO_BG = RGB(5, 5, 8);
+    uint32_t t_start = fm1_ms;
+    uint32_t prev_btn = fm1_in.buttons;
+    uint32_t prev_nts = fm1_in.notes;
+
+    lcd_fill(0u, 0u, 240u, 240u, INTRO_BG);
+
+    while ((uint32_t)(fm1_ms - t_start) < 5200u) {
+        uint32_t el = fm1_ms - t_start;
+        uint32_t new_press, strip;
+        uint32_t fade = 255u;
+
+        platform_poll();
+        fm1_wdt_feed();
+        new_press = (fm1_in.buttons & ~prev_btn) | (fm1_in.notes & ~prev_nts);
+        prev_btn = fm1_in.buttons;
+        prev_nts = fm1_in.notes;
+        if (el >= 800u && new_press != 0u) break;
+
+        if (el > 4450u) {
+            uint32_t rem = 5200u - el;
+            fade = (rem * 255u) / 750u;
+            if (fade > 255u) fade = 255u;
+        }
+
+        for (strip = 0u; strip < 3u; strip++) {
+            uint32_t sy = strip * 80u;
+            cv_begin(240u, 80u, INTRO_BG);
+            cv_oy = -(int32_t)sy;
+
+            if (el < 1400u) {
+                uint32_t p = (el * 255u) / 1400u;
+                uint32_t inv = 255u - p;
+                uint32_t e = 255u - ((inv * inv) >> 8);
+                int32_t rad = 10 + (int32_t)((e * 68u) / 255u);
+                uint8_t rot = (uint8_t)((42u * (255u - e)) / 255u);
+                uint16_t hex_c = rgb_lerp(SK_CRIM_DIM, SK_CRIMSON, e);
+                uint16_t ghost_c = rgb_scale(RGB(78, 12, 20), e);
+
+                if (rad > 20) cv_hex(120, 118, rad - 13, (uint8_t)(255u - (rot >> 1)), ghost_c, 0u, 0u, ghost_c);
+                cv_hex(120, 118, rad, rot, hex_c, 1u, 1u, C_WHITE);
+
+                if (el > 300u) {
+                    uint32_t tp = ((el - 300u) * 255u) / 1100u;
+                    int32_t hw;
+                    if (tp > 255u) tp = 255u;
+                    hw = (int32_t)((tp * 44u) / 255u);
+                    cv_text_cx(120, 98, &FONT_S, "T-BROTHERS", rgb_scale(C_WHITE, tp));
+                    if (hw > 1) cv_rect(120 - hw, 118, hw * 2, 1, rgb_scale(SK_CRIMSON, tp));
+                    cv_text_cx(120, 124, &FONT_S, "PRESENTS", rgb_scale(RGB(145, 152, 172), tp));
+                }
+            } else if (el < 2600u) {
+                uint32_t p = ((el - 1400u) * 255u) / 1200u;
+                uint32_t inv = 255u - p;
+                uint32_t e = 255u - ((inv * inv) >> 8);
+                int32_t rad = 78 + (int32_t)((e * 8u) / 255u);
+                int32_t tb_y = 98 - (int32_t)((e * 80u) / 255u);
+                int32_t clip_hw = (int32_t)((e * 48u) / 255u);
+                int32_t div_hw = (int32_t)((e * 42u) / 255u);
+
+                cv_hex(120, 118, rad + 7, 0u, rgb_scale(RGB(56, 8, 15), e), 0u, 0u, 0u);
+                cv_hex(120, 118, rad, 0u, SK_CRIMSON, 1u, 1u, RGB(255, 195, 200));
+
+                cv_text_cx(120, tb_y, &FONT_S, "T-BROTHERS", rgb_lerp(C_WHITE, RGB(205, 212, 226), e));
+                draw_gom_hero(120, 106, C_WHITE, SK_CRIMSON, INTRO_BG, clip_hw);
+                if (div_hw > 1) cv_rect(120 - div_hw, 129, div_hw * 2, 1, SK_CRIMSON);
+                if (p > 96u) {
+                    uint32_t sp = ((p - 96u) * 255u) / 159u;
+                    cv_text_cx(120, 136, &FONT_S, "S K R E W E L L", rgb_scale(RGB(232, 236, 246), sp));
+                }
+            } else {
+                uint32_t phase_el = el - 2600u;
+                uint8_t br_ang = (uint8_t)((el >> 3) & 255u);
+                int32_t rad = 86 + (((int32_t)SKR_SINE_Q15[br_ang] * 2) >> 15);
+                uint16_t red_m  = rgb_scale(SK_CRIMSON, fade);
+                uint16_t red_e  = rgb_scale(RGB(64, 10, 18), fade);
+                uint16_t txt_hi = rgb_scale(C_WHITE, fade);
+                uint16_t txt_md = rgb_scale(RGB(198, 206, 224), fade);
+                uint16_t txt_dm = rgb_scale(RGB(122, 130, 150), fade);
+                uint16_t glint  = rgb_scale(RGB(255, 150, 160), fade);
+
+                uint32_t pos = (phase_el * 60u) / 310u;
+                uint32_t ei = (pos / 100u) % 6u;
+                uint32_t ej = (ei + 1u) % 6u;
+                uint32_t t0 = pos % 100u;
+                uint32_t t1 = t0 + 38u;
+                uint8_t a0 = (uint8_t)(((ei * 256u + 3u) / 6u) & 255u);
+                uint8_t a1 = (uint8_t)(((ej * 256u + 3u) / 6u) & 255u);
+                int32_t vx0 = 120 + (((int32_t)SKR_SINE_Q15[a0] * rad) >> 15);
+                int32_t vy0 = 118 - (((int32_t)SKR_SINE_Q15[(a0 + 64u) & 255u] * rad) >> 15);
+                int32_t vx1 = 120 + (((int32_t)SKR_SINE_Q15[a1] * rad) >> 15);
+                int32_t vy1 = 118 - (((int32_t)SKR_SINE_Q15[(a1 + 64u) & 255u] * rad) >> 15);
+                int32_t pw;
+                if (t1 > 100u) t1 = 100u;
+
+                cv_hex(120, 118, rad + 7, 0u, red_e, 0u, 0u, red_e);
+                cv_hex(120, 118, rad, 0u, red_m, 1u, 1u, glint);
+                cv_line_thick(vx0 + ((vx1 - vx0) * (int32_t)t0) / 100, vy0 + ((vy1 - vy0) * (int32_t)t0) / 100,
+                              vx0 + ((vx1 - vx0) * (int32_t)t1) / 100, vy0 + ((vy1 - vy0) * (int32_t)t1) / 100, glint);
+
+                cv_text_cx(120, 18, &FONT_S, "T-BROTHERS", txt_md);
+                draw_gom_hero(120, 106, txt_hi, red_m, INTRO_BG, -1);
+                cv_rect(78, 129, 84, 1, red_m);
+                cv_text_cx(120, 136, &FONT_S, "S K R E W E L L", txt_hi);
+                cv_text_cx(120, 208, &FONT_S, "FM-1 WORKSTATION", txt_dm);
+
+                pw = (int32_t)((el * 120u) / 5200u);
+                if (pw > 120) pw = 120;
+                cv_rect(60, 230, 120, 2, rgb_scale(RGB(26, 28, 38), fade));
+                cv_rect(60, 230, pw, 2, red_m);
+            }
+            cv_blit(0u, sy);
+        }
+        fm1_delay_ms(4);
+    }
+
+    cv_oy = 0;
+    lcd_sync();
+    lcd_fill(0u, 0u, 240u, 240u, SK_BG);
+}
+
+/* ---- Boutique Hardware Header (240x32): Badge + Sub-page Segments + 4-Track LEDs ---- */
+static void draw_header(void)
+{
+    char s[24], *p;
+    uint32_t i, n_sub, cur_sub;
+    uint32_t cpu_pct = (cpu_us_last * 100u) / 5800u;
+    if (cpu_pct > 99u) cpu_pct = 99u;
+
+    cv_begin(240u, 32u, SK_HDR);
+
+    cv_pill(4, 3, 30, 17, SK_CYA, SK_CYA);
+    cv_text_cx(19, 3, &FONT_S, "GoM", SK_BG);
+
+    cv_text_over(38, 4, &FONT_S, skr_preset_name(cur_preset), SK_TXT);
+
+    cv_pill(122, 3, 38, 17, SK_CARD, SK_ACC);
+    cv_text_cx(141, 3, &FONT_S, TOPO_NAME[g_eng.patch.topology & 3u], SK_ACC);
+
+    p = put_str(s, PAGE_TAG[page & 7u]);
+    *p++ = (char)('1' + (sub[page & 7u] % SUB_COUNT[page & 7u]));
+    *p = 0;
+    cv_text_over(163, 4, &FONT_S, s, SK_DIM);
+
+    if (g_fx.live_mode > 0u || g_fx.perf_flags) {
+        cv_pill(194, 3, 42, 17, SK_RED, SK_RED);
+        cv_text_cx(215, 3, &FONT_S, "LIVE", C_WHITE);
+    } else if (g_mod.live_rec && g_mod.seq_playing) {
+        cv_pill(194, 3, 42, 17, SK_RED, SK_RED);
+        cv_text_cx(215, 3, &FONT_S, "REC!", C_WHITE);
+    } else if (g_mod.ext_clk_active) {
+        cv_pill(194, 3, 42, 17, SK_CARD, SK_ACC);
+        cv_text_cx(215, 3, &FONT_S, "EXT", SK_ACC);
+    } else if (cpu_guard_skip_lead || cpu_guard_skip_rev) {
+        cv_pill(194, 3, 42, 17, SK_RED, SK_RED);
+        cv_text_cx(215, 3, &FONT_S, "CPU!", C_WHITE);
+    } else {
+        uint16_t cpu_c = (cpu_pct < 60u) ? SK_ACC : (cpu_pct < 82u ? SK_AMB : SK_RED);
+        int32_t bw = (int32_t)((cpu_pct * 36u) / 100u);
+        p = put_u32(s, cpu_pct); put_str(p, "%");
+        cv_pill(194, 3, 42, 17, SK_CARD, SK_BDR);
+        cv_text_cx(215, 2, &FONT_S, s, SK_TXT);
+        cv_rect(197, 17, bw, 2, cpu_c);
+    }
+
+    n_sub = SUB_COUNT[page & 7u];
+    cur_sub = sub[page & 7u] % n_sub;
+    {
+        int32_t sw = (116 - (int32_t)(n_sub - 1u) * 2) / (int32_t)n_sub;
+        for (i = 0u; i < n_sub; i++) {
+            int32_t sx = 4 + (int32_t)i * (sw + 2);
+            cv_rect(sx, 24, sw, 4, (i == cur_sub) ? SK_CYA : SK_BDR);
+        }
+    }
+
+    cv_rect(128, 23, 6, 6, g_mod.seq_playing ? SK_ACC : SK_DIM);
+    for (i = 0u; i < 4u; i++) {
+        uint8_t in_len = (i * 16u < g_mod.pat_len) ? 1u : 0u;
+        uint16_t bc = (i == seq_bank && page == PAGE_SEQ) ? SK_AMB : (in_len ? SK_DIM : SK_PANEL);
+        cv_rect(140 + (int32_t)i * 7, 24, 5, 4, bc);
+    }
+
+    {
+        uint32_t sk_act = ((uint32_t)g_eng.voice_lvl[0] + g_eng.voice_lvl[1] +
+                           g_eng.voice_lvl[2] + g_eng.voice_lvl[3]) > 800u;
+        uint32_t dr_act = ((g_drums.bd_env | g_drums.sd_env | g_drums.ch_env |
+                            g_drums.oh_env | g_drums.cp_env | g_drums.pc_env) > 400);
+        uint32_t bs_act = (g_syn.bass_env > 400);
+        uint32_t ld_act = (g_syn.lead_env > 400);
+        uint8_t act[4] = {(uint8_t)sk_act, (uint8_t)dr_act, (uint8_t)bs_act, (uint8_t)ld_act};
+        for (i = 0u; i < 4u; i++) {
+            uint16_t tc = ((g_mod.track_mute_mask >> i) & 1u) ? SK_RED : (act[i] ? VCOL[i] : SK_CARD);
+            cv_rect(182 + (int32_t)i * 14, 24, 11, 4, tc);
+        }
+    }
+
+    cv_rect(0, 31, 240, 1, SK_BDR);
+    cv_blit(0u, 0u);
+}
+
+static void draw_reticle_box(int32_t x, int32_t y, int32_t w, int32_t h)
+{
+    cv_pill(x, y, w, h, SK_PANEL, SK_BDR);
+    cv_rect(x + 2, y + 2, 5, 1, SK_DIM); cv_rect(x + 2, y + 2, 1, 5, SK_DIM);
+    cv_rect(x + w - 7, y + 2, 5, 1, SK_DIM); cv_rect(x + w - 3, y + 2, 1, 5, SK_DIM);
+    cv_rect(x + 2, y + h - 3, 5, 1, SK_DIM); cv_rect(x + 2, y + h - 7, 1, 5, SK_DIM);
+    cv_rect(x + w - 7, y + h - 3, 5, 1, SK_DIM); cv_rect(x + w - 3, y + h - 7, 1, 5, SK_DIM);
+}
+
+/* ---- Stage (240x104 at y = 32): 5 Framed AGC Visualizers ---- */
+static void draw_visualizer_stage(void)
+{
+    uint32_t i, v;
+    cv_begin(240u, 104u, SK_BG);
+
+    if (g_set.viz_mode == VIZ_XY) {
+        int16_t rx[SKR_SCOPE_PTS][SKR_NV], ry[SKR_SCOPE_PTS][SKR_NV];
+        uint32_t idx0 = g_eng.scope_idx;
+        int32_t peak = 1800;
+
+        for (i = 0u; i < SKR_SCOPE_PTS; i++) {
+            uint32_t p = (idx0 + i) & (SKR_SCOPE_PTS - 1u);
+            for (v = 0u; v < SKR_NV; v++) {
+                int16_t x = g_eng.scope_ring_x[p][v];
+                int16_t y = g_eng.scope_ring_y[p][v];
+                int32_t ax = x < 0 ? -x : x, ay = y < 0 ? -y : y;
+                rx[i][v] = x; ry[i][v] = y;
+                if (ax > peak) peak = ax;
+                if (ay > peak) peak = ay;
+            }
+        }
+
+        draw_reticle_box(6, 4, 166, 96);
+        for (i = 10u; i < 168u; i += 5u) cv_pset((int32_t)i, 52, SK_BDR);
+        for (i = 8u; i < 96u; i += 5u)   cv_pset(89, (int32_t)i, SK_BDR);
+
+        for (v = 0u; v < SKR_NV; v++) {
+            int32_t px0 = 89, py0 = 52;
+            if ((g_eng.voice_mute_mask >> v) & 1u) continue;
+            for (i = 0u; i < SKR_SCOPE_PTS; i++) {
+                int32_t px1 = 89 + ((int32_t)rx[i][v] * 73) / peak;
+                int32_t py1 = 52 - ((int32_t)ry[i][v] * 41) / peak;
+                if (px1 < 9) px1 = 9; else if (px1 > 168) px1 = 168;
+                if (py1 < 7) py1 = 7; else if (py1 > 96)  py1 = 96;
+                if (i > 0u) {
+                    uint16_t col = (i >= 18u) ? VCOL[v] : VCOL_DIM[v];
+                    cv_line(px0, py0, px1, py1, col);
+                }
+                px0 = px1; py0 = py1;
+            }
+            cv_rect(px0 - 1, py0 - 1, 3, 3, C_WHITE);
+        }
+
+        for (v = 0u; v < SKR_NV; v++) {
+            int32_t bx = 178 + (int32_t)v * 15;
+            int32_t segs = ((int32_t)g_eng.voice_lvl[v] * 22) / peak;
+            int32_t s;
+            if (segs > 22) segs = 22;
+            cv_pill(bx - 1, 4, 12, 96, SK_PANEL, SK_BDR);
+            if ((g_eng.voice_mute_mask >> v) & 1u) {
+                cv_rect(bx + 1, 88, 8, 8, SK_RED);
+            } else {
+                for (s = 0; s < 22; s++) {
+                    int32_t sy = 94 - s * 4;
+                    uint16_t sc = (s < segs) ? ((s == segs - 1) ? C_WHITE : VCOL[v]) : SK_CARD;
+                    cv_rect(bx + 1, sy, 8, 3, sc);
+                }
+            }
+        }
+    } else if (g_set.viz_mode == VIZ_VECTOR) {
+        int16_t wl[64], wr[64];
+        int32_t peak = 1800, px0 = 120, py0 = 52;
+        for (i = 0u; i < 64u; i++) {
+            int16_t l = wave_snap_l[i], r = wave_snap_r[i];
+            int32_t ms = (l + r) >> 1, sd = (l - r) >> 1;
+            int32_t am = ms < 0 ? -ms : ms, as = sd < 0 ? -sd : sd;
+            wl[i] = (int16_t)ms; wr[i] = (int16_t)sd;
+            if (am > peak) peak = am;
+            if (as > peak) peak = as;
+        }
+        draw_reticle_box(6, 4, 228, 96);
+        cv_line(120, 8, 212, 52, SK_BDR);
+        cv_line(212, 52, 120, 96, SK_BDR);
+        cv_line(120, 96, 28, 52, SK_BDR);
+        cv_line(28, 52, 120, 8, SK_BDR);
+        for (i = 28u; i <= 212u; i += 6u) cv_pset((int32_t)i, 52, SK_CARD);
+        for (i = 8u; i <= 96u; i += 5u)   cv_pset(120, (int32_t)i, SK_CARD);
+
+        for (i = 0u; i < 64u; i++) {
+            int32_t px1 = 120 + ((int32_t)wl[i] * 86) / peak;
+            int32_t py1 = 52  - ((int32_t)wr[i] * 41) / peak;
+            if (px1 < 10) px1 = 10; else if (px1 > 229) px1 = 229;
+            if (py1 < 7)  py1 = 7;  else if (py1 > 96)  py1 = 96;
+            if (i > 0u) cv_line(px0, py0, px1, py1, i >= 32u ? SK_CYA : SK_ACC);
+            px0 = px1; py0 = py1;
+        }
+        cv_rect(px0 - 1, py0 - 1, 3, 3, C_WHITE);
+    } else if (g_set.viz_mode == VIZ_SCOPE) {
+        int16_t wl[64], wr[64];
+        uint32_t trig = 0u;
+        int32_t peak = 1800;
+        for (i = 0u; i < 64u; i++) {
+            int32_t al, ar;
+            wl[i] = wave_snap_l[i]; wr[i] = wave_snap_r[i];
+            al = wl[i] < 0 ? -wl[i] : wl[i]; ar = wr[i] < 0 ? -wr[i] : wr[i];
+            if (al > peak) peak = al;
+            if (ar > peak) peak = ar;
+            if (!trig && i > 0u && i < 28u && wl[i - 1u] < 0 && wl[i] >= 0) trig = i;
+        }
+        draw_reticle_box(6, 4, 228, 96);
+        for (i = 10u; i < 230u; i += 6u) cv_pset((int32_t)i, 52, SK_BDR);
+        for (i = 60u; i < 230u; i += 58u) {
+            uint32_t y;
+            for (y = 8u; y < 96u; y += 6u) cv_pset((int32_t)i, (int32_t)y, SK_CARD);
+        }
+        for (i = 0u; i < 35u; i++) {
+            uint32_t s0 = trig + i, s1 = trig + i + 1u;
+            if (s1 >= 64u) break;
+            int32_t x0 = 10 + (int32_t)(i * 220u / 35u);
+            int32_t x1 = 10 + (int32_t)((i + 1u) * 220u / 35u);
+            int32_t yl0 = 52 - ((int32_t)wl[s0] * 40) / peak;
+            int32_t yl1 = 52 - ((int32_t)wl[s1] * 40) / peak;
+            int32_t yr0 = 52 - ((int32_t)wr[s0] * 40) / peak;
+            int32_t yr1 = 52 - ((int32_t)wr[s1] * 40) / peak;
+            cv_line(x0, yr0, x1, yr1, VCOL_DIM[1]);
+            cv_line_thick(x0, yl0, x1, yl1, SK_CYA);
+        }
+    } else if (g_set.viz_mode == VIZ_SPEC) {
+        int16_t wl[64], wr[64];
+        int32_t peak = 2000;
+        for (i = 0u; i < 64u; i++) { wl[i] = wave_snap_l[i]; wr[i] = wave_snap_r[i]; }
+        skr_fx_update_spec(&g_fx, wl, wr, 64u);
+        for (i = 0u; i < SKR_SPEC_BANDS; i++) {
+            uint16_t cur = g_fx.spec_band[i];
+            if ((int32_t)cur > peak) peak = (int32_t)cur;
+            if (cur > spec_peak[i]) spec_peak[i] = cur;
+            else if (spec_peak[i] > 280u) spec_peak[i] -= 280u;
+            else spec_peak[i] = 0u;
+            if ((int32_t)spec_peak[i] > peak) peak = (int32_t)spec_peak[i];
+        }
+        draw_reticle_box(6, 4, 228, 96);
+        for (i = 0u; i < SKR_SPEC_BANDS; i++) {
+            int32_t bx = 11 + (int32_t)i * 18;
+            int32_t segs = ((int32_t)g_fx.spec_band[i] * 21) / peak;
+            int32_t pseg = ((int32_t)spec_peak[i] * 21) / peak;
+            int32_t s;
+            uint16_t col = i < 4u ? SK_ACC : (i < 8u ? SK_CYA : SK_AMB);
+            if (segs > 21) segs = 21;
+            if (pseg > 21) pseg = 21;
+            for (s = 0; s < 21; s++) {
+                int32_t sy = 92 - s * 4;
+                cv_rect(bx, sy, 13, 3, (s < segs) ? col : SK_CARD);
+            }
+            if (pseg > 0) cv_rect(bx, 92 - (pseg - 1) * 4, 13, 2, C_WHITE);
+        }
+    } else {
+        char b[28], *p;
+        int32_t peak = 1800, cx = 56, cy = 52, R = 36;
+        int32_t px[4], py[4];
+        const int32_t dx[4] = {0, 1, 0, -1}, dy[4] = {-1, 0, 1, 0};
+
+        draw_reticle_box(6, 4, 100, 96);
+        cv_line(cx, cy - R, cx + R, cy, SK_BDR);
+        cv_line(cx + R, cy, cx, cy + R, SK_BDR);
+        cv_line(cx, cy + R, cx - R, cy, SK_BDR);
+        cv_line(cx - R, cy, cx, cy - R, SK_BDR);
+        cv_line(cx, cy - (R >> 1), cx + (R >> 1), cy, SK_CARD);
+        cv_line(cx + (R >> 1), cy, cx, cy + (R >> 1), SK_CARD);
+        cv_line(cx, cy + (R >> 1), cx - (R >> 1), cy, SK_CARD);
+        cv_line(cx - (R >> 1), cy, cx, cy - (R >> 1), SK_CARD);
+        cv_line(cx - R, cy, cx + R, cy, SK_BDR);
+        cv_line(cx, cy - R, cx, cy + R, SK_BDR);
+
+        for (v = 0u; v < SKR_NV; v++) {
+            if ((int32_t)g_eng.voice_lvl[v] > peak) peak = (int32_t)g_eng.voice_lvl[v];
+        }
+        for (v = 0u; v < SKR_NV; v++) {
+            int32_t mag = ((g_eng.voice_mute_mask >> v) & 1u) ? 3 : (5 + ((int32_t)g_eng.voice_lvl[v] * (R - 5)) / peak);
+            px[v] = cx + dx[v] * mag;
+            py[v] = cy + dy[v] * mag;
+        }
+        for (v = 0u; v < SKR_NV; v++) {
+            uint32_t n = (v + 1u) & 3u;
+            cv_line_thick(px[v], py[v], px[n], py[n], SK_CYA);
+        }
+        for (v = 0u; v < SKR_NV; v++) {
+            cv_rect(px[v] - 2, py[v] - 2, 4, 4, ((g_eng.voice_mute_mask >> v) & 1u) ? SK_RED : VCOL[v]);
+        }
+
+        cv_pill(112, 4, 122, 29, SK_CARD, SK_BDR);
+        p = put_str(b, "FLOW "); put_i32(p, (int32_t)g_eng.patch.flow + g_eng.mod_flow);
+        cv_text_over(118, 10, &FONT_S, b, SK_CYA);
+
+        cv_pill(112, 37, 122, 29, SK_CARD, SK_BDR);
+        p = put_str(b, "SCL "); put_str(p, SCALE_NAME[g_mod.scale_id % 7u]);
+        cv_text_over(118, 43, &FONT_S, b, SK_AMB);
+
+        cv_pill(112, 70, 122, 30, SK_CARD, SK_BDR);
+        p = put_str(b, KIT_NAME[g_drums.kit_id % DRM_NUM_KITS]); p = put_str(p, " "); put_u32(p, g_mod.pat_len);
+        cv_text_over(118, 76, &FONT_S, b, SK_ACC);
+    }
+
+    cv_blit(0u, 32u);
+}
+
+/* ---- Fullscreen 240x240 Reactive Visualizer (3x 240x80 strips = 0 extra .pool) ---- */
+static void draw_visualizer_fullscreen(void)
+{
+    int16_t rx[SKR_SCOPE_PTS][SKR_NV], ry[SKR_SCOPE_PTS][SKR_NV];
+    int16_t wl[64], wr[64];
+    uint16_t vlvl[SKR_NV];
+    int32_t peak = 1800, peak_wave = 1800;
+    uint32_t idx0 = g_eng.scope_idx, i, v, strip, trig = 0u;
+    uint8_t show_hud = (viz_hud_ms && (fm1_ms - viz_hud_ms < 1600u)) ? 1u : 0u;
+    uint8_t show_ban = (banner_ms && (fm1_ms - banner_ms < 1300u)) ? 1u : 0u;
+    int32_t kick_pulse = g_drums.bd_env >> 10; /* 0..31 */
+    uint8_t trk_act[4];
+
+    for (v = 0u; v < SKR_NV; v++) {
+        vlvl[v] = g_eng.voice_lvl[v];
+        if ((int32_t)vlvl[v] > peak) peak = (int32_t)vlvl[v];
+    }
+    for (i = 0u; i < SKR_SCOPE_PTS; i++) {
+        uint32_t p = (idx0 + i) & (SKR_SCOPE_PTS - 1u);
+        for (v = 0u; v < SKR_NV; v++) {
+            int16_t x = g_eng.scope_ring_x[p][v], y = g_eng.scope_ring_y[p][v];
+            int32_t ax = x < 0 ? -x : x, ay = y < 0 ? -y : y;
+            rx[i][v] = x; ry[i][v] = y;
+            if (ax > peak) peak = ax;
+            if (ay > peak) peak = ay;
+        }
+    }
+    for (i = 0u; i < 64u; i++) {
+        int32_t al, ar;
+        wl[i] = wave_snap_l[i]; wr[i] = wave_snap_r[i];
+        al = wl[i] < 0 ? -wl[i] : wl[i]; ar = wr[i] < 0 ? -wr[i] : wr[i];
+        if (al > peak_wave) peak_wave = al;
+        if (ar > peak_wave) peak_wave = ar;
+        if (!trig && i > 0u && i < 28u && wl[i - 1u] < 0 && wl[i] >= 0) trig = i;
+    }
+    if (g_set.viz_mode == VIZ_SPEC) {
+        skr_fx_update_spec(&g_fx, wl, wr, 64u);
+        for (i = 0u; i < SKR_SPEC_BANDS; i++) {
+            uint16_t cur = g_fx.spec_band[i];
+            if (cur > spec_peak[i]) spec_peak[i] = cur;
+            else if (spec_peak[i] > 280u) spec_peak[i] -= 280u;
+            else spec_peak[i] = 0u;
+        }
+    }
+    trk_act[0] = ((uint32_t)vlvl[0] + vlvl[1] + vlvl[2] + vlvl[3]) > 800u;
+    trk_act[1] = ((g_drums.bd_env | g_drums.sd_env | g_drums.ch_env | g_drums.oh_env | g_drums.cp_env | g_drums.pc_env) > 400);
+    trk_act[2] = (g_syn.bass_env > 400);
+    trk_act[3] = (g_syn.lead_env > 400);
+
+    for (strip = 0u; strip < 3u; strip++) {
+        uint32_t sy = strip * 80u;
+        cv_begin(240u, 80u, SK_BG);
+        cv_oy = -(int32_t)sy;
+
+        /* Top Slim Header (y = 0..17) */
+        cv_rect(0, 0, 240, 17, SK_HDR);
+        cv_pill(3, 2, 26, 13, SK_CYA, SK_CYA);
+        cv_text_cx(16, 1, &FONT_S, "GoM", SK_BG);
+        cv_text_over(33, 2, &FONT_S, skr_preset_name(cur_preset), SK_TXT);
+        cv_pill(116, 2, 34, 13, SK_CARD, SK_ACC);
+        cv_text_cx(133, 1, &FONT_S, TOPO_NAME[g_eng.patch.topology & 3u], SK_ACC);
+        cv_pill(153, 2, 30, 13, SK_CARD, SK_CYA);
+        cv_text_cx(168, 1, &FONT_S, VIZ_NAME[g_set.viz_mode % VIZ_COUNT], SK_CYA);
+        for (i = 0u; i < 4u; i++) {
+            uint16_t tc = ((g_mod.track_mute_mask >> i) & 1u) ? SK_RED : (trk_act[i] ? VCOL[i] : SK_CARD);
+            cv_rect(188 + (int32_t)i * 12, 6, 9, 5, tc);
+        }
+        cv_rect(0, 17, 240, 1, SK_BDR);
+
+        /* Reactive Main Canvas (y = 18..236) */
+        if (g_set.viz_mode == VIZ_XY) {
+            int32_t cy = 126, cx = 120;
+            for (i = 16u; i < 224u; i += 8u) cv_pset((int32_t)i, cy, SK_CARD);
+            for (i = 26u; i < 226u; i += 8u) cv_pset(cx, (int32_t)i, SK_CARD);
+            cv_hex(cx, cy, 42 + (kick_pulse >> 1), (uint8_t)(fm1_ms >> 5), SK_BDR, 0u, 0u, SK_BDR);
+            for (v = 0u; v < SKR_NV; v++) {
+                int32_t px0 = cx, py0 = cy;
+                if ((g_eng.voice_mute_mask >> v) & 1u) continue;
+                for (i = 0u; i < SKR_SCOPE_PTS; i++) {
+                    int32_t px1 = cx + ((int32_t)rx[i][v] * 104) / peak;
+                    int32_t py1 = cy - ((int32_t)ry[i][v] * 92) / peak;
+                    if (px1 < 6) px1 = 6; else if (px1 > 233) px1 = 233;
+                    if (py1 < 22) py1 = 22; else if (py1 > 230) py1 = 230;
+                    if (i > 0u) cv_line(px0, py0, px1, py1, (i >= 18u) ? VCOL[v] : VCOL_DIM[v]);
+                    px0 = px1; py0 = py1;
+                }
+                cv_rect(px0 - 2, py0 - 2, 4, 4, C_WHITE);
+            }
+        } else if (g_set.viz_mode == VIZ_VECTOR) {
+            int32_t cx = 120, cy = 126, px0 = cx, py0 = cy;
+            cv_line(cx, 24, 224, cy, SK_BDR); cv_line(224, cy, cx, 228, SK_BDR);
+            cv_line(cx, 228, 16, cy, SK_BDR); cv_line(16, cy, cx, 24, SK_BDR);
+            for (i = 0u; i < 64u; i++) {
+                int32_t ms = (wl[i] + wr[i]) >> 1, sd = (wl[i] - wr[i]) >> 1;
+                int32_t px1 = cx + (ms * 102) / peak_wave;
+                int32_t py1 = cy - (sd * 92) / peak_wave;
+                if (px1 < 8) px1 = 8; else if (px1 > 232) px1 = 232;
+                if (py1 < 22) py1 = 22; else if (py1 > 230) py1 = 230;
+                if (i > 0u) cv_line(px0, py0, px1, py1, i >= 32u ? SK_CYA : SK_ACC);
+                px0 = px1; py0 = py1;
+            }
+            cv_rect(px0 - 2, py0 - 2, 4, 4, C_WHITE);
+        } else if (g_set.viz_mode == VIZ_SCOPE) {
+            int32_t cy = 126;
+            for (i = 10u; i < 230u; i += 8u) cv_pset((int32_t)i, cy, SK_BDR);
+            for (i = 0u; i < 35u; i++) {
+                uint32_t s0 = trig + i, s1 = trig + i + 1u;
+                int32_t x0, x1, yl0, yl1, yr0, yr1;
+                if (s1 >= 64u) break;
+                x0 = 8 + (int32_t)(i * 224u / 35u);
+                x1 = 8 + (int32_t)((i + 1u) * 224u / 35u);
+                yl0 = cy - ((int32_t)wl[s0] * 92) / peak_wave;
+                yl1 = cy - ((int32_t)wl[s1] * 92) / peak_wave;
+                yr0 = cy - ((int32_t)wr[s0] * 92) / peak_wave;
+                yr1 = cy - ((int32_t)wr[s1] * 92) / peak_wave;
+                cv_line(x0, yr0, x1, yr1, VCOL_DIM[1]);
+                cv_line_thick(x0, yl0, x1, yl1, SK_CYA);
+            }
+        } else if (g_set.viz_mode == VIZ_SPEC) {
+            int32_t sp_pk = 2000;
+            for (i = 0u; i < SKR_SPEC_BANDS; i++) if ((int32_t)spec_peak[i] > sp_pk) sp_pk = (int32_t)spec_peak[i];
+            for (i = 0u; i < SKR_SPEC_BANDS; i++) {
+                int32_t bx = 9 + (int32_t)i * 19;
+                int32_t segs = ((int32_t)g_fx.spec_band[i] * 34) / sp_pk;
+                int32_t pseg = ((int32_t)spec_peak[i] * 34) / sp_pk;
+                int32_t s;
+                uint16_t col = i < 4u ? SK_ACC : (i < 8u ? SK_CYA : SK_AMB);
+                if (segs > 34) segs = 34; if (pseg > 34) pseg = 34;
+                for (s = 0; s < 34; s++) cv_rect(bx, 224 - s * 6, 15, 4, (s < segs) ? col : SK_CARD);
+                if (pseg > 0) cv_rect(bx, 224 - (pseg - 1) * 6, 15, 2, C_WHITE);
+            }
+        } else {
+            int32_t cx = 120, cy = 126, R = 84;
+            int32_t px[4], py[4];
+            const int32_t dx[4] = {0, 1, 0, -1}, dy[4] = {-1, 0, 1, 0};
+            cv_line(cx, cy - R, cx + R, cy, SK_BDR); cv_line(cx + R, cy, cx, cy + R, SK_BDR);
+            cv_line(cx, cy + R, cx - R, cy, SK_BDR); cv_line(cx - R, cy, cx, cy - R, SK_BDR);
+            cv_hex(cx, cy, 18 + kick_pulse + (g_syn.bass_env >> 11), (uint8_t)(fm1_ms >> 4), SK_AMB, 1u, 0u, SK_AMB);
+            for (v = 0u; v < SKR_NV; v++) {
+                int32_t mag = ((g_eng.voice_mute_mask >> v) & 1u) ? 6 : (10 + ((int32_t)vlvl[v] * (R - 10)) / peak);
+                px[v] = cx + dx[v] * mag; py[v] = cy + dy[v] * mag;
+            }
+            for (v = 0u; v < SKR_NV; v++) cv_line_thick(px[v], py[v], px[(v + 1u) & 3u], py[(v + 1u) & 3u], SK_CYA);
+            for (v = 0u; v < SKR_NV; v++) cv_rect(px[v] - 3, py[v] - 3, 6, 6, ((g_eng.voice_mute_mask >> v) & 1u) ? SK_RED : VCOL[v]);
+        }
+
+        /* Auto-hiding bottom modulation HUD (y = 204..238) */
+        if (show_ban) {
+            cv_pill(8, 212, 224, 22, SK_AMB, SK_AMB);
+            cv_text_cx(120, 214, &FONT_S, banner_txt, SK_BG);
+        } else if (show_hud) {
+            uint16_t vals[4] = {g_eng.patch.macro_pitch, g_eng.patch.macro_cutoff, g_eng.patch.macro_delay, g_eng.patch.flow};
+            const char *lbl[4] = {"PTC", "CUT", "DEL", "FLW"};
+            cv_pill(4, 204, 232, 32, SK_PANEL, SK_BDR);
+            for (i = 0u; i < 4u; i++) {
+                int32_t x = 10 + (int32_t)i * 56, bw = ((int32_t)vals[i] * 46) / 1023;
+                cv_text_over(x, 207, &FONT_S, lbl[i], VCOL[i]);
+                cv_rect(x, 224, 46, 5, SK_CARD);
+                if (bw > 0) cv_rect(x, 224, bw, 5, VCOL[i]);
+            }
+        }
+        cv_blit(0u, sy);
+    }
+    cv_oy = 0;
+}
+
+/* ---- Boutique Hardware Parameter Dock (240x104 at y = 136) ---- */
+typedef struct {
+    const char *lbl;
+    int32_t val, lo, hi;
+    const char *str;
+    uint8_t hi_flag;
+} dock_card_t;
+
+static const char *drop_label(uint8_t flags)
+{
+    if (flags == 0u) return "OFF";
+    if (flags == PERF_LP_DIVE) return "LP";
+    if (flags == PERF_HP_DROP) return "HP";
+    if (flags == PERF_CRUSH_BLAST) return "CRSH";
+    if (flags == PERF_ECHO_THROW) return "ECHO";
+    return "MIX";
+}
+
+static void note_name_str(uint8_t note, char *out)
+{
+    static const char *const N12[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+    char *p = put_str(out, N12[note % 12u]);
+    int32_t oct = (int32_t)(note / 12u) - 1;
+    put_i32(p, oct);
+}
+
+static void draw_dock_cards(const char *status, const dock_card_t c[4])
+{
+    char b[24];
+    uint32_t i;
+
+    cv_begin(240u, 104u, SK_BG);
+    cv_rect(0, 0, 240, 1, SK_BDR);
+
+    if (banner_ms && (fm1_ms - banner_ms < 1300u)) {
+        cv_pill(4, 3, 232, 18, SK_AMB, SK_AMB);
+        cv_text_cx(120, 4, &FONT_S, banner_txt, SK_BG);
+    } else {
+        cv_rect(0, 1, 240, 20, SK_PANEL);
+        cv_rect(4, 4, 3, 14, SK_CYA);
+        cv_text_over(11, 3, &FONT_S, status, SK_TXT);
+    }
+
+    for (i = 0u; i < 4u; i++) {
+        int32_t x = 4 + (int32_t)i * 59;
+        uint8_t hi = c[i].hi_flag ? 1u : 0u;
+        uint16_t card_bdr = hi ? SK_AMB : SK_BDR;
+        uint16_t top_col  = hi ? SK_AMB : VCOL[i];
+        int32_t span = c[i].hi - c[i].lo;
+        int32_t clamped, segs, sg;
+        if (span <= 0) span = 1;
+        clamped = c[i].val < c[i].lo ? c[i].lo : (c[i].val > c[i].hi ? c[i].hi : c[i].val);
+        if (c[i].lo == 0 && c[i].hi == 1) segs = c[i].val ? 9 : 0;
+        else segs = ((clamped - c[i].lo) * 9 + (span >> 1)) / span;
+        if (segs > 9) segs = 9;
+
+        cv_pill(x, 24, 55, 76, SK_CARD, card_bdr);
+        cv_rect(x + 2, 25, 51, 2, top_col);
+        cv_text_cx(x + 28, 31, &FONT_S, c[i].lbl, SK_DIM);
+
+        for (sg = 0; sg < 9; sg++) {
+            int32_t sx = x + 5 + sg * 5;
+            uint16_t sc = (sg < segs) ? ((sg == segs - 1) ? C_WHITE : VCOL[i]) : SK_PANEL;
+            cv_rect(sx, 53, 4, 7, sc);
+        }
+
+        if (c[i].str) {
+            cv_text_cx(x + 28, 71, &FONT_S, c[i].str, hi ? SK_AMB : SK_TXT);
+        } else {
+            put_i32(b, c[i].val);
+            cv_text_cx(x + 28, 71, &FONT_S, b, hi ? SK_AMB : SK_TXT);
+        }
+    }
+    cv_blit(0u, 136u);
+}
+
+static void draw_dock(const char *status, const char *n1, int32_t v1,
+                      const char *n2, int32_t v2, const char *n3, int32_t v3,
+                      const char *n4, int32_t v4, int32_t maxv)
+{
+    dock_card_t c[4] = {
+        {n1, v1, 0, maxv, 0, 0u},
+        {n2, v2, 0, maxv, 0, 0u},
+        {n3, v3, 0, maxv, 0, 0u},
+        {n4, v4, 0, maxv, 0, 0u},
+    };
+    draw_dock_cards(status, c);
+}
+
+static void draw_mixer_stage(void)
+{
+    uint16_t lvls[4] = {skrw_mix_lvl, g_drums.master_lvl, g_syn.bass_lvl, g_syn.lead_lvl};
+    int32_t envs[4];
+    uint32_t i;
+    envs[0] = ((int32_t)g_eng.voice_lvl[0] + (int32_t)g_eng.voice_lvl[1] +
+               (int32_t)g_eng.voice_lvl[2] + (int32_t)g_eng.voice_lvl[3]) >> 2;
+    envs[1] = (g_drums.bd_env | g_drums.sd_env | g_drums.ch_env |
+               g_drums.oh_env | g_drums.cp_env | g_drums.pc_env);
+    envs[2] = g_syn.bass_env;
+    envs[3] = g_syn.lead_env;
+
+    cv_begin(240u, 104u, SK_BG);
+    cv_text_over(6, 2, &FONT_S, "4-TRACK MIXER", SK_CYA);
+    cv_text_over(114, 2, &FONT_S, g_mod.fill_active ? "FILL 1/32!" : (g_eng.comb_freeze ? "FREEZE ON" : "HOME+W1-4:QM"),
+                 (g_mod.fill_active || g_eng.comb_freeze) ? SK_AMB : SK_DIM);
+
+    for (i = 0u; i < 4u; i++) {
+        int32_t x = 6 + (int32_t)i * 58;
+        uint8_t muted = (uint8_t)((g_mod.track_mute_mask >> i) & 1u);
+        uint8_t soloed = (uint8_t)((solo_track_mask >> i) & 1u);
+        int32_t h = ((int32_t)lvls[i] * 42) / 1023;
+        int32_t mh = (envs[i] > 32767 ? 32767 : envs[i]) * 42 / 32767;
+        cv_pill(x, 19, 54, 70, SK_PANEL, muted ? SK_RED : (soloed ? SK_AMB : VCOL[i]));
+        cv_text_cx(x + 27, 21, &FONT_S, TRK_NAME[i], muted ? SK_RED : (soloed ? SK_AMB : VCOL[i]));
+        if (muted) {
+            cv_pill(x + 6, 46, 42, 18, SK_RED, SK_RED);
+            cv_text_cx(x + 27, 47, &FONT_S, "MUTE", C_WHITE);
+        } else {
+            cv_rect(x + 8, 83 - h, 20, h, VCOL_DIM[i]);
+            if (h > 1) cv_rect(x + 6, 82 - h, 24, 2, C_WHITE);
+            cv_rect(x + 34, 83 - mh, 12, mh, soloed ? SK_AMB : VCOL[i]);
+            if (soloed) cv_rect(x + 4, 21, 5, 5, SK_AMB);
+        }
+    }
+    cv_text_cx(120, 90, &FONT_S, "W1-4:MUT B1-4:SOL W5:ALL W6:FL", SK_DIM);
+    cv_blit(0u, 32u);
+}
+
+static const char *drm_fx_label(uint8_t mask)
+{
+    if (mask & DRM_FX_RATCHET) return "RATCHET";
+    if (mask & DRM_FX_FILL)    return "FILL32";
+    if (mask & DRM_FX_NOKICK)  return "NOKICK";
+    if (mask & DRM_FX_CRUSH)   return "GRIT";
+    if (mask & DRM_FX_SLAM)    return "SLAM!";
+    return 0;
+}
+
+static void draw_drum_stage(void)
+{
+    char b[24], *p;
+    const char *dfx = drm_fx_label(g_drums.live_fx_mask);
+    int32_t envs[6];
+    uint32_t i;
+    envs[0] = g_drums.bd_env;
+    envs[1] = g_drums.sd_env > g_drums.sd_n_env ? g_drums.sd_env : g_drums.sd_n_env;
+    envs[2] = g_drums.ch_env;
+    envs[3] = g_drums.oh_env;
+    envs[4] = g_drums.cp_env;
+    envs[5] = g_drums.pc_env;
+
+    cv_begin(240u, 104u, SK_BG);
+    cv_pill(6, 2, 74, 17, SK_CARD, SK_ACC);
+    cv_text_cx(43, 2, &FONT_S, KIT_NAME[g_drums.kit_id % DRM_NUM_KITS], SK_ACC);
+    p = put_str(b, "PAD:"); put_str(p, LANE_NAME[seq_drum_lane % 6u]);
+    cv_pill(84, 2, 62, 17, SK_CARD, SK_AMB);
+    cv_text_cx(115, 2, &FONT_S, b, SK_AMB);
+    if (dfx) {
+        cv_pill(150, 2, 84, 17, SK_RED, SK_RED);
+        cv_text_cx(192, 2, &FONT_S, dfx, C_WHITE);
+    } else if (g_mod.fill_active) {
+        cv_pill(150, 2, 84, 17, SK_RED, SK_RED);
+        cv_text_cx(192, 2, &FONT_S, "FILL 1/32", C_WHITE);
+    } else if (g_mod.live_rec) {
+        cv_pill(150, 2, 84, 17, SK_RED, SK_RED);
+        cv_text_cx(192, 2, &FONT_S, "OVERDUB", C_WHITE);
+    } else {
+        cv_text_over(152, 3, &FONT_S, "W:PADS", SK_DIM);
+    }
+
+    for (i = 0u; i < 6u; i++) {
+        uint32_t col = i % 3u, row = i / 3u;
+        int32_t x = 6 + (int32_t)col * 77;
+        int32_t y = 22 + (int32_t)row * 33;
+        uint8_t muted = (uint8_t)((g_drums.mute_mask >> i) & 1u);
+        uint8_t hit = (!muted && envs[i] > 600) ? 1u : 0u;
+        uint8_t sel = (i == (seq_drum_lane % 6u)) ? 1u : 0u;
+        int32_t mw = muted ? 0 : ((envs[i] > 32767 ? 32767 : envs[i]) * 65) / 32767;
+        uint16_t fill = muted ? SK_BG : (hit ? SK_ACC : SK_CARD);
+        uint16_t bdr  = sel ? C_WHITE : (muted ? SK_RED : SK_BDR);
+        cv_pill(x, y, 73, 29, fill, bdr);
+        cv_text_cx(x + 22, y + 4, &FONT_S, LANE_NAME[i], muted ? SK_RED : (hit ? SK_BG : SK_TXT));
+        cv_text_over(x + 42, y + 4, &FONT_S, muted ? "MT" : (sel ? "SEL" : "OK"),
+                     muted ? SK_RED : (hit ? SK_BG : (sel ? SK_AMB : SK_DIM)));
+        if (mw > 0) cv_rect(x + 4, y + 23, mw, 3, hit ? SK_BG : SK_ACC);
+    }
+    cv_text_cx(120, 89, &FONT_S, "B1-6:SEL B7-11:DFX W1-12:PADS", SK_DIM);
+    cv_blit(0u, 32u);
+}
+
+static const char *syn_fx_label(uint8_t mask)
+{
+    if (mask & SYN_FX_SCREAM) return "ACID!";
+    if (mask & SYN_FX_OPEN)   return "OPEN!";
+    if (mask & SYN_FX_OCT)    return "OCT+1";
+    if (mask & SYN_FX_DRIVE)  return "DRIVE";
+    if (mask & SYN_FX_ECHO)   return "ECHO!";
+    return 0;
+}
+
+static void draw_synth_stage(uint8_t is_lead)
+{
+    char b[28], nbuf[8], *p;
+    const char *sfx = syn_fx_label(g_syn.live_fx_mask);
+    int32_t env_w, cut_w, res_w;
+    uint16_t col = is_lead ? SK_PNK : SK_AMB;
+    const char *wname = is_lead ? LWAVE_NAME[g_syn.lead_wave % 5u] : BWAVE_NAME[g_syn.bass_wave % 5u];
+    int32_t env_v = is_lead ? g_syn.lead_env : g_syn.bass_env;
+    int32_t cut_v = is_lead ? g_syn.lead_cut : g_syn.bass_cut;
+    int32_t res_v = is_lead ? g_syn.lead_res : g_syn.bass_res;
+
+    note_name_str(last_syn_note, nbuf);
+    env_w = (env_v * 140) / 32767; if (env_w > 140) env_w = 140;
+    cut_w = (cut_v * 140) / 1023;  if (cut_w > 140) cut_w = 140;
+    res_w = (res_v * 140) / 1023;  if (res_w > 140) res_w = 140;
+
+    cv_begin(240u, 104u, SK_BG);
+    cv_pill(6, 3, 66, 18, col, col);
+    cv_text_cx(39, 4, &FONT_S, is_lead ? "TR4 LEAD" : "TR3 BASS", SK_BG);
+    cv_pill(76, 3, 56, 18, SK_CARD, col);
+    cv_text_cx(104, 4, &FONT_S, wname, col);
+    if (sfx) {
+        cv_pill(136, 3, 98, 18, SK_RED, SK_RED);
+        cv_text_cx(185, 4, &FONT_S, sfx, C_WHITE);
+    } else {
+        p = put_str(b, nbuf);
+        if (syn_acc_lock) put_str(p, is_lead ? " CHD" : " ACC");
+        cv_pill(136, 3, 98, 18, g_mod.live_rec ? SK_RED : SK_CARD, syn_acc_lock ? SK_AMB : SK_BDR);
+        cv_text_cx(185, 4, &FONT_S, b, g_mod.live_rec ? C_WHITE : (syn_acc_lock ? SK_AMB : SK_TXT));
+    }
+
+    draw_reticle_box(6, 25, 228, 60);
+    cv_text_over(14, 30, &FONT_S, "ENV", SK_DIM);
+    cv_rect(64, 34, 140, 8, SK_CARD);
+    if (env_w > 0) cv_rect(64, 34, env_w, 8, col);
+
+    cv_text_over(14, 47, &FONT_S, "CUT", SK_DIM);
+    cv_rect(64, 51, 140, 8, SK_CARD);
+    if (cut_w > 0) cv_rect(64, 51, cut_w, 8, SK_ACC);
+
+    cv_text_over(14, 64, &FONT_S, "RES", SK_DIM);
+    cv_rect(64, 68, 140, 8, SK_CARD);
+    if (res_w > 0) cv_rect(64, 68, res_w, 8, SK_CYA);
+
+    cv_text_cx(120, 89, &FONT_S, "W:SCL B1-5:WAV B6:LK B7-11:SFX", SK_DIM);
+    cv_blit(0u, 32u);
+}
+
+static void draw_edit_stage(void)
+{
+    char b[36], *p;
+    uint32_t v;
+    cv_begin(240u, 104u, SK_BG);
+
+    cv_pill(6, 3, 98, 17, SK_CARD, SK_ACC);
+    p = put_str(b, "BAR:"); put_str(p, BAR_NAME[edit_fn & 7u]);
+    cv_text_cx(55, 3, &FONT_S, b, SK_ACC);
+    cv_text_over(112, 4, &FONT_S, "EDIT+K1..4=MUTE", SK_DIM);
+
+    for (v = 0u; v < SKR_NV; v++) {
+        int32_t bx = 12 + (int32_t)v * 56;
+        int32_t h = ((int32_t)g_eng.patch.bars[edit_fn][v] * 68) / 1023;
+        uint8_t muted = (uint8_t)((g_eng.voice_mute_mask >> v) & 1u);
+        cv_pill(bx, 24, 46, 76, SK_PANEL, SK_BDR);
+        cv_rect(bx + 2, 41, 4, 1, SK_BDR);
+        cv_rect(bx + 2, 58, 6, 1, SK_BDR);
+        cv_rect(bx + 2, 75, 4, 1, SK_BDR);
+        if (muted) {
+            cv_rect(bx + 8, 86, 30, 8, SK_RED);
+        } else if (h > 0) {
+            cv_rect(bx + 8, 94 - h, 30, h, VCOL[v]);
+            cv_rect(bx + 6, 93 - h, 34, 2, C_WHITE);
+        }
+    }
+    cv_blit(0u, 32u);
+}
+
+static uint8_t seq_last_trk = 0u;
+
+static void draw_seq_stage(void)
+{
+    char b[36], nbuf[8], *p;
+    uint32_t i;
+    uint32_t trk = (sub[PAGE_SEQ] < 4u) ? sub[PAGE_SEQ] : seq_last_trk;
+    uint32_t bank_ofs = seq_bank * 16u;
+    uint32_t cur_idx = bank_ofs + seq_step_ofs;
+
+    cv_begin(240u, 104u, SK_BG);
+
+    if (sub[PAGE_SEQ] >= 4u) {
+        cv_pill(6, 2, 92, 18, SK_CARD, SK_AMB);
+        p = put_str(b, "TGT:"); put_str(p, TRK_NAME[seq_tool_trk % 5u]);
+        cv_text_cx(52, 3, &FONT_S, b, SK_AMB);
+        p = put_str(b, "BNK:"); b[4] = (char)('A' + (seq_bank & 3u)); b[5] = 0;
+        cv_pill(104, 2, 56, 18, SK_CARD, SK_CYA);
+        cv_text_cx(132, 3, &FONT_S, b, SK_CYA);
+        cv_pill(166, 2, 68, 18, g_mod.live_rec ? SK_RED : SK_CARD, g_mod.live_rec ? SK_RED : SK_BDR);
+        cv_text_cx(200, 3, &FONT_S, g_mod.live_rec ? "REC ON" : "REC OFF", g_mod.live_rec ? C_WHITE : SK_DIM);
+
+        cv_pill(6, 26, 110, 34, SK_CARD, SK_AMB);
+        cv_text_cx(61, 35, &FONT_S, "W1: GEN PAT", SK_AMB);
+        cv_pill(124, 26, 110, 34, SK_CARD, SK_CYA);
+        cv_text_cx(179, 35, &FONT_S, "W2: CPY BNK", SK_CYA);
+        cv_pill(6, 65, 110, 34, SK_CARD, SK_RED);
+        cv_text_cx(61, 74, &FONT_S, "W3: CLR TRK", SK_RED);
+        cv_pill(124, 65, 110, 34, g_mod.live_rec ? SK_RED : SK_CARD, SK_ACC);
+        cv_text_cx(179, 74, &FONT_S, "W4: L.OVERDUB", g_mod.live_rec ? C_WHITE : SK_ACC);
+        cv_blit(0u, 32u);
+        return;
+    }
+
+    /* Top Sequencer Header + Bank Tabs [A][B][C][D] */
+    cv_pill(4, 2, 46, 17, VCOL[trk], VCOL[trk]);
+    cv_text_cx(27, 2, &FONT_S, TRK_NAME[trk], SK_BG);
+
+    for (i = 0u; i < 4u; i++) {
+        int32_t bx = 54 + (int32_t)i * 20;
+        uint8_t in_len = (i * 16u < g_mod.pat_len) ? 1u : 0u;
+        uint8_t is_cur = (i == seq_bank) ? 1u : 0u;
+        uint8_t is_play_b = (g_mod.seq_playing && ((g_mod.seq_step >> 4) & 3u) == i) ? 1u : 0u;
+        char bk[2];
+        bk[0] = (char)('A' + i); bk[1] = 0;
+        cv_pill(bx, 2, 18, 17, is_cur ? SK_CYA : (in_len ? SK_CARD : SK_BG), is_cur ? SK_CYA : SK_BDR);
+        cv_text_cx(bx + 9, 2, &FONT_S, bk, is_cur ? SK_BG : (in_len ? SK_TXT : SK_DIM));
+        if (is_play_b) cv_rect(bx + 6, 2, 6, 2, C_WHITE);
+    }
+
+    if (trk == 1u) {
+        /* 6-Lane Genuine Drum Piano Roll (BD..PC x 16 steps) */
+        const char *dfx = drm_fx_label(g_drums.live_fx_mask);
+        uint32_t lane;
+        if (dfx) {
+            cv_pill(138, 2, 96, 17, SK_RED, SK_RED);
+            cv_text_cx(186, 2, &FONT_S, dfx, C_WHITE);
+        } else {
+            p = put_str(b, LANE_NAME[seq_drum_lane % 6u]);
+            p = put_str(p, " S"); put_u32(p, cur_idx + 1u);
+            cv_pill(138, 2, 96, 17, SK_CARD, SK_AMB);
+            cv_text_cx(186, 2, &FONT_S, b, SK_AMB);
+        }
+
+        for (lane = 0u; lane < DRM_NUM_VOICES; lane++) {
+            int32_t ry = 22 + (int32_t)lane * 13;
+            uint8_t sel_l = (lane == (seq_drum_lane % 6u)) ? 1u : 0u;
+            uint8_t muted = (uint8_t)((g_drums.mute_mask >> lane) & 1u);
+            if (sel_l) cv_rect(2, ry, 234, 12, SK_PANEL);
+            cv_text_over(4, ry - 1, &FONT_S, LANE_NAME[lane], muted ? SK_RED : (sel_l ? SK_AMB : SK_DIM));
+            for (i = 0u; i < 16u; i++) {
+                uint32_t abs_s = bank_ofs + i;
+                int32_t cx = 24 + (int32_t)i * 13;
+                uint8_t dm = g_mod.drum_steps[abs_s];
+                uint8_t on = (dm >> lane) & 1u;
+                uint8_t acc = (dm & DRM_BIT_ACC) ? 1u : 0u;
+                uint8_t is_play = (g_mod.seq_playing && abs_s == g_mod.seq_step) ? 1u : 0u;
+                uint8_t in_len = (abs_s < g_mod.pat_len) ? 1u : 0u;
+                uint16_t cell_c = is_play ? (on ? C_WHITE : SK_CARD) :
+                                  !in_len ? SK_BG :
+                                  on ? (sel_l ? SK_AMB : SK_ACC) : ((i & 3u) == 0u ? SK_CARD : SK_PANEL);
+                if (i == seq_step_ofs && sel_l) {
+                    cv_rect(cx, ry + 1, 11, 10, C_WHITE);
+                    cv_rect(cx + 1, ry + 2, 9, 8, cell_c);
+                } else {
+                    cv_rect(cx + 1, ry + 2, 9, 8, cell_c);
+                }
+                if (on && acc && !is_play) cv_rect(cx + 4, ry + 4, 3, 2, C_WHITE);
+            }
+        }
+    } else {
+        /* 16-Column Melodic Piano Roll (SKRW / BASS / LEAD) */
+        const char *sfx = syn_fx_label(g_syn.live_fx_mask);
+        int32_t prev_py = -1;
+        if (trk != 0u && sfx) {
+            cv_pill(138, 2, 96, 17, SK_RED, SK_RED);
+            cv_text_cx(186, 2, &FONT_S, sfx, C_WHITE);
+        } else {
+            int32_t sel_st = 0;
+            uint8_t sel_act = 0u, sel_sp = 0u;
+            if (trk == 0u) {
+                sel_act = g_mod.steps[cur_idx].active;
+                sel_st = g_mod.steps[cur_idx].note_offset;
+                sel_sp = g_mod.steps[cur_idx].accent;
+                note_name_str((uint8_t)(60 + sel_st), nbuf);
+            } else if (trk == 2u) {
+                sel_act = (g_mod.bass_steps[cur_idx].flags & STEP_BASS_ACT) ? 1u : 0u;
+                sel_st = g_mod.bass_steps[cur_idx].note;
+                sel_sp = (g_mod.bass_steps[cur_idx].flags & (STEP_BASS_SLIDE | STEP_BASS_ACC)) ? 1u : 0u;
+                note_name_str((uint8_t)(41 + g_eng.patch.transpose_st + sel_st), nbuf);
+            } else {
+                sel_act = (g_mod.lead_steps[cur_idx].flags & STEP_LEAD_ACT) ? 1u : 0u;
+                sel_st = g_mod.lead_steps[cur_idx].note;
+                sel_sp = (g_mod.lead_steps[cur_idx].flags & STEP_LEAD_CHORD) ? 1u : 0u;
+                note_name_str((uint8_t)(65 + g_eng.patch.transpose_st + sel_st), nbuf);
+            }
+            p = put_str(b, "S"); p = put_u32(p, cur_idx + 1u);
+            p = put_str(p, ":"); put_str(p, sel_act ? nbuf : "---");
+            cv_pill(138, 2, 96, 17, SK_CARD, sel_sp ? SK_AMB : SK_BDR);
+            cv_text_cx(186, 2, &FONT_S, b, sel_act ? VCOL[trk] : SK_DIM);
+        }
+
+        draw_reticle_box(4, 21, 232, 70);
+        cv_rect(6, 44, 228, 1, SK_CARD);
+        cv_rect(6, 68, 228, 1, SK_BDR);
+
+        for (i = 0u; i < 16u; i++) {
+            uint32_t abs_s = bank_ofs + i;
+            int32_t cx = 8 + (int32_t)i * 14;
+            uint8_t is_act = 0u, is_sp = 0u, is_chd = 0u;
+            int32_t note_v = 0, py;
+            uint8_t is_play = (g_mod.seq_playing && abs_s == g_mod.seq_step) ? 1u : 0u;
+            uint8_t in_len = (abs_s < g_mod.pat_len) ? 1u : 0u;
+
+            if (trk == 0u) {
+                is_act = g_mod.steps[abs_s].active;
+                note_v = g_mod.steps[abs_s].note_offset;
+                is_sp  = (uint8_t)(g_mod.steps[abs_s].accent || g_mod.steps[abs_s].stutter_lock > 0u);
+            } else if (trk == 2u) {
+                uint8_t fl = g_mod.bass_steps[abs_s].flags;
+                is_act = (fl & STEP_BASS_ACT) ? 1u : 0u;
+                is_sp  = (fl & (STEP_BASS_ACC | STEP_BASS_SLIDE)) ? 1u : 0u;
+                note_v = g_mod.bass_steps[abs_s].note;
+            } else {
+                uint8_t fl = g_mod.lead_steps[abs_s].flags;
+                is_act = (fl & STEP_LEAD_ACT) ? 1u : 0u;
+                is_chd = (fl & STEP_LEAD_CHORD) ? 1u : 0u;
+                note_v = g_mod.lead_steps[abs_s].note;
+            }
+
+            if ((i & 3u) == 0u) cv_rect(cx - 1, 23, 1, 66, SK_CARD);
+            if (is_play)         cv_rect(cx, 23, 12, 66, SK_CARD);
+            if (i == seq_step_ofs) {
+                cv_rect(cx, 23, 12, 2, C_WHITE);
+                cv_rect(cx, 87, 12, 2, C_WHITE);
+            }
+
+            py = 68 - (((note_v + 12) * 58) / 36);
+            if (py < 24) py = 24; else if (py > 82) py = 82;
+
+            if (in_len && is_act) {
+                uint16_t nc = is_play ? C_WHITE : (is_sp ? SK_AMB : VCOL[trk]);
+                if (trk == 2u && (g_mod.bass_steps[abs_s].flags & STEP_BASS_SLIDE) && prev_py >= 0) {
+                    cv_line(cx - 4, prev_py + 2, cx, py + 2, SK_AMB);
+                }
+                if (is_chd) {
+                    cv_rect(cx + 1, py - 5, 10, 3, VCOL_DIM[trk]);
+                    cv_rect(cx + 1, py - 9, 10, 3, VCOL_DIM[trk]);
+                }
+                cv_rect(cx + 1, py, 10, 5, nc);
+                if (trk == 0u && g_mod.steps[abs_s].stutter_lock > 0u) cv_rect(cx + 4, py + 1, 4, 2, C_WHITE);
+                prev_py = py;
+            } else {
+                prev_py = -1;
+            }
+        }
+        cv_text_cx(120, 91, &FONT_S, "W:STEP  B1-4:PITCH  B5-6:MOD", SK_DIM);
+    }
+
+    cv_blit(0u, 32u);
+}
+
+/* ---- Hold-HOME 3-Page Boutique Help Overlay ---- */
+static void draw_help_row(int32_t y, const char *keycap, const char *desc, uint16_t key_c)
+{
+    cv_pill(6, y, 80, 18, SK_CARD, SK_BDR);
+    cv_text_cx(46, y + 1, &FONT_S, keycap, key_c);
+    cv_text_over(92, y + 1, &FONT_S, desc, SK_TXT);
+}
+
+static void draw_help_overlay(void)
+{
+    uint32_t hp = help_page % 3u, i;
+    const char *hdr_txt = (hp == 0u) ? "HELP: SECTIONS" :
+                          (hp == 1u) ? "HELP: 64-SEQ" : "HELP: LIVE/COMBO";
+
+    cv_begin(240u, 28u, SK_HDR);
+    cv_pill(4, 4, 142, 19, SK_CARD, SK_AMB);
+    cv_text_over(10, 5, &FONT_S, hdr_txt, SK_AMB);
+    for (i = 0u; i < 3u; i++) {
+        char pn[2]; pn[0] = (char)('1' + i); pn[1] = 0;
+        cv_pill(160 + (int32_t)i * 25, 4, 21, 19, (i == hp) ? SK_CYA : SK_CARD, (i == hp) ? SK_CYA : SK_BDR);
+        cv_text_cx(170 + (int32_t)i * 25, 5, &FONT_S, pn, (i == hp) ? SK_BG : SK_DIM);
+    }
+    cv_rect(0, 27, 240, 1, SK_BDR);
+    cv_blit(0u, 0u);
+
+    if (hp == 0u) {
+        cv_begin(240u, 96u, SK_BG);
+        draw_help_row(6,  "HOME 1-4", "PRF/MIX/MSTR/MRPH", SK_CYA);
+        draw_help_row(28, "HM+W1-4",  "QUICK MUTE ANYWHER", SK_AMB);
+        draw_help_row(50, "SEL@HM1",  "FULLSCREEN VIZ", SK_ACC);
+        draw_help_row(72, "ARP 2-4",  "B:SEL/DFX W:PADS", SK_ACC);
+        cv_blit(0u, 28u);
+
+        cv_begin(240u, 96u, SK_BG);
+        draw_help_row(4,  "ENV 3/4",  "W:SCALE B:WAV/SFX", SK_TXT);
+        draw_help_row(26, "EDIT 1-3", "BARS/MUTE/TOPO(4)", SK_TXT);
+        draw_help_row(48, "GLO 1-3",  "BPM+SYN/THM/FLASH", SK_AMB);
+        draw_help_row(70, "HOLD HM",  "RELEASE TO EXIT", SK_DIM);
+        cv_blit(0u, 124u);
+    } else if (hp == 1u) {
+        cv_begin(240u, 96u, SK_BG);
+        draw_help_row(6,  "SEQ 1-4",  "W1-16=STEP + ROLL", SK_CYA);
+        draw_help_row(28, "SQ2 DRUM", "B1-6=LN B7-11=DFX", SK_AMB);
+        draw_help_row(50, "SQ NOTE",  "B1-4=PTCH B5-6=MOD", SK_TXT);
+        draw_help_row(72, "SEQ 5/5",  "W1-4:GEN/CPY/CLR/R", SK_ACC);
+        cv_blit(0u, 28u);
+
+        cv_begin(240u, 96u, SK_BG);
+        draw_help_row(4,  "OCT-/+",   "BANK A / B / C / D", SK_TXT);
+        draw_help_row(26, "HOME 2/4", "W1-4=MUT B1-4=SOLO", SK_TXT);
+        draw_help_row(48, "REC BTN",  "OVERDUB / GEN / TP", SK_TXT);
+        draw_help_row(70, "HM+W7",    "TOGGLE FULLSCREEN", SK_DIM);
+        cv_blit(0u, 124u);
+    } else {
+        cv_begin(240u, 96u, SK_BG);
+        draw_help_row(6,  "FX+K1-12", "STUT/DROP/SURG", SK_PNK);
+        draw_help_row(28, "PKEY=ON", "1-HAND LIVE FX", SK_AMB);
+        draw_help_row(50, "SV+K1-8", "SAVE RAM SCENE", SK_CYA);
+        draw_help_row(72, "SL+K1-8", "LOAD RAM SCENE", SK_TXT);
+        cv_blit(0u, 28u);
+
+        cv_begin(240u, 96u, SK_BG);
+        draw_help_row(4,  "ED+K1-4", "MUTE VOICES 1-4", SK_TXT);
+        draw_help_row(26, "GL2+REC", "REPLAY INTRO!", SK_CRIMSON);
+        draw_help_row(48, "GL1+REC", "TAP TEMPO BPM", SK_TXT);
+        draw_help_row(70, "OCT-PWR", "USB RESCUE MODE", SK_RED);
+        cv_blit(0u, 124u);
+    }
+    cv_begin(240u, 20u, SK_HDR);
+    cv_rect(0, 0, 240, 1, SK_BDR);
+    cv_text_cx(120, 2, &FONT_S, "TURN SELECT = PAGE 1..3", SK_DIM);
+    cv_blit(0u, 220u);
+}
+
+static void draw_page_dock(void)
+{
+    char st[36], *p;
+    uint8_t sp = sub[page & 7u];
+
+    if (page == PAGE_HOME) {
+        if (sp == 0u) {
+            p = put_str(st, "HOME 1/4 TR:"); p = put_i32(p, g_eng.patch.transpose_st);
+            p = put_str(p, " SEL=FULL "); put_str(p, LIVE_NAME[g_fx.live_mode & 7u]);
+            dock_card_t c[4] = {
+                {"PTCH", g_eng.patch.macro_pitch,  0, 1023, 0, 0u},
+                {"CUT",  g_eng.patch.macro_cutoff, 0, 1023, 0, 0u},
+                {"DEL",  g_eng.patch.macro_delay,  0, 1023, 0, 0u},
+                {"FLOW", g_eng.patch.flow,         0, 1023, 0, 1u},
+            };
+            draw_dock_cards(st, c);
+        } else if (sp == 1u) {
+            draw_dock("HOME 2/4 MIX (W1-4=M B1-4=S)", "SKRW", skrw_mix_lvl, "DRUM", g_drums.master_lvl,
+                      "BASS", g_syn.bass_lvl, "LEAD", g_syn.lead_lvl, 1023);
+        } else if (sp == 2u) {
+            dock_card_t c[4] = {
+                {"SC.D", g_drums.sidechain, 0, 1023, 0, 0u},
+                {"GLUE", g_fx.master_glue,  0, 1023, 0, 0u},
+                {"WID",  g_eng.stereo_width,0, 1023, 0, 0u},
+                {"PKEY", perf_keys_mode,    0, 1, perf_keys_mode ? "ON" : "OFF", perf_keys_mode},
+            };
+            draw_dock_cards("HOME 3/4 MASTER & PKEY", c);
+        } else {
+            p = put_str(st, "HOME 4/4 "); put_str(p, g_eng.morph_active ? "MORPH ACTIVE" : "SEL=RAND");
+            dock_card_t c[4] = {
+                {"R.FN", (int32_t)edit_fn,    0, 7, BAR_NAME[edit_fn & 7u], 0u},
+                {"MRPH", g_eng.morph_active,  0, 1, g_eng.morph_active ? "ON" : "OFF", g_eng.morph_active},
+                {"MSPD", g_eng.morph_speed,   20, 900, 0, 0u},
+                {"DRFT", g_mod.chaos_drift,   0, 1023, 0, 0u},
+            };
+            draw_dock_cards(st, c);
+        }
+    } else if (page == PAGE_EDIT) {
+        if (sp == 0u) {
+            draw_dock("EDIT 1/3 BARS (SEL=RND)", "V1", g_eng.patch.bars[edit_fn][0],
+                      "V2", g_eng.patch.bars[edit_fn][1],
+                      "V3", g_eng.patch.bars[edit_fn][2],
+                      "V4", g_eng.patch.bars[edit_fn][3], 1023);
+        } else if (sp == 1u) {
+            uint8_t mm = g_eng.voice_mute_mask & 15u;
+            dock_card_t c[4] = {
+                {"M.V1", (mm >> 0) & 1u, 0, 1, (mm & 1u) ? "MUTE" : "ON", (mm >> 0) & 1u},
+                {"M.V2", (mm >> 1) & 1u, 0, 1, (mm & 2u) ? "MUTE" : "ON", (mm >> 1) & 1u},
+                {"M.V3", (mm >> 2) & 1u, 0, 1, (mm & 4u) ? "MUTE" : "ON", (mm >> 2) & 1u},
+                {"M.V4", (mm >> 3) & 1u, 0, 1, (mm & 8u) ? "MUTE" : "ON", (mm >> 3) & 1u},
+            };
+            draw_dock_cards("EDIT 2/3 VOICE MUTES", c);
+        } else {
+            p = put_str(st, "EDIT 3/3 "); put_str(p, TOPO_NAME[g_eng.patch.topology & 3u]);
+            dock_card_t c[4] = {
+                {"TOPO", g_eng.patch.topology,      0, 3, TOPO_NAME[g_eng.patch.topology & 3u], 1u},
+                {"TRNS", g_eng.patch.transpose_st, -24, 24, 0, 0u},
+                {"MAST", g_eng.patch.master_q15 >> 5, 0, 1023, 0, 0u},
+                {"DRFT", g_mod.chaos_drift,         0, 1023, 0, 0u},
+            };
+            draw_dock_cards(st, c);
+        }
+    } else if (page == PAGE_SEQ) {
+        uint32_t abs_s = seq_bank * 16u + seq_step_ofs;
+        if (sp == 0u) {
+            const skr_seq_step_t *sq = &g_mod.steps[abs_s];
+            dock_card_t c[4] = {
+                {"ACT",  sq->active,       0, 1, sq->active ? "ON" : "OFF", sq->active},
+                {"NOTE", sq->note_offset, -12, 12, 0, 0u},
+                {"FLOW", sq->flow_lock,   -1, 1023, sq->flow_lock < 0 ? "OFF" : 0, 0u},
+                {"STUT", sq->stutter_lock, 0, 4, LIVE_NAME[sq->stutter_lock & 7u], 0u},
+            };
+            draw_dock_cards("SEQ 1/5 SKRW (REC=GEN)", c);
+        } else if (sp == 1u) {
+            uint8_t dm = g_mod.drum_steps[abs_s];
+            uint8_t hit = (dm >> seq_drum_lane) & 1u;
+            uint8_t acc = (dm >> 6) & 1u;
+            p = put_str(st, "SEQ 2/5 DRUM "); put_str(p, LANE_NAME[seq_drum_lane % 6u]);
+            dock_card_t c[4] = {
+                {"LANE", seq_drum_lane,    0, 5, LANE_NAME[seq_drum_lane % 6u], 0u},
+                {"HIT",  hit,              0, 1, hit ? "ON" : "OFF", hit},
+                {"ACC",  acc,              0, 1, acc ? "ON" : "OFF", acc},
+                {"MUT",  g_drums.mute_mask,0, 63, 0, 0u},
+            };
+            draw_dock_cards(st, c);
+        } else if (sp == 2u) {
+            const skr_bass_step_t *bs = &g_mod.bass_steps[abs_s];
+            uint8_t act = (bs->flags & STEP_BASS_ACT) ? 1u : 0u;
+            uint8_t sld = (bs->flags & STEP_BASS_SLIDE) ? 1u : 0u;
+            uint8_t acc = (bs->flags & STEP_BASS_ACC) ? 1u : 0u;
+            dock_card_t c[4] = {
+                {"ACT",  act,      0, 1, act ? "ON" : "OFF", act},
+                {"NOTE", bs->note,-12, 24, 0, 0u},
+                {"SLID", sld,      0, 1, sld ? "ON" : "OFF", sld},
+                {"ACC",  acc,      0, 1, acc ? "ON" : "OFF", acc},
+            };
+            draw_dock_cards("SEQ 3/5 BASS (REC=GEN)", c);
+        } else if (sp == 3u) {
+            const skr_lead_step_t *ls = &g_mod.lead_steps[abs_s];
+            uint8_t act = (ls->flags & STEP_LEAD_ACT) ? 1u : 0u;
+            uint8_t chd = (ls->flags & STEP_LEAD_CHORD) ? 1u : 0u;
+            dock_card_t c[4] = {
+                {"ACT",  act,           0, 1, act ? "ON" : "OFF", act},
+                {"NOTE", ls->note,     -12, 24, 0, 0u},
+                {"CHRD", chd,           0, 1, chd ? "ON" : "OFF", chd},
+                {"PLEN", g_mod.pat_len, 16, 64, 0, 0u},
+            };
+            draw_dock_cards("SEQ 4/5 LEAD (REC=GEN)", c);
+        } else {
+            dock_card_t c[4] = {
+                {"LREC", g_mod.live_rec,    0, 1, g_mod.live_rec ? "ON" : "OFF", g_mod.live_rec},
+                {"TRK",  seq_tool_trk,      0, 4, TRK_NAME[seq_tool_trk % 5u], 1u},
+                {"PLEN", g_mod.pat_len,     16, 64, 0, 0u},
+                {"BFOL", g_mod.bank_follow, 0, 1, g_mod.bank_follow ? "ON" : "OFF", g_mod.bank_follow},
+            };
+            draw_dock_cards("SEQ 5/5 TOOLS (W1-4 B1-5)", c);
+        }
+    } else if (page == PAGE_FX) {
+        if (sp == 0u) {
+            draw_dock("FX 1/6 DRIVE & TILT", "DRV", g_fx.drive, "FOLD", g_fx.fold,
+                      "CRSH", g_fx.crush, "TILT", g_fx.tilt, 1023);
+        } else if (sp == 1u) {
+            draw_dock("FX 2/6 PING-PONG DELAY", "TRES", g_fx.tilt_res, "DTIM", g_fx.delay_time,
+                      "DFBK", g_fx.delay_fbk, "DMIX", g_fx.delay_mix, 1023);
+        } else if (sp == 2u) {
+            draw_dock("FX 3/6 DAMP & REVERB", "DDMP", g_fx.delay_damp, "RSIZ", g_fx.rev_size,
+                      "RDMP", g_fx.rev_damp, "RMIX", g_fx.rev_mix, 1023);
+        } else if (sp == 3u) {
+            draw_dock("FX 4/6 CHORUS & SHIMMER", "CH.R", g_fx.chorus_rate, "CH.D", g_fx.chorus_depth,
+                      "CH.M", g_fx.chorus_mix, "SHIM", g_fx.shimmer, 1023);
+        } else if (sp == 4u) {
+            dock_card_t c[4] = {
+                {"GATE", g_fx.gate_mode, 0, 5, GATE_NAME[g_fx.gate_mode % 6u], g_fx.gate_mode ? 1u : 0u},
+                {"PAN",  g_fx.autopan,   0, 1023, 0, 0u},
+                {"D>FX", g_drums.to_fx,  0, 1, g_drums.to_fx ? "PRE" : "POST", g_drums.to_fx},
+                {"S>FX", g_syn.to_fx,    0, 1, g_syn.to_fx   ? "PRE" : "POST", g_syn.to_fx},
+            };
+            draw_dock_cards("FX 5/6 GATE & ROUTING", c);
+        } else {
+            dock_card_t c[4] = {
+                {"D.SY",  g_fx.delay_sync,  0, 4, DSYNC_NAME[g_fx.delay_sync % 5u], g_fx.delay_sync ? 1u : 0u},
+                {"CH.FB", g_fx.chorus_fbk,  0, 1023, 0, 0u},
+                {"SC.D",  g_drums.sidechain,0, 1023, 0, 0u},
+                {"GLUE",  g_fx.master_glue, 0, 1023, 0, 0u},
+            };
+            draw_dock_cards("FX 6/6 SYNC, FLANGE & GLUE", c);
+        }
+    } else if (page == PAGE_LFO) {
+        if (sp < 2u) {
+            const skr_lfo_t *l = &g_mod.lfo[sp];
+            p = put_str(st, "LFO"); p = put_u32(p, (uint32_t)sp + 1u);
+            p = put_str(p, "/3 "); p = put_str(p, LFO_WNAME[l->wave % 5u]);
+            p = put_str(p, "->"); put_str(p, MOD_DNAME[l->dst % MOD_DST_COUNT]);
+            dock_card_t c[4] = {
+                {"WAVE", l->wave,  0, 4, LFO_WNAME[l->wave % 5u], 0u},
+                {"DEST", l->dst,   0, (int32_t)MOD_DST_COUNT - 1, MOD_DNAME[l->dst % MOD_DST_COUNT], l->dst ? 1u : 0u},
+                {"RATE", l->rate,  0, 1023, 0, 0u},
+                {"DPTH", l->depth,-512, 511, 0, 0u},
+            };
+            draw_dock_cards(st, c);
+        } else {
+            dock_card_t c[4] = {
+                {"PROB", g_mod.step_prob,   10, 100, 0, 0u},
+                {"SWNG", g_mod.swing,        0, 50, 0, 0u},
+                {"PLEN", g_mod.pat_len,     16, 64, 0, 0u},
+                {"BFOL", g_mod.bank_follow,  0, 1, g_mod.bank_follow ? "ON" : "OFF", g_mod.bank_follow},
+            };
+            draw_dock_cards("LFO 3/3 GROOVE MOD", c);
+        }
+    } else if (page == PAGE_ENV) {
+        if (sp == 0u) {
+            p = put_str(st, "ENV 1/5 "); put_str(p, ENV_MNAME[g_mod.env.mode % 3u]);
+            dock_card_t c[4] = {
+                {"MODE", g_mod.env.mode,    0, 2, ENV_MNAME[g_mod.env.mode % 3u], 1u},
+                {"ATK",  g_mod.env.attack,  0, 1023, 0, 0u},
+                {"DEC",  g_mod.env.decay,   0, 1023, 0, 0u},
+                {"REL",  g_mod.env.release, 0, 1023, 0, 0u},
+            };
+            draw_dock_cards(st, c);
+        } else if (sp == 1u) {
+            dock_card_t c[4] = {
+                {"SUS",  g_mod.env.sustain,     0, 1023, 0, 0u},
+                {"->FL", g_mod.env.env_to_flow,-512, 511, 0, 0u},
+                {"TRIG", (int32_t)(g_mod.env.level_q15 >> 5), 0, 1023, "HIT", 0u},
+                {"SURG", g_mod.flow_surge,      0, 1, g_mod.flow_surge ? "ON" : "OFF", g_mod.flow_surge},
+            };
+            draw_dock_cards("ENV 2/5 SUS, TRIG & FLOW", c);
+        } else if (sp == 2u) {
+            dock_card_t c[4] = {
+                {"WAVE", g_syn.bass_wave, 0, 4, BWAVE_NAME[g_syn.bass_wave % 5u], 1u},
+                {"CUT",  g_syn.bass_cut,  0, 1023, 0, 0u},
+                {"RES",  g_syn.bass_res,  0, 1023, 0, 0u},
+                {"SUB",  g_syn.bass_sub,  0, 1023, 0, 0u},
+            };
+            draw_dock_cards("ENV 3/5 BASS (W:SCL B:WV/FX)", c);
+        } else if (sp == 3u) {
+            dock_card_t c[4] = {
+                {"WAVE", g_syn.lead_wave, 0, 4, LWAVE_NAME[g_syn.lead_wave % 5u], 1u},
+                {"CUT",  g_syn.lead_cut,  0, 1023, 0, 0u},
+                {"RES",  g_syn.lead_res,  0, 1023, 0, 0u},
+                {"DET",  g_syn.lead_det,  0, 1023, 0, 0u},
+            };
+            draw_dock_cards("ENV 4/5 LEAD (W:SCL B:WV/FX)", c);
+        } else {
+            draw_dock("ENV 5/5 SYNTH MIX & DECAY", "B.LV", g_syn.bass_lvl, "L.LV", g_syn.lead_lvl,
+                      "B.DEC", g_syn.bass_dec, "L.REL", g_syn.lead_rel, 1023);
+        }
+    } else if (page == PAGE_ARP) {
+        if (sp == 0u) {
+            dock_card_t c[4] = {
+                {"MODE", g_mod.arp.mode,    0, 5, ARP_MNAME[g_mod.arp.mode % 6u], g_mod.arp.mode ? 1u : 0u},
+                {"DIV",  g_mod.arp.div_idx, 0, 3, ARP_DNAME[g_mod.arp.div_idx & 3u], 0u},
+                {"OCT",  g_mod.arp.octaves, 1, 3, 0, 0u},
+                {"SCAL", g_mod.scale_id,    0, 6, SCALE_NAME[g_mod.scale_id % 7u], 0u},
+            };
+            draw_dock_cards("ARP 1/4 QUANTIZER", c);
+        } else if (sp == 1u) {
+            dock_card_t c[4] = {
+                {"KIT",  g_drums.kit_id,   0, (int32_t)DRM_NUM_KITS - 1, KIT_NAME[g_drums.kit_id % DRM_NUM_KITS], 1u},
+                {"PAD",  seq_drum_lane,    0, 5, LANE_NAME[seq_drum_lane % 6u], 0u},
+                {"BD.P", g_drums.bd_punch, 0, 1023, 0, 0u},
+                {"BD.D", g_drums.bd_decay, 0, 1023, 0, 0u},
+            };
+            draw_dock_cards("ARP 2/4 KIT (W:PAD B1-6:SEL)", c);
+        } else if (sp == 2u) {
+            draw_dock("ARP 3/4 MIX (B7-11:DRUM FX)", "BD.L", g_drums.bd_lvl, "SD.L", g_drums.sd_lvl,
+                      "HT.L", g_drums.hat_lvl, "PC.L", g_drums.perc_lvl, 1023);
+        } else {
+            draw_dock("ARP 4/4 DRUM TONE & BUS", "SD.S", g_drums.sd_snap, "HT.T", g_drums.hat_tone,
+                      "D.DV", g_drums.drive, "D.LV", g_drums.master_lvl, 1023);
+        }
+    } else {
+        if (sp == 0u) {
+            dock_card_t c[4] = {
+                {"BPM",  g_mod.bpm,    40, 240, 0, 0u},
+                {"M.CH", g_set.ch,      0, 16, 0, 0u},
+                {"SYNC", clk_sync_int,  0, 1, clk_sync_int ? "INT" : (g_mod.ext_clk_active ? "EXT" : "AUTO"), clk_sync_int ? 0u : 1u},
+                {"PLEN", g_mod.pat_len, 16, 64, 0, 0u},
+            };
+            draw_dock_cards("GLO 1/3 TEMPO (REC=TAP)", c);
+        } else if (sp == 1u) {
+            dock_card_t c[4] = {
+                {"VIZ",  g_set.viz_mode,    0, (int32_t)VIZ_COUNT - 1, VIZ_NAME[g_set.viz_mode % VIZ_COUNT], 0u},
+                {"THM",  ui_theme,          0, (int32_t)(THEME_COUNT - 1u), THEME_NAME[ui_theme % THEME_COUNT], 1u},
+                {"PKEY", perf_keys_mode,    0, 1, perf_keys_mode ? "ON" : "OFF", perf_keys_mode},
+                {"BFOL", g_mod.bank_follow, 0, 1, g_mod.bank_follow ? "ON" : "OFF", g_mod.bank_follow},
+            };
+            draw_dock_cards("GLO 2/3 UI (REC=INTRO)", c);
+        } else {
+            dock_card_t c[4] = {
+                {"SLOT", g_set.user_slot,  0, 7, 0, 0u},
+                {"SCEN", scene_sel + 1u,   1, 8, 0, 0u},
+                {"MSPD", g_eng.morph_speed,20, 900, 0, 0u},
+                {"DRFT", g_mod.chaos_drift,0, 1023, 0, 0u},
+            };
+            draw_dock_cards("GLO 3/3 FLASH (SAVE/SEL)", c);
+        }
+    }
+}
+
+static uint8_t stage_is_static(void)
+{
+    return (uint8_t)(!viz_fullscreen && ((page == PAGE_EDIT && sub[PAGE_EDIT] == 0u) || page == PAGE_SEQ));
+}
+
+static void draw_active_stage(void)
+{
+    if (viz_fullscreen) draw_visualizer_fullscreen();
+    else if (page == PAGE_EDIT) draw_edit_stage();
+    else if (page == PAGE_SEQ) draw_seq_stage();
+    else if (page == PAGE_HOME && sub[PAGE_HOME] == 1u) draw_mixer_stage();
+    else if (page == PAGE_ARP && sub[PAGE_ARP] >= 1u) draw_drum_stage();
+    else if (page == PAGE_ENV && (sub[PAGE_ENV] == 2u || sub[PAGE_ENV] == 3u)) draw_synth_stage(sub[PAGE_ENV] == 3u);
+    else draw_visualizer_stage();
+}
+
+static void draw_screen_full(void)
+{
+    if (viz_fullscreen) {
+        draw_visualizer_fullscreen();
+    } else {
+        draw_header();
+        draw_active_stage();
+        draw_page_dock();
+    }
+}
+
+/* ---- Main Loop & Panel Handling */
+static uint32_t idle_ok;
+static void app_idle(void)
+{
+    if (idle_ok) midi_poll(1);
+}
+
+static void handle_section_btn(uint32_t target_pg, uint32_t b_mask, uint32_t bit)
+{
+    if (b_mask & (1u << bit)) {
+        if (viz_fullscreen) {
+            viz_fullscreen = 0u;
+            lcd_fill(0u, 0u, 240u, 240u, SK_BG);
+            page = target_pg;
+        } else if (page == target_pg) {
+            sub[target_pg] = (uint8_t)((sub[target_pg] + 1u) % SUB_COUNT[target_pg]);
+        } else {
+            page = target_pg;
+        }
+        dirty_hdr = dirty_stage = dirty_dock = 1u;
+    }
+}
+
+static void audition_seq_step(uint32_t trk, uint32_t abs_s)
+{
+    if (trk == 0u) {
+        if (g_mod.steps[abs_s].active) { trig_env_req = 1u; RING_PUBLISH(); }
+    } else if (trk == 1u) {
+        if ((g_mod.drum_steps[abs_s] >> seq_drum_lane) & 1u) {
+            req_drum((uint8_t)(1u << seq_drum_lane), (uint8_t)((g_mod.drum_steps[abs_s] & DRM_BIT_ACC) ? 1u : 0u));
+        }
+    } else if (trk == 2u) {
+        const skr_bass_step_t *bs = &g_mod.bass_steps[abs_s];
+        if (bs->flags & STEP_BASS_ACT) {
+            int32_t bn = 41 + (int32_t)g_eng.patch.transpose_st + (int32_t)bs->note;
+            if (bn < 24) bn = 24; else if (bn > 84) bn = 84;
+            req_bass((uint8_t)bn, (uint8_t)((bs->flags & STEP_BASS_ACC) ? 1u : 0u),
+                     (uint8_t)((bs->flags & STEP_BASS_SLIDE) ? 1u : 0u));
+        }
+    } else {
+        const skr_lead_step_t *ls = &g_mod.lead_steps[abs_s];
+        if (ls->flags & STEP_LEAD_ACT) {
+            int32_t ln = 65 + (int32_t)g_eng.patch.transpose_st + (int32_t)ls->note;
+            if (ln < 36) ln = 36; else if (ln > 100) ln = 100;
+            req_lead((uint8_t)ln, (uint8_t)((ls->flags & STEP_LEAD_CHORD) ? 1u : 0u));
+        }
+    }
+}
+
+static void app_main(void)
+{
+    uint32_t prev_keys = 0u, k, last_viz = 0u, last_hdr = 0u, tap_prev = 0u;
+    uint32_t home_down_ms = 0u, help_active = 0u, save_combo_used = 0u, sel_combo_used = 0u;
+    uint32_t fx_combo_used = 0u, edit_combo_used = 0u, home_combo_used = 0u, syn_held_mask = 0u;
+    uint8_t prev_seq_step = 255u, prev_seq_play = 0u, had_banner = 0u, prev_live = 0u;
+    uint8_t prev_sub = 0u;
+    int32_t e;
+
+    apply_theme(0u);
+    audio_ready = 0u;
+    RING_PUBLISH();
+
+    skr_init(&g_eng, skr_comb_pool, 0x534B5257u);
+    skr_fx_init(&g_fx, skr_stut_pool, skr_del_pool, skr_rev_pool, skr_chorus_pool);
+    skr_drums_init(&g_drums, 0xB00B5723u);
+    skr_synth_init(&g_syn);
+    skr_mod_init(&g_mod, 0x9E3779B9u);
+
+    if (settings_load(&g_set, sizeof(g_set)) == 0 && g_set.ver == SKR_SAVE_VER) {
+        if (g_set.ch > 16u) g_set.ch = 0u;
+        if ((int8_t)g_set.oct < -2 || (int8_t)g_set.oct > 2) g_set.oct = 0u;
+        if (g_set.bpm >= 40u && g_set.bpm <= 240u) g_mod.bpm = g_set.bpm;
+        g_mod.scale_id = g_set.scale_id % 7u;
+        ui_theme = g_set.ui_theme % THEME_COUNT;
+        apply_theme(ui_theme);
+        cur_preset = g_set.preset % SKR_NUM_PRESETS;
+        skr_load_preset(&g_eng, cur_preset);
+        safe_load_user(g_set.user_slot);
+    }
+    midi_ch = g_set.ch;
+    clk_tempo = g_mod.bpm;
+
+    /* Run Spectacular 3-Act T-BROTHERS x GoM Boot Intro */
+    run_boot_intro();
+
+    draw_screen_full();
+    dirty_hdr = dirty_stage = dirty_dock = 0u;
+    last_hdr = last_viz = fm1_ms;
+    RING_PUBLISH();
+    audio_ready = 1u;
+
+    for (;;) {
+        uint32_t keys, down, up, rel, b, prev_page = page;
+        uint32_t fx_held, save_held, sel_held, edit_held, home_held;
+        uint32_t live_mask_held = 0u;
+
+        if (mirror_poll()) {
+            lcd_fill(0u, 0u, 240u, 240u, SK_BG);
+            if (help_active) draw_help_overlay();
+            else             draw_screen_full();
+        }
+        if (backup_poll()) { platform_poll(); continue; }
+        platform_poll();
+        clock_poll();
+        g_mod.ext_clk_active = (!clk_sync_int && clk_ext()) ? 1u : 0u;
+        if (g_mod.ext_clk_active) {
+            g_mod.seq_playing = (uint8_t)(clk_run ? 1u : 0u);
+            g_mod.bpm = (uint16_t)(clock_bpm10() / 10u);
+        }
+        midi_poll(0);
+
+        keys = fm1_in.notes;
+        down = keys & ~prev_keys;
+        up   = prev_keys & ~keys;
+        prev_keys = keys;
+
+        fx_held   = (fm1_in.buttons >> BTN_FX) & 1u;
+        save_held = (fm1_in.buttons >> BTN_SAVE) & 1u;
+        sel_held  = (fm1_in.buttons >> BTN_SEL) & 1u;
+        edit_held = (fm1_in.buttons >> BTN_EDIT) & 1u;
+        home_held = (fm1_in.buttons >> BTN_HOME) & 1u;
+
+        b = fm1_input_edges(&rel);
+
+        /* Hold-HOME Help (>350ms), Tap HOME, or Global HOME + White Keys (Quick-Mute & Fullscreen!) */
+        if (b & (1u << BTN_HOME)) {
+            home_down_ms = fm1_ms;
+            help_active = 0u;
+            home_combo_used = 0u;
+        }
+        if (home_held && down && !help_active) {
+            for (k = 0u; k < 27u; k++) {
+                if ((down >> k) & 1u) {
+                    int32_t wi = key_to_white(k);
+                    if (wi >= 0 && wi < 4) {
+                        uint8_t bit = (uint8_t)(1u << (uint32_t)wi);
+                        char msg[24], *p;
+                        g_mod.track_mute_mask ^= bit;
+                        if (!(g_mod.track_mute_mask & bit)) solo_track_mask &= (uint8_t)~bit;
+                        p = put_str(msg, TRK_NAME[wi]);
+                        put_str(p, ((g_mod.track_mute_mask >> wi) & 1u) ? " MUTED" : " ON");
+                        set_banner(msg);
+                        home_combo_used = 1u;
+                    } else if (wi == 4) {
+                        g_mod.track_mute_mask = 0u; solo_track_mask = 0u;
+                        set_banner("ALL TRACKS ON");
+                        home_combo_used = 1u;
+                    } else if (wi == 5) {
+                        g_eng.comb_freeze ^= 1u;
+                        set_banner(g_eng.comb_freeze ? "COMB FREEZE ON" : "COMB FREEZE OFF");
+                        home_combo_used = 1u;
+                    } else if (wi == 6) {
+                        viz_fullscreen ^= 1u;
+                        viz_hud_ms = fm1_ms;
+                        lcd_fill(0u, 0u, 240u, 240u, SK_BG);
+                        home_combo_used = 1u;
+                    }
+                    dirty_hdr = dirty_stage = dirty_dock = 1u;
+                }
+            }
+        }
+        if (home_held && !help_active && !home_combo_used && (fm1_ms - home_down_ms > 350u)) {
+            help_active = 1u;
+            draw_help_overlay();
+        }
+        if ((rel >> BTN_HOME) & 1u) {
+            if (help_active) {
+                help_active = 0u;
+                lcd_fill(0u, 0u, 240u, 240u, SK_BG);
+                dirty_hdr = dirty_stage = dirty_dock = 1u;
+            } else if (!home_combo_used) {
+                if (viz_fullscreen) {
+                    viz_fullscreen = 0u;
+                    lcd_fill(0u, 0u, 240u, 240u, SK_BG);
+                    page = PAGE_HOME;
+                } else if (page == PAGE_HOME) {
+                    sub[PAGE_HOME] = (uint8_t)((sub[PAGE_HOME] + 1u) % SUB_COUNT[PAGE_HOME]);
+                } else {
+                    page = PAGE_HOME;
+                }
+                dirty_hdr = dirty_stage = dirty_dock = 1u;
+            }
+        }
+
+        if (b & (1u << BTN_SAVE)) save_combo_used = 0u;
+        if (b & (1u << BTN_SEL))  sel_combo_used = 0u;
+        if (b & (1u << BTN_FX))   fx_combo_used = 0u;
+        if (b & (1u << BTN_EDIT)) edit_combo_used = 0u;
+        syn_held_mask &= keys;
+
+        /* Momentary Black-Key FX (auto-cleared cleanly when keys released or changing mode/combo) */
+        if (!viz_fullscreen && !fx_held && !save_held && !sel_held && !edit_held && !home_held &&
+            ((page == PAGE_ARP && sub[PAGE_ARP] >= 1u) || (page == PAGE_SEQ && sub[PAGE_SEQ] == 1u))) {
+            uint8_t dfx = 0u;
+            for (k = 0u; k < 5u; k++) if ((keys >> BLACK_KEYS[6u + k]) & 1u) dfx |= (uint8_t)(1u << k);
+            if (dfx != g_drums.live_fx_mask) { g_drums.live_fx_mask = dfx; dirty_stage = 1u; }
+            g_drums.ratchet_lane = seq_drum_lane;
+        } else if (g_drums.live_fx_mask != 0u) {
+            g_drums.live_fx_mask = 0u; dirty_stage = 1u;
+        }
+
+        if (!viz_fullscreen && !fx_held && !save_held && !sel_held && !edit_held && !home_held &&
+            ((page == PAGE_ENV && (sub[PAGE_ENV] == 2u || sub[PAGE_ENV] == 3u)) ||
+             (page == PAGE_SEQ && (sub[PAGE_SEQ] == 0u || sub[PAGE_SEQ] == 2u || sub[PAGE_SEQ] == 3u)))) {
+            uint8_t sfx = 0u;
+            for (k = 0u; k < 5u; k++) if ((keys >> BLACK_KEYS[6u + k]) & 1u) sfx |= (uint8_t)(1u << k);
+            if (sfx != g_syn.live_fx_mask) { g_syn.live_fx_mask = sfx; dirty_stage = 1u; }
+        } else if (g_syn.live_fx_mask != 0u) {
+            g_syn.live_fx_mask = 0u; dirty_stage = 1u;
+        }
+
+        /* Live Performance FX (FX + Keys 1..12 OR One-hand PKEY on HOME!=MIX, FX, LFO, GLO) */
+        {
+            uint8_t pkey_ok = (uint8_t)(perf_keys_mode &&
+                ((page == PAGE_HOME && sub[PAGE_HOME] != 1u) || page == PAGE_FX || page == PAGE_LFO || page == PAGE_GLO));
+            live_mask_held = fx_held || (pkey_ok && !save_held && !sel_held && !edit_held && !home_held);
+            if (fx_held && (keys & 0x0FFFu)) fx_combo_used = 1u;
+            if (fx_held || (live_mask_held && (keys & 0x0FFFu))) {
+                uint8_t new_live = FX_LIVE_OFF, new_surge = 0u, new_perf = 0u;
+                for (k = 0u; k < 7u; k++) if ((keys >> k) & 1u) new_live = (uint8_t)(k + 1u);
+                if ((keys >> 7u) & 1u)  new_surge = 1u;
+                if ((keys >> 8u) & 1u)  new_perf |= PERF_LP_DIVE;
+                if ((keys >> 9u) & 1u)  new_perf |= PERF_HP_DROP;
+                if ((keys >> 10u) & 1u) new_perf |= PERF_CRUSH_BLAST;
+                if ((keys >> 11u) & 1u) new_perf |= PERF_ECHO_THROW;
+                g_mod.manual_live_fx = new_live;
+                g_mod.flow_surge = new_surge;
+                g_fx.perf_flags = new_perf;
+                viz_hud_ms = fm1_ms;
+            } else if (pkey_ok && up && !fx_held) {
+                g_mod.manual_live_fx = FX_LIVE_OFF;
+                g_mod.flow_surge = 0u;
+                g_fx.perf_flags = 0u;
+            }
+        }
+
+        if ((rel >> BTN_FX) & 1u) {
+            g_mod.manual_live_fx = FX_LIVE_OFF;
+            g_mod.flow_surge = 0u;
+            g_fx.perf_flags = 0u;
+            if (!fx_combo_used) handle_section_btn(PAGE_FX, (1u << BTN_FX), BTN_FX);
+            dirty_hdr = dirty_dock = 1u;
+        }
+        if (((rel >> BTN_EDIT) & 1u) && !edit_combo_used) {
+            handle_section_btn(PAGE_EDIT, (1u << BTN_EDIT), BTN_EDIT);
+        }
+
+        /* Combos & Context White/Black Key Handling */
+        if (home_held) {
+            /* Consumed by Global Quick-Mute / Fullscreen above */
+        } else if (save_held && down) {
+            for (k = 0u; k < 8u; k++) {
+                if ((down >> k) & 1u) {
+                    char msg[24], *p = put_str(msg, "SAVED SCENE ");
+                    capture_scene(&ram_scenes[k]);
+                    scene_sel = (uint8_t)k;
+                    put_u32(p, k + 1u);
+                    set_banner(msg);
+                    save_combo_used = 1u;
+                }
+            }
+        } else if (sel_held && down) {
+            for (k = 0u; k < 8u; k++) {
+                if ((down >> k) & 1u && ram_scenes[k].valid) {
+                    char msg[24], *p = put_str(msg, "SCENE ");
+                    apply_scene(&ram_scenes[k]);
+                    scene_sel = (uint8_t)k;
+                    put_u32(p, k + 1u);
+                    set_banner(msg);
+                    sel_combo_used = 1u;
+                }
+            }
+        } else if (edit_held && down) {
+            edit_combo_used = 1u;
+            for (k = 0u; k < 4u; k++) {
+                if ((down >> k) & 1u) {
+                    g_eng.voice_mute_mask ^= (uint8_t)(1u << k);
+                    set_banner("VOICE MUTE TOGGLED");
+                    dirty_hdr = dirty_dock = 1u;
+                    if (page == PAGE_EDIT) dirty_stage = 1u;
+                }
+            }
+        } else if (!viz_fullscreen && page == PAGE_HOME && sub[PAGE_HOME] == 1u && !fx_held && (down || up)) {
+            /* HOME 2/4 Mixer: W1-4 Mute, B1-4 Solo, W5 All On, W6 Fill Hold, W7 Freeze, W8 Fullscreen */
+            if (down) {
+                for (k = 0u; k < 27u; k++) {
+                    if ((down >> k) & 1u) {
+                        int32_t wi = key_to_white(k), bi = key_to_black(k);
+                        if (wi >= 0 && wi < 4) {
+                            uint8_t bit = (uint8_t)(1u << (uint32_t)wi);
+                            g_mod.track_mute_mask ^= bit;
+                            if (!(g_mod.track_mute_mask & bit)) solo_track_mask &= (uint8_t)~bit;
+                            dirty_hdr = dirty_stage = dirty_dock = 1u;
+                        } else if (bi >= 0 && bi < 4) {
+                            uint8_t bit = (uint8_t)(1u << (uint32_t)bi);
+                            if (solo_track_mask == bit) { solo_track_mask = 0u; g_mod.track_mute_mask = 0u; }
+                            else { solo_track_mask = bit; g_mod.track_mute_mask = (uint8_t)(0x0Fu & ~bit); }
+                            dirty_hdr = dirty_stage = dirty_dock = 1u;
+                        } else if (wi == 4) {
+                            g_mod.track_mute_mask = 0u; solo_track_mask = 0u;
+                            set_banner("ALL TRACKS ON");
+                            dirty_hdr = dirty_stage = dirty_dock = 1u;
+                        } else if (wi == 6) {
+                            g_eng.comb_freeze ^= 1u;
+                            set_banner(g_eng.comb_freeze ? "COMB FREEZE ON" : "COMB FREEZE OFF");
+                            dirty_stage = dirty_dock = 1u;
+                        } else if (wi == 7) {
+                            viz_fullscreen = 1u; viz_hud_ms = fm1_ms;
+                            lcd_fill(0u, 0u, 240u, 240u, SK_BG);
+                            dirty_stage = 1u;
+                        }
+                    }
+                }
+            }
+            if ((down >> WHITE_KEYS[5]) & 1u) { g_mod.fill_active = 1u; dirty_stage = dirty_dock = 1u; }
+            if ((up >> WHITE_KEYS[5]) & 1u)   { g_mod.fill_active = 0u; dirty_stage = dirty_dock = 1u; }
+        } else if (!viz_fullscreen && page == PAGE_ARP && sub[PAGE_ARP] >= 1u && !fx_held && (down || up)) {
+            /* Drum Machine (FM-1 standard): B1-6=Select BD..PC, B7-11=Live FX, W1-6=Hit, W7-12=Acc, W13-16=Util */
+            if (down) {
+                uint8_t mask = 0u, acc = 0u;
+                for (k = 0u; k < 27u; k++) {
+                    if ((down >> k) & 1u) {
+                        int32_t wi = key_to_white(k), bi = key_to_black(k);
+                        if (bi >= 0 && bi < 6) {
+                            seq_drum_lane = (uint8_t)bi;
+                            req_drum((uint8_t)(1u << bi), 0u);
+                            dirty_stage = dirty_dock = 1u;
+                        } else if (wi >= 0 && wi < 6) {
+                            mask |= (uint8_t)(1u << (uint32_t)wi);
+                            seq_drum_lane = (uint8_t)wi;
+                        } else if (wi >= 6 && wi < 12) {
+                            uint32_t ln = (uint32_t)(wi - 6);
+                            mask |= (uint8_t)(1u << ln); acc = 1u;
+                            seq_drum_lane = (uint8_t)ln;
+                        } else if (wi == 12) {
+                            g_drums.mute_mask ^= (uint8_t)(1u << seq_drum_lane);
+                            dirty_stage = dirty_dock = 1u;
+                        } else if (wi == 13) {
+                            if (g_drums.mute_mask == 0u) {
+                                g_drums.mute_mask = (uint8_t)(0x3Fu & ~(1u << seq_drum_lane));
+                                set_banner("DRUM LANE SOLO");
+                            } else {
+                                g_drums.mute_mask = 0u;
+                                set_banner("ALL DRUMS ON");
+                            }
+                            dirty_stage = dirty_dock = 1u;
+                        } else if (wi == 14) {
+                            g_drums.kit_id = (uint8_t)((g_drums.kit_id + 1u) % DRM_NUM_KITS);
+                            req_drum((uint8_t)(1u << seq_drum_lane), 0u);
+                            set_banner(KIT_NAME[g_drums.kit_id]);
+                            dirty_stage = dirty_dock = 1u;
+                        } else if (wi == 15) {
+                            skr_mod_gen_track(&g_mod, 1u);
+                            set_banner("DRUM BEAT GEN!");
+                            dirty_stage = dirty_dock = 1u;
+                        }
+                    }
+                }
+                if (mask) {
+                    req_drum(mask, acc);
+                    if (g_mod.live_rec && g_mod.seq_playing) {
+                        g_mod.drum_steps[g_mod.seq_step] |= (uint8_t)(mask | (acc ? DRM_BIT_ACC : 0u));
+                    }
+                    dirty_stage = dirty_dock = 1u;
+                }
+            }
+        } else if (!viz_fullscreen && page == PAGE_ENV && (sub[PAGE_ENV] == 2u || sub[PAGE_ENV] == 3u) && !fx_held && (down || up)) {
+            /* Companion Synths: B1-5=Wave, B6=Acc/Chord Lock, B7-11=Live Synth FX, W1-16=Scale Play + Overdub */
+            uint8_t is_bass = (sub[PAGE_ENV] == 2u) ? 1u : 0u;
+            if (down) {
+                for (k = 0u; k < 27u; k++) {
+                    if ((down >> k) & 1u) {
+                        int32_t wi = key_to_white(k), bi = key_to_black(k);
+                        if (bi >= 0 && bi < 5) {
+                            if (is_bass) {
+                                int32_t bn = 41 + (int32_t)g_eng.patch.transpose_st;
+                                if (bn < 24) bn = 24; else if (bn > 84) bn = 84;
+                                g_syn.bass_wave = (uint8_t)bi;
+                                req_bass((uint8_t)bn, syn_acc_lock, 0u);
+                            } else {
+                                int32_t ln = 65 + (int32_t)g_eng.patch.transpose_st;
+                                if (ln < 36) ln = 36; else if (ln > 100) ln = 100;
+                                g_syn.lead_wave = (uint8_t)bi;
+                                req_lead((uint8_t)ln, syn_acc_lock);
+                            }
+                            dirty_stage = dirty_dock = 1u;
+                        } else if (bi == 5) {
+                            syn_acc_lock ^= 1u;
+                            set_banner(is_bass ? (syn_acc_lock ? "BASS ACCENT ON" : "BASS ACCENT OFF")
+                                               : (syn_acc_lock ? "LEAD CHORD ON"  : "LEAD CHORD OFF"));
+                            dirty_stage = 1u;
+                        } else if (wi >= 0) {
+                            int8_t q = scale_degree_semitone(wi - 7, g_mod.scale_id);
+                            syn_held_mask |= (1u << k);
+                            if (is_bass) {
+                                int32_t bn = 41 + (int32_t)g_eng.patch.transpose_st + (int32_t)q;
+                                if (bn < 24) bn = 24; else if (bn > 84) bn = 84;
+                                req_bass((uint8_t)bn, syn_acc_lock, 0u);
+                                if (g_mod.live_rec && g_mod.seq_playing) {
+                                    g_mod.bass_steps[g_mod.seq_step].note = q;
+                                    g_mod.bass_steps[g_mod.seq_step].flags = (uint8_t)(STEP_BASS_ACT | (syn_acc_lock ? STEP_BASS_ACC : 0u));
+                                }
+                            } else {
+                                int32_t ln = 65 + (int32_t)g_eng.patch.transpose_st + (int32_t)q;
+                                if (ln < 36) ln = 36; else if (ln > 100) ln = 100;
+                                req_lead((uint8_t)ln, syn_acc_lock);
+                                if (g_mod.live_rec && g_mod.seq_playing) {
+                                    g_mod.lead_steps[g_mod.seq_step].note = q;
+                                    g_mod.lead_steps[g_mod.seq_step].flags = (uint8_t)(STEP_LEAD_ACT | (syn_acc_lock ? STEP_LEAD_CHORD : 0u));
+                                }
+                            }
+                            dirty_stage = 1u;
+                        }
+                    }
+                }
+            }
+        } else if (!viz_fullscreen && page == PAGE_SEQ && !fx_held && (down || up)) {
+            if (sub[PAGE_SEQ] < 4u && down) {
+                uint32_t trk = sub[PAGE_SEQ] & 3u;
+                uint32_t bank_ofs = seq_bank * 16u;
+                seq_last_trk = (uint8_t)trk;
+                for (k = 0u; k < 27u; k++) {
+                    if ((down >> k) & 1u) {
+                        int32_t wi = key_to_white(k), bi = key_to_black(k);
+                        if (wi >= 0) {
+                            uint32_t abs_s = bank_ofs + (uint32_t)wi;
+                            seq_step_ofs = (uint32_t)wi;
+                            if (trk == 0u)      g_mod.steps[abs_s].active ^= 1u;
+                            else if (trk == 1u) g_mod.drum_steps[abs_s] ^= (uint8_t)(1u << seq_drum_lane);
+                            else if (trk == 2u) g_mod.bass_steps[abs_s].flags ^= STEP_BASS_ACT;
+                            else                g_mod.lead_steps[abs_s].flags ^= STEP_LEAD_ACT;
+                            audition_seq_step(trk, abs_s);
+                            dirty_stage = dirty_dock = 1u;
+                        } else if (trk == 1u && bi >= 0 && bi < 6) {
+                            seq_drum_lane = (uint8_t)bi;
+                            req_drum((uint8_t)(1u << (uint32_t)bi), 0u);
+                            dirty_stage = dirty_dock = 1u;
+                        } else if (trk != 1u && bi >= 0 && bi < 6) {
+                            uint32_t abs_s = bank_ofs + seq_step_ofs;
+                            static const int8_t PDELTA[4] = {-1, 1, -12, 12};
+                            if (bi < 4) {
+                                int32_t dp = PDELTA[bi];
+                                if (trk == 0u) {
+                                    int32_t nv = (int32_t)g_mod.steps[abs_s].note_offset + dp;
+                                    g_mod.steps[abs_s].note_offset = (int8_t)(nv < -12 ? -12 : (nv > 12 ? 12 : nv));
+                                    g_mod.steps[abs_s].active = 1u;
+                                } else if (trk == 2u) {
+                                    int32_t nv = (int32_t)g_mod.bass_steps[abs_s].note + dp;
+                                    g_mod.bass_steps[abs_s].note = (int8_t)(nv < -12 ? -12 : (nv > 24 ? 24 : nv));
+                                    g_mod.bass_steps[abs_s].flags |= STEP_BASS_ACT;
+                                } else {
+                                    int32_t nv = (int32_t)g_mod.lead_steps[abs_s].note + dp;
+                                    g_mod.lead_steps[abs_s].note = (int8_t)(nv < -12 ? -12 : (nv > 24 ? 24 : nv));
+                                    g_mod.lead_steps[abs_s].flags |= STEP_LEAD_ACT;
+                                }
+                                audition_seq_step(trk, abs_s);
+                            } else if (bi == 4) {
+                                if (trk == 0u)      g_mod.steps[abs_s].accent ^= 1u;
+                                else if (trk == 2u) g_mod.bass_steps[abs_s].flags ^= STEP_BASS_SLIDE;
+                                else                g_mod.lead_steps[abs_s].flags ^= STEP_LEAD_CHORD;
+                                audition_seq_step(trk, abs_s);
+                            } else {
+                                if (trk == 0u)      g_mod.steps[abs_s].stutter_lock = (uint8_t)((g_mod.steps[abs_s].stutter_lock + 1u) % 5u);
+                                else if (trk == 2u) g_mod.bass_steps[abs_s].flags ^= STEP_BASS_ACC;
+                                else                g_syn.lead_wave = (uint8_t)((g_syn.lead_wave + 1u) % 5u);
+                                audition_seq_step(trk, abs_s);
+                            }
+                            dirty_stage = dirty_dock = 1u;
+                        }
+                    }
+                }
+            } else if (sub[PAGE_SEQ] >= 4u && down) {
+                /* SEQ 5/5 Tools: W1-4 actions, B1-5 target track SKRW/DRUM/BASS/LEAD/ALL */
+                for (k = 0u; k < 27u; k++) {
+                    if ((down >> k) & 1u) {
+                        int32_t wi = key_to_white(k), bi = key_to_black(k);
+                        if (bi >= 0 && bi < 5) {
+                            seq_tool_trk = (uint8_t)bi;
+                            dirty_stage = dirty_dock = 1u;
+                        } else if (wi == 0) {
+                            skr_mod_gen_track(&g_mod, seq_tool_trk);
+                            set_banner("PATTERN GENERATED!");
+                            dirty_stage = dirty_dock = 1u;
+                        } else if (wi == 1) {
+                            skr_mod_copy_bank(&g_mod, seq_tool_trk, seq_bank, -1);
+                            set_banner("BANK COPIED TO A..D");
+                            dirty_stage = dirty_dock = 1u;
+                        } else if (wi == 2) {
+                            skr_mod_clear_track(&g_mod, seq_tool_trk);
+                            set_banner("TRACK CLEARED");
+                            dirty_stage = dirty_dock = 1u;
+                        } else if (wi == 3) {
+                            g_mod.live_rec ^= 1u;
+                            set_banner(g_mod.live_rec ? "LIVE OVERDUB ON" : "LIVE OVERDUB OFF");
+                            dirty_hdr = dirty_stage = dirty_dock = 1u;
+                        }
+                    }
+                }
+            }
+        } else if (!fx_held && !(live_mask_held && (keys & 0x0FFFu))) {
+            if (down) {
+                for (k = 0u; k < 27u; k++) {
+                    if ((down >> k) & 1u) {
+                        uint8_t mnote = (uint8_t)(53 + (int32_t)k + (int8_t)g_set.oct * 12);
+                        uint32_t bit = (1u << k);
+                        if (chord_latch) panel_held_mask ^= bit;
+                        else             panel_held_mask |= bit;
+                        if (panel_held_mask & bit) midi_send((uint8_t)(0x90u | midi_out_ch()), mnote, 100u);
+                        else                       midi_send((uint8_t)(0x80u | midi_out_ch()), mnote, 0u);
+                    }
+                }
+                sync_held_mask();
+            }
+            if (up && !chord_latch) {
+                for (k = 0u; k < 27u; k++) {
+                    if ((up >> k) & 1u) {
+                        uint8_t mnote = (uint8_t)(53 + (int32_t)k + (int8_t)g_set.oct * 12);
+                        panel_held_mask &= ~(1u << k);
+                        midi_send((uint8_t)(0x80u | midi_out_ch()), mnote, 0u);
+                    }
+                }
+                sync_held_mask();
+            }
+        }
+
+        /* Section Buttons (EDIT & FX handled on release so hold-combos don't steal page!) */
+        handle_section_btn(PAGE_LFO,  b, BTN_LFO);
+        handle_section_btn(PAGE_ENV,  b, BTN_ENV);
+        handle_section_btn(PAGE_ARP,  b, BTN_ARP);
+        handle_section_btn(PAGE_SEQ,  b, BTN_SEQ);
+        handle_section_btn(PAGE_GLO,  b, BTN_GLO);
+
+        /* OCT- / OCT+ (Switch Banks A/B/C/D when in SEQ, else Octave Transpose) */
+        if (b & (1u << BTN_OCT_DOWN)) {
+            if (page == PAGE_SEQ) {
+                seq_bank = (seq_bank + 3u) & 3u;
+                g_mod.bank_follow = 0u;
+                dirty_stage = dirty_dock = 1u;
+            } else {
+                int8_t o = (int8_t)g_set.oct;
+                if (o > -2) { g_set.oct = (uint8_t)(o - 1); g_eng.patch.transpose_st = (int8_t)(o - 1) * 12; }
+                dirty_dock = 1u;
+            }
+        }
+        if (b & (1u << BTN_OCT_UP)) {
+            if (page == PAGE_SEQ) {
+                seq_bank = (seq_bank + 1u) & 3u;
+                g_mod.bank_follow = 0u;
+                dirty_stage = dirty_dock = 1u;
+            } else {
+                int8_t o = (int8_t)g_set.oct;
+                if (o < 2) { g_set.oct = (uint8_t)(o + 1); g_eng.patch.transpose_st = (int8_t)(o + 1) * 12; }
+                dirty_dock = 1u;
+            }
+        }
+
+        if (b & (1u << BTN_PLAY)) {
+            if (g_mod.seq_playing) {
+                g_mod.seq_playing = 0u;
+                clock_stop();
+            } else {
+                skr_mod_start_seq(&g_mod);
+                clock_start();
+            }
+            dirty_hdr = dirty_stage = 1u;
+        }
+        if (b & (1u << BTN_REC)) {
+            if (page == PAGE_GLO && sub[PAGE_GLO] == 0u) {
+                uint32_t now = fm1_ms;
+                if (tap_prev && (now - tap_prev > 200u) && (now - tap_prev < 1600u)) {
+                    uint32_t nbpm = 60000u / (now - tap_prev);
+                    g_mod.bpm = (uint16_t)(nbpm < 40u ? 40u : (nbpm > 240u ? 240u : nbpm));
+                    g_set.bpm = g_mod.bpm;
+                    clk_tempo = g_mod.bpm;
+                }
+                tap_prev = now;
+                set_banner("TAP TEMPO");
+            } else if (page == PAGE_GLO && sub[PAGE_GLO] == 1u) {
+                run_boot_intro();
+                dirty_hdr = dirty_stage = dirty_dock = 1u;
+            } else if (page == PAGE_EDIT || (page == PAGE_HOME && sub[PAGE_HOME] == 3u)) {
+                skr_randomize(&g_eng, -1);
+                set_banner("RANDOMIZED ALL!");
+                dirty_stage = dirty_dock = 1u;
+            } else if ((page == PAGE_ARP && sub[PAGE_ARP] >= 1u) ||
+                       (page == PAGE_ENV && (sub[PAGE_ENV] == 2u || sub[PAGE_ENV] == 3u)) ||
+                       (page == PAGE_SEQ && sub[PAGE_SEQ] == 4u)) {
+                g_mod.live_rec ^= 1u;
+                set_banner(g_mod.live_rec ? "LIVE OVERDUB ON" : "LIVE OVERDUB OFF");
+                dirty_hdr = dirty_stage = dirty_dock = 1u;
+            } else if (page == PAGE_SEQ) {
+                uint32_t trk = sub[PAGE_SEQ] & 3u;
+                skr_mod_gen_track(&g_mod, trk);
+                set_banner("TRACK PATTERN GEN!");
+                dirty_stage = dirty_dock = 1u;
+            } else {
+                g_eng.morph_active ^= 1u;
+                if (g_eng.morph_active) skr_morph_trigger(&g_eng);
+                set_banner(g_eng.morph_active ? "MORPH ON" : "MORPH OFF");
+            }
+        }
+        if (((rel >> BTN_SEL) & 1u) && !sel_combo_used) {
+            if (viz_fullscreen) {
+                viz_fullscreen = 0u;
+                lcd_fill(0u, 0u, 240u, 240u, SK_BG);
+            } else if (page == PAGE_HOME && sub[PAGE_HOME] == 0u) {
+                viz_fullscreen = 1u;
+                viz_hud_ms = fm1_ms;
+                lcd_fill(0u, 0u, 240u, 240u, SK_BG);
+            } else if (page == PAGE_HOME && sub[PAGE_HOME] == 3u) {
+                skr_randomize(&g_eng, (int)edit_fn);
+                set_banner("BAR RANDOMIZED");
+            } else if (page == PAGE_HOME) {
+                g_set.viz_mode = (uint8_t)((g_set.viz_mode + 1u) % VIZ_COUNT);
+            } else if (page == PAGE_ARP) {
+                if (sub[PAGE_ARP] == 0u) {
+                    chord_latch ^= 1u;
+                    if (!chord_latch) {
+                        panel_held_mask = 0u;
+                        sync_held_mask();
+                    }
+                    set_banner(chord_latch ? "CHORD LATCH ON" : "CHORD LATCH OFF");
+                } else {
+                    req_drum((uint8_t)(1u << seq_drum_lane), 0u);
+                }
+            } else if (page == PAGE_EDIT) {
+                skr_randomize(&g_eng, (int)edit_fn);
+                set_banner("BAR RANDOMIZED");
+            } else if (page == PAGE_FX) {
+                sub[PAGE_FX] = (uint8_t)((sub[PAGE_FX] + 1u) % SUB_COUNT[PAGE_FX]);
+            } else if (page == PAGE_LFO) {
+                sub[PAGE_LFO] = (uint8_t)((sub[PAGE_LFO] + 1u) % SUB_COUNT[PAGE_LFO]);
+            } else if (page == PAGE_ENV) {
+                if (sub[PAGE_ENV] == 2u) {
+                    int32_t bn = 41 + (int32_t)g_eng.patch.transpose_st;
+                    if (bn < 24) bn = 24; else if (bn > 84) bn = 84;
+                    req_bass((uint8_t)bn, 1u, 0u);
+                } else if (sub[PAGE_ENV] == 3u) {
+                    int32_t ln = 65 + (int32_t)g_eng.patch.transpose_st;
+                    if (ln < 36) ln = 36; else if (ln > 100) ln = 100;
+                    req_lead((uint8_t)ln, 0u);
+                } else {
+                    sub[PAGE_ENV] = (uint8_t)((sub[PAGE_ENV] + 1u) % SUB_COUNT[PAGE_ENV]);
+                }
+            } else if (page == PAGE_SEQ) {
+                if (sub[PAGE_SEQ] == 4u) {
+                    seq_tool_trk = (uint8_t)((seq_tool_trk + 1u) % 5u);
+                } else if ((sub[PAGE_SEQ] & 3u) == 1u) {
+                    seq_drum_lane = (uint8_t)((seq_drum_lane + 1u) % DRM_NUM_VOICES);
+                    req_drum((uint8_t)(1u << seq_drum_lane), 0u);
+                } else if ((sub[PAGE_SEQ] & 3u) == 0u) {
+                    g_mod.steps[seq_bank * 16u + seq_step_ofs].accent ^= 1u;
+                } else {
+                    g_mod.bank_follow ^= 1u;
+                }
+            } else if (page == PAGE_GLO) {
+                safe_load_user(g_set.user_slot);
+                set_banner("LOADED FLASH SLOT");
+            }
+            dirty_hdr = dirty_stage = dirty_dock = 1u;
+        }
+        if (((rel >> BTN_SAVE) & 1u) && !save_combo_used) {
+            safe_save_user(g_set.user_slot);
+            set_banner("SAVED TO FLASH!");
+        }
+
+        /* Encoders */
+        if ((e = fm1_enc_take(ENC_ALGORITHM)) != 0) {
+            int32_t t = ((int32_t)g_eng.patch.topology + e) & 3;
+            g_eng.patch.topology = (uint8_t)t;
+            viz_hud_ms = fm1_ms;
+            dirty_hdr = dirty_dock = 1u;
+        }
+        if ((e = fm1_enc_take(ENC_PRESETS)) != 0) {
+            int32_t pr = ((int32_t)cur_preset + e) % (int32_t)SKR_NUM_PRESETS;
+            if (pr < 0) pr += (int32_t)SKR_NUM_PRESETS;
+            cur_preset = (uint8_t)pr;
+            g_set.preset = cur_preset;
+            pend_preset = (int8_t)cur_preset;
+            RING_PUBLISH();
+            viz_hud_ms = fm1_ms;
+            dirty_hdr = dirty_stage = dirty_dock = 1u;
+        }
+        if ((e = fm1_enc_take(ENC_SELECT)) != 0) {
+            viz_hud_ms = fm1_ms;
+            if (help_active) {
+                help_page = (help_page + 1u) % 3u;
+                draw_help_overlay();
+            } else if (viz_fullscreen) {
+                g_set.viz_mode = (uint8_t)(((int32_t)g_set.viz_mode + e + (int32_t)VIZ_COUNT) % (int32_t)VIZ_COUNT);
+                dirty_stage = 1u;
+            } else if (page == PAGE_EDIT && sub[PAGE_EDIT] == 0u) {
+                edit_fn = (uint32_t)(((int32_t)edit_fn + e + 8) & 7);
+                dirty_stage = dirty_dock = 1u;
+            } else if (page == PAGE_SEQ && sub[PAGE_SEQ] < 4u) {
+                seq_step_ofs = (uint32_t)(((int32_t)seq_step_ofs + e + 16) & 15);
+                dirty_stage = dirty_dock = 1u;
+            } else if (page == PAGE_SEQ && sub[PAGE_SEQ] >= 4u) {
+                seq_tool_trk = (uint8_t)enc_step(seq_tool_trk, e, 1, 0, 4);
+                dirty_stage = dirty_dock = 1u;
+            } else if (page == PAGE_ARP && sub[PAGE_ARP] >= 1u) {
+                seq_drum_lane = (uint8_t)enc_step(seq_drum_lane, e, 1, 0, (int32_t)DRM_NUM_VOICES - 1);
+                req_drum((uint8_t)(1u << seq_drum_lane), 0u);
+                dirty_stage = dirty_dock = 1u;
+            } else if (page == PAGE_HOME && sub[PAGE_HOME] == 0u) {
+                g_set.viz_mode = (uint8_t)(((int32_t)g_set.viz_mode + e + (int32_t)VIZ_COUNT) % (int32_t)VIZ_COUNT);
+                dirty_stage = 1u;
+            } else {
+                int32_t ns = ((int32_t)sub[page] + e) % (int32_t)SUB_COUNT[page];
+                if (ns < 0) ns += (int32_t)SUB_COUNT[page];
+                sub[page] = (uint8_t)ns;
+                dirty_hdr = dirty_stage = dirty_dock = 1u;
+            }
+        }
+
+        /* 4 Context Parameter Encoders */
+        {
+            int32_t k1 = fm1_enc_take(ENC_KNOB1);
+            int32_t k2 = fm1_enc_take(ENC_KNOB2);
+            int32_t k3 = fm1_enc_take(ENC_KNOB3);
+            int32_t k4 = fm1_enc_take(ENC_KNOB4);
+            if (k1 || k2 || k3 || k4) {
+                uint8_t sp = sub[page & 7u];
+                viz_hud_ms = fm1_ms;
+                dirty_dock = 1u;
+                if (page == PAGE_EDIT || page == PAGE_SEQ ||
+                    (page == PAGE_HOME && sp == 1u) ||
+                    (page == PAGE_ARP && sp >= 1u) ||
+                    (page == PAGE_ENV && (sp == 2u || sp == 3u))) {
+                    dirty_stage = 1u;
+                }
+
+                if (viz_fullscreen || page == PAGE_HOME) {
+                    if (viz_fullscreen || sp == 0u) {
+                        g_eng.patch.macro_pitch  = (uint16_t)enc_step(g_eng.patch.macro_pitch,  k1, 16, 0, 1023);
+                        g_eng.patch.macro_cutoff = (uint16_t)enc_step(g_eng.patch.macro_cutoff, k2, 16, 0, 1023);
+                        g_eng.patch.macro_delay  = (uint16_t)enc_step(g_eng.patch.macro_delay,  k3, 16, 0, 1023);
+                        g_eng.patch.flow         = (uint16_t)enc_step(g_eng.patch.flow,         k4, 16, 0, 1023);
+                    } else if (sp == 1u) {
+                        skrw_mix_lvl       = (uint16_t)enc_step(skrw_mix_lvl,       k1, 24, 0, 1023);
+                        g_drums.master_lvl = (uint16_t)enc_step(g_drums.master_lvl, k2, 24, 0, 1023);
+                        g_syn.bass_lvl     = (uint16_t)enc_step(g_syn.bass_lvl,     k3, 24, 0, 1023);
+                        g_syn.lead_lvl     = (uint16_t)enc_step(g_syn.lead_lvl,     k4, 24, 0, 1023);
+                    } else if (sp == 2u) {
+                        g_drums.sidechain  = (uint16_t)enc_step(g_drums.sidechain,  k1, 24, 0, 1023);
+                        g_fx.master_glue   = (uint16_t)enc_step(g_fx.master_glue,   k2, 24, 0, 1023);
+                        g_eng.stereo_width = (uint16_t)enc_step(g_eng.stereo_width, k3, 24, 0, 1023);
+                        perf_keys_mode     = (uint8_t)enc_step(perf_keys_mode,      k4, 1, 0, 1);
+                        dirty_hdr = 1u;
+                    } else {
+                        edit_fn             = (uint32_t)enc_step((int32_t)edit_fn,       k1, 1, 0, 7);
+                        g_eng.morph_active  = (uint8_t)enc_step(g_eng.morph_active,      k2, 1, 0, 1);
+                        if (k2 && g_eng.morph_active) skr_morph_trigger(&g_eng);
+                        g_eng.morph_speed   = (uint16_t)enc_step(g_eng.morph_speed,      k3, 20, 20, 900);
+                        g_mod.chaos_drift   = (uint16_t)enc_step(g_mod.chaos_drift,      k4, 24, 0, 1023);
+                    }
+                } else if (page == PAGE_EDIT) {
+                    if (sp == 0u) {
+                        g_eng.patch.bars[edit_fn][0] = (uint16_t)enc_step(g_eng.patch.bars[edit_fn][0], k1, 20, 0, 1023);
+                        g_eng.patch.bars[edit_fn][1] = (uint16_t)enc_step(g_eng.patch.bars[edit_fn][1], k2, 20, 0, 1023);
+                        g_eng.patch.bars[edit_fn][2] = (uint16_t)enc_step(g_eng.patch.bars[edit_fn][2], k3, 20, 0, 1023);
+                        g_eng.patch.bars[edit_fn][3] = (uint16_t)enc_step(g_eng.patch.bars[edit_fn][3], k4, 20, 0, 1023);
+                    } else if (sp == 1u) {
+                        if (k1 > 0) g_eng.voice_mute_mask |= 1u; else if (k1 < 0) g_eng.voice_mute_mask &= (uint8_t)~1u;
+                        if (k2 > 0) g_eng.voice_mute_mask |= 2u; else if (k2 < 0) g_eng.voice_mute_mask &= (uint8_t)~2u;
+                        if (k3 > 0) g_eng.voice_mute_mask |= 4u; else if (k3 < 0) g_eng.voice_mute_mask &= (uint8_t)~4u;
+                        if (k4 > 0) g_eng.voice_mute_mask |= 8u; else if (k4 < 0) g_eng.voice_mute_mask &= (uint8_t)~8u;
+                    } else {
+                        g_eng.patch.topology     = (uint8_t)enc_step(g_eng.patch.topology,     k1, 1, 0, 3);
+                        g_eng.patch.transpose_st = (int8_t)enc_step(g_eng.patch.transpose_st,  k2, 1, -24, 24);
+                        g_eng.patch.master_q15   = (uint16_t)(enc_step(g_eng.patch.master_q15 >> 5, k3, 24, 0, 1023) << 5);
+                        g_mod.chaos_drift        = (uint16_t)enc_step(g_mod.chaos_drift,        k4, 24, 0, 1023);
+                        dirty_hdr = 1u;
+                    }
+                } else if (page == PAGE_FX) {
+                    if (sp == 0u) {
+                        g_fx.drive = (uint16_t)enc_step(g_fx.drive, k1, 20, 0, 1023);
+                        g_fx.fold  = (uint16_t)enc_step(g_fx.fold,  k2, 20, 0, 1023);
+                        g_fx.crush = (uint16_t)enc_step(g_fx.crush, k3, 20, 0, 1023);
+                        g_fx.tilt  = (uint16_t)enc_step(g_fx.tilt,  k4, 20, 0, 1023);
+                    } else if (sp == 1u) {
+                        g_fx.tilt_res   = (uint16_t)enc_step(g_fx.tilt_res,   k1, 20, 0, 1023);
+                        g_fx.delay_time = (uint16_t)enc_step(g_fx.delay_time, k2, 20, 0, 1023);
+                        g_fx.delay_fbk  = (uint16_t)enc_step(g_fx.delay_fbk,  k3, 20, 0, 950);
+                        g_fx.delay_mix  = (uint16_t)enc_step(g_fx.delay_mix,  k4, 20, 0, 1023);
+                    } else if (sp == 2u) {
+                        g_fx.delay_damp = (uint16_t)enc_step(g_fx.delay_damp, k1, 20, 0, 1023);
+                        g_fx.rev_size   = (uint16_t)enc_step(g_fx.rev_size,   k2, 20, 0, 1023);
+                        g_fx.rev_damp   = (uint16_t)enc_step(g_fx.rev_damp,   k3, 20, 0, 1023);
+                        g_fx.rev_mix    = (uint16_t)enc_step(g_fx.rev_mix,    k4, 20, 0, 1023);
+                    } else if (sp == 3u) {
+                        g_fx.chorus_rate  = (uint16_t)enc_step(g_fx.chorus_rate,  k1, 20, 0, 1023);
+                        g_fx.chorus_depth = (uint16_t)enc_step(g_fx.chorus_depth, k2, 20, 0, 1023);
+                        g_fx.chorus_mix   = (uint16_t)enc_step(g_fx.chorus_mix,   k3, 20, 0, 1023);
+                        g_fx.shimmer      = (uint16_t)enc_step(g_fx.shimmer,      k4, 20, 0, 1023);
+                    } else if (sp == 4u) {
+                        g_fx.gate_mode = (uint8_t)enc_step(g_fx.gate_mode,  k1, 1, 0, 5);
+                        g_fx.autopan   = (uint16_t)enc_step(g_fx.autopan,   k2, 20, 0, 1023);
+                        g_drums.to_fx  = (uint8_t)enc_step(g_drums.to_fx,   k3, 1, 0, 1);
+                        g_syn.to_fx    = (uint8_t)enc_step(g_syn.to_fx,     k4, 1, 0, 1);
+                    } else {
+                        g_fx.delay_sync    = (uint8_t)enc_step(g_fx.delay_sync,    k1, 1, 0, 4);
+                        g_fx.chorus_fbk    = (uint16_t)enc_step(g_fx.chorus_fbk,   k2, 20, 0, 1023);
+                        g_drums.sidechain  = (uint16_t)enc_step(g_drums.sidechain, k3, 24, 0, 1023);
+                        g_fx.master_glue   = (uint16_t)enc_step(g_fx.master_glue,  k4, 24, 0, 1023);
+                    }
+                } else if (page == PAGE_LFO) {
+                    if (sp < 2u) {
+                        skr_lfo_t *l = &g_mod.lfo[sp];
+                        l->wave  = (uint8_t)enc_step(l->wave, k1, 1, 0, 4);
+                        l->dst   = (uint8_t)enc_step(l->dst,  k2, 1, 0, (int32_t)MOD_DST_COUNT - 1);
+                        l->rate  = (uint16_t)enc_step(l->rate, k3, 20, 0, 1023);
+                        l->depth = (int16_t)enc_step(l->depth, k4, 20, -512, 511);
+                    } else {
+                        g_mod.step_prob   = (uint8_t)enc_step(g_mod.step_prob, k1, 5, 10, 100);
+                        g_mod.swing       = (uint8_t)enc_step(g_mod.swing,     k2, 2, 0, 50);
+                        if (k3) g_mod.pat_len = (uint8_t)(enc_step((int32_t)(g_mod.pat_len >> 4), k3, 1, 1, 4) << 4);
+                        g_mod.bank_follow = (uint8_t)enc_step(g_mod.bank_follow, k4, 1, 0, 1);
+                    }
+                } else if (page == PAGE_ENV) {
+                    if (sp == 0u) {
+                        g_mod.env.mode    = (uint8_t)enc_step(g_mod.env.mode,     k1, 1, 0, 2);
+                        g_mod.env.attack  = (uint16_t)enc_step(g_mod.env.attack,  k2, 20, 0, 1023);
+                        g_mod.env.decay   = (uint16_t)enc_step(g_mod.env.decay,   k3, 20, 0, 1023);
+                        g_mod.env.release = (uint16_t)enc_step(g_mod.env.release, k4, 20, 0, 1023);
+                    } else if (sp == 1u) {
+                        g_mod.env.sustain     = (uint16_t)enc_step(g_mod.env.sustain,     k1, 20, 0, 1023);
+                        g_mod.env.env_to_flow = (int16_t)enc_step(g_mod.env.env_to_flow,  k2, 20, -512, 511);
+                        if (k3) { trig_env_req = 1u; RING_PUBLISH(); }
+                        if (k4) { g_mod.flow_surge = (uint8_t)enc_step(g_mod.flow_surge, k4, 1, 0, 1); dirty_hdr = 1u; }
+                    } else if (sp == 2u) {
+                        if (k1) {
+                            int32_t bn = 41 + (int32_t)g_eng.patch.transpose_st;
+                            if (bn < 24) bn = 24; else if (bn > 84) bn = 84;
+                            g_syn.bass_wave = (uint8_t)enc_step(g_syn.bass_wave, k1, 1, 0, 4);
+                            req_bass((uint8_t)bn, 0u, 0u);
+                        }
+                        g_syn.bass_cut  = (uint16_t)enc_step(g_syn.bass_cut, k2, 20, 0, 1023);
+                        g_syn.bass_res  = (uint16_t)enc_step(g_syn.bass_res, k3, 20, 0, 1023);
+                        g_syn.bass_sub  = (uint16_t)enc_step(g_syn.bass_sub, k4, 24, 0, 1023);
+                    } else if (sp == 3u) {
+                        if (k1) {
+                            int32_t ln = 65 + (int32_t)g_eng.patch.transpose_st;
+                            if (ln < 36) ln = 36; else if (ln > 100) ln = 100;
+                            g_syn.lead_wave = (uint8_t)enc_step(g_syn.lead_wave, k1, 1, 0, 4);
+                            req_lead((uint8_t)ln, 0u);
+                        }
+                        g_syn.lead_cut  = (uint16_t)enc_step(g_syn.lead_cut, k2, 20, 0, 1023);
+                        g_syn.lead_res  = (uint16_t)enc_step(g_syn.lead_res, k3, 20, 0, 1023);
+                        g_syn.lead_det  = (uint16_t)enc_step(g_syn.lead_det, k4, 20, 0, 1023);
+                    } else {
+                        g_syn.bass_lvl = (uint16_t)enc_step(g_syn.bass_lvl, k1, 24, 0, 1023);
+                        g_syn.lead_lvl = (uint16_t)enc_step(g_syn.lead_lvl, k2, 24, 0, 1023);
+                        g_syn.bass_dec = (uint16_t)enc_step(g_syn.bass_dec, k3, 20, 0, 1023);
+                        g_syn.lead_rel = (uint16_t)enc_step(g_syn.lead_rel, k4, 20, 0, 1023);
+                    }
+                } else if (page == PAGE_ARP) {
+                    if (sp == 0u) {
+                        g_mod.arp.mode    = (uint8_t)enc_step(g_mod.arp.mode,    k1, 1, 0, 5);
+                        g_mod.arp.div_idx = (uint8_t)enc_step(g_mod.arp.div_idx, k2, 1, 0, 3);
+                        g_mod.arp.octaves = (uint8_t)enc_step(g_mod.arp.octaves, k3, 1, 1, 3);
+                        g_mod.scale_id    = (uint8_t)enc_step(g_mod.scale_id,    k4, 1, 0, 6);
+                        g_set.scale_id    = g_mod.scale_id;
+                    } else if (sp == 1u) {
+                        if (k1) {
+                            g_drums.kit_id = (uint8_t)enc_step(g_drums.kit_id, k1, 1, 0, (int32_t)DRM_NUM_KITS - 1);
+                            req_drum((uint8_t)(1u << seq_drum_lane), 0u);
+                        }
+                        if (k2) {
+                            seq_drum_lane = (uint8_t)enc_step(seq_drum_lane, k2, 1, 0, 5);
+                            req_drum((uint8_t)(1u << seq_drum_lane), 0u);
+                        }
+                        g_drums.bd_punch = (uint16_t)enc_step(g_drums.bd_punch, k3, 24, 0, 1023);
+                        g_drums.bd_decay = (uint16_t)enc_step(g_drums.bd_decay, k4, 24, 0, 1023);
+                    } else if (sp == 2u) {
+                        g_drums.bd_lvl   = (uint16_t)enc_step(g_drums.bd_lvl,   k1, 24, 0, 1023);
+                        g_drums.sd_lvl   = (uint16_t)enc_step(g_drums.sd_lvl,   k2, 24, 0, 1023);
+                        g_drums.hat_lvl  = (uint16_t)enc_step(g_drums.hat_lvl,  k3, 24, 0, 1023);
+                        g_drums.perc_lvl = (uint16_t)enc_step(g_drums.perc_lvl, k4, 24, 0, 1023);
+                    } else {
+                        g_drums.sd_snap    = (uint16_t)enc_step(g_drums.sd_snap,    k1, 24, 0, 1023);
+                        g_drums.hat_tone   = (uint16_t)enc_step(g_drums.hat_tone,   k2, 24, 0, 1023);
+                        g_drums.drive      = (uint16_t)enc_step(g_drums.drive,      k3, 24, 0, 1023);
+                        g_drums.master_lvl = (uint16_t)enc_step(g_drums.master_lvl, k4, 24, 0, 1023);
+                    }
+                } else if (page == PAGE_SEQ) {
+                    uint32_t abs_s = seq_bank * 16u + seq_step_ofs;
+                    if (sp < 4u) seq_last_trk = sp;
+                    if (sp == 0u) {
+                        skr_seq_step_t *st = &g_mod.steps[abs_s];
+                        if (k1) {
+                            int32_t nv = enc_step(st->active, k1, 1, 0, 1);
+                            st->active = (uint8_t)nv;
+                            if (nv) { trig_env_req = 1u; RING_PUBLISH(); }
+                        }
+                        st->note_offset  = (int8_t)enc_step(st->note_offset,   k2, 1, -12, 12);
+                        st->flow_lock    = (int16_t)enc_step(st->flow_lock,    k3, 32, -1, 1023);
+                        st->stutter_lock = (uint8_t)enc_step(st->stutter_lock, k4, 1, 0, 4);
+                    } else if (sp == 1u) {
+                        if (k1) {
+                            seq_drum_lane = (uint8_t)enc_step(seq_drum_lane, k1, 1, 0, 5);
+                            req_drum((uint8_t)(1u << seq_drum_lane), 0u);
+                        }
+                        if (k2 > 0) {
+                            g_mod.drum_steps[abs_s] |= (uint8_t)(1u << seq_drum_lane);
+                            req_drum((uint8_t)(1u << seq_drum_lane),
+                                     (uint8_t)((g_mod.drum_steps[abs_s] & DRM_BIT_ACC) ? 1u : 0u));
+                        } else if (k2 < 0) {
+                            g_mod.drum_steps[abs_s] &= (uint8_t)~(1u << seq_drum_lane);
+                        }
+                        if (k3 > 0)      g_mod.drum_steps[abs_s] |= (uint8_t)DRM_BIT_ACC;
+                        else if (k3 < 0) g_mod.drum_steps[abs_s] &= (uint8_t)~DRM_BIT_ACC;
+                        if (k4)          g_drums.mute_mask = (uint8_t)enc_step(g_drums.mute_mask, k4, 1, 0, 63);
+                    } else if (sp == 2u) {
+                        skr_bass_step_t *bs = &g_mod.bass_steps[abs_s];
+                        if (k1 > 0)      bs->flags |= STEP_BASS_ACT;
+                        else if (k1 < 0) bs->flags &= (uint8_t)~STEP_BASS_ACT;
+                        bs->note = (int8_t)enc_step(bs->note, k2, 1, -12, 24);
+                        if (k3 > 0)      bs->flags |= STEP_BASS_SLIDE;
+                        else if (k3 < 0) bs->flags &= (uint8_t)~STEP_BASS_SLIDE;
+                        if (k4 > 0)      bs->flags |= STEP_BASS_ACC;
+                        else if (k4 < 0) bs->flags &= (uint8_t)~STEP_BASS_ACC;
+                        if ((k1 > 0 || k2) && (bs->flags & STEP_BASS_ACT)) {
+                            int32_t bn = 41 + (int32_t)g_eng.patch.transpose_st + (int32_t)bs->note;
+                            if (bn < 24) bn = 24; else if (bn > 84) bn = 84;
+                            req_bass((uint8_t)bn, (uint8_t)((bs->flags & STEP_BASS_ACC) ? 1u : 0u),
+                                     (uint8_t)((bs->flags & STEP_BASS_SLIDE) ? 1u : 0u));
+                        }
+                    } else if (sp == 3u) {
+                        skr_lead_step_t *ls = &g_mod.lead_steps[abs_s];
+                        if (k1 > 0)      ls->flags |= STEP_LEAD_ACT;
+                        else if (k1 < 0) ls->flags &= (uint8_t)~STEP_LEAD_ACT;
+                        ls->note = (int8_t)enc_step(ls->note, k2, 1, -12, 24);
+                        if (k3 > 0)      ls->flags |= STEP_LEAD_CHORD;
+                        else if (k3 < 0) ls->flags &= (uint8_t)~STEP_LEAD_CHORD;
+                        if (k4) g_mod.pat_len = (uint8_t)(enc_step((int32_t)(g_mod.pat_len >> 4), k4, 1, 1, 4) << 4);
+                        if ((k1 > 0 || k2) && (ls->flags & STEP_LEAD_ACT)) {
+                            int32_t ln = 65 + (int32_t)g_eng.patch.transpose_st + (int32_t)ls->note;
+                            if (ln < 36) ln = 36; else if (ln > 100) ln = 100;
+                            req_lead((uint8_t)ln, (uint8_t)((ls->flags & STEP_LEAD_CHORD) ? 1u : 0u));
+                        }
+                    } else {
+                        if (k1) { g_mod.live_rec = (uint8_t)enc_step(g_mod.live_rec, k1, 1, 0, 1); dirty_hdr = 1u; }
+                        seq_tool_trk      = (uint8_t)enc_step(seq_tool_trk, k2, 1, 0, 4);
+                        if (k3) g_mod.pat_len = (uint8_t)(enc_step((int32_t)(g_mod.pat_len >> 4), k3, 1, 1, 4) << 4);
+                        g_mod.bank_follow = (uint8_t)enc_step(g_mod.bank_follow, k4, 1, 0, 1);
+                    }
+                } else if (page == PAGE_GLO) {
+                    if (sp == 0u) {
+                        g_mod.bpm = (uint16_t)enc_step(g_mod.bpm, k1, 2, 40, 240);
+                        g_set.bpm = g_mod.bpm; clk_tempo = g_mod.bpm;
+                        g_set.ch  = (uint8_t)enc_step(g_set.ch, k2, 1, 0, 16);
+                        midi_ch   = g_set.ch;
+                        if (k3) clock_set_sync((uint32_t)enc_step((int32_t)clk_sync_int, k3, 1, 0, 1));
+                        if (k4) g_mod.pat_len = (uint8_t)(enc_step((int32_t)(g_mod.pat_len >> 4), k4, 1, 1, 4) << 4);
+                    } else if (sp == 1u) {
+                        g_set.viz_mode    = (uint8_t)enc_step(g_set.viz_mode, k1, 1, 0, (int32_t)VIZ_COUNT - 1);
+                        ui_theme          = (uint8_t)enc_step(ui_theme,       k2, 1, 0, (int32_t)(THEME_COUNT - 1u));
+                        g_set.ui_theme    = ui_theme;
+                        apply_theme(ui_theme);
+                        perf_keys_mode    = (uint8_t)enc_step(perf_keys_mode, k3, 1, 0, 1);
+                        g_mod.bank_follow = (uint8_t)enc_step(g_mod.bank_follow, k4, 1, 0, 1);
+                        dirty_hdr = dirty_stage = 1u;
+                    } else {
+                        g_set.user_slot   = (uint8_t)enc_step(g_set.user_slot,   k1, 1, 0, 7);
+                        scene_sel         = (uint8_t)enc_step(scene_sel,         k2, 1, 0, 7);
+                        if (k2 && ram_scenes[scene_sel].valid) { apply_scene(&ram_scenes[scene_sel]); dirty_stage = 1u; }
+                        g_eng.morph_speed = (uint16_t)enc_step(g_eng.morph_speed, k3, 20, 20, 900);
+                        g_mod.chaos_drift = (uint16_t)enc_step(g_mod.chaos_drift, k4, 24, 0, 1023);
+                    }
+                }
+            }
+        }
+
+        /* Hardware LEDs (2-Level Dim/Bright White+Black Key Awareness) */
+        fm1_led_key(BTN_HOME, page == PAGE_HOME || help_active || viz_fullscreen);
+        fm1_led_key(BTN_EDIT, page == PAGE_EDIT && !viz_fullscreen);
+        fm1_led_key(BTN_FX,   (!viz_fullscreen && page == PAGE_FX) || g_fx.live_mode > 0u || g_fx.perf_flags || perf_keys_mode);
+        fm1_led_key(BTN_LFO,  page == PAGE_LFO && !viz_fullscreen);
+        fm1_led_key(BTN_ENV,  page == PAGE_ENV && !viz_fullscreen);
+        fm1_led_key(BTN_ARP,  (!viz_fullscreen && page == PAGE_ARP) || g_mod.arp.mode > 0u);
+        fm1_led_key(BTN_SEQ,  page == PAGE_SEQ && !viz_fullscreen);
+        fm1_led_key(BTN_GLO,  page == PAGE_GLO && !viz_fullscreen);
+        fm1_led_key(BTN_PLAY, g_mod.seq_playing && ((g_mod.seq_step & 3u) != 0u));
+        fm1_led_key(BTN_REC,  (page == PAGE_ARP && sub[PAGE_ARP] >= 1u) ||
+                              (page == PAGE_ENV && (sub[PAGE_ENV] == 2u || sub[PAGE_ENV] == 3u)) ||
+                              (page == PAGE_SEQ && sub[PAGE_SEQ] == 4u)
+                              ? g_mod.live_rec : g_eng.morph_active);
+        for (k = 0u; k < 27u; k++) set_key_led(KEY_LED(k), 0u);
+        if (!viz_fullscreen && page == PAGE_SEQ) {
+            uint32_t trk = sub[PAGE_SEQ] & 3u;
+            uint32_t bank_ofs = seq_bank * 16u;
+            fm1_led_key(BTN_OCT_DOWN, seq_bank > 0u);
+            fm1_led_key(BTN_OCT_UP,   seq_bank < 3u);
+            if (sub[PAGE_SEQ] < 4u) {
+                for (k = 0u; k < 16u; k++) {
+                    uint32_t abs_s = bank_ofs + k;
+                    uint8_t on = 0u, m;
+                    if (trk == 0u)      on = g_mod.steps[abs_s].active;
+                    else if (trk == 1u) on = (g_mod.drum_steps[abs_s] >> seq_drum_lane) & 1u;
+                    else if (trk == 2u) on = (g_mod.bass_steps[abs_s].flags & STEP_BASS_ACT) ? 1u : 0u;
+                    else                on = (g_mod.lead_steps[abs_s].flags & STEP_LEAD_ACT) ? 1u : 0u;
+                    if (g_mod.seq_playing && abs_s == g_mod.seq_step)      m = 2u;
+                    else if (k == seq_step_ofs)                            m = 2u;
+                    else if (on)                                           m = 2u;
+                    else if ((k & 3u) == 0u && abs_s < g_mod.pat_len)      m = 1u;
+                    else                                                   m = 0u;
+                    set_key_led(KEY_LED(WHITE_KEYS[k]), m);
+                }
+                if (trk == 1u) {
+                    for (k = 0u; k < 6u; k++) set_key_led(KEY_LED(BLACK_KEYS[k]), (k == seq_drum_lane) ? 2u : 1u);
+                    for (k = 0u; k < 5u; k++) set_key_led(KEY_LED(BLACK_KEYS[6u + k]), ((g_drums.live_fx_mask >> k) & 1u) ? 2u : 1u);
+                } else {
+                    for (k = 0u; k < 6u; k++) set_key_led(KEY_LED(BLACK_KEYS[k]), 1u);
+                    for (k = 0u; k < 5u; k++) set_key_led(KEY_LED(BLACK_KEYS[6u + k]), (trk != 0u && ((g_syn.live_fx_mask >> k) & 1u)) ? 2u : (trk != 0u ? 1u : 0u));
+                }
+            } else {
+                for (k = 0u; k < 3u; k++) set_key_led(KEY_LED(WHITE_KEYS[k]), 1u);
+                set_key_led(KEY_LED(WHITE_KEYS[3]), g_mod.live_rec ? 2u : 1u);
+                for (k = 0u; k < 5u; k++) set_key_led(KEY_LED(BLACK_KEYS[k]), (k == seq_tool_trk) ? 2u : 1u);
+            }
+        } else if (!viz_fullscreen && page == PAGE_HOME && sub[PAGE_HOME] == 1u) {
+            fm1_led_key(BTN_OCT_DOWN, (int8_t)g_set.oct < 0);
+            fm1_led_key(BTN_OCT_UP,   (int8_t)g_set.oct > 0);
+            for (k = 0u; k < 4u; k++) {
+                set_key_led(KEY_LED(WHITE_KEYS[k]), ((g_mod.track_mute_mask >> k) & 1u) ? 0u : 2u);
+                set_key_led(KEY_LED(BLACK_KEYS[k]), ((solo_track_mask >> k) & 1u) ? 2u : 1u);
+            }
+            set_key_led(KEY_LED(WHITE_KEYS[4]), 1u);
+            set_key_led(KEY_LED(WHITE_KEYS[5]), g_mod.fill_active ? 2u : 1u);
+            set_key_led(KEY_LED(WHITE_KEYS[6]), g_eng.comb_freeze ? 2u : 1u);
+            set_key_led(KEY_LED(WHITE_KEYS[7]), 1u);
+        } else if (!viz_fullscreen && page == PAGE_ARP && sub[PAGE_ARP] >= 1u) {
+            fm1_led_key(BTN_OCT_DOWN, (int8_t)g_set.oct < 0);
+            fm1_led_key(BTN_OCT_UP,   (int8_t)g_set.oct > 0);
+            for (k = 0u; k < 6u; k++) {
+                set_key_led(KEY_LED(BLACK_KEYS[k]), (k == seq_drum_lane) ? 2u : 1u);
+                set_key_led(KEY_LED(WHITE_KEYS[k]), ((g_drums.mute_mask >> k) & 1u) ? 0u : (k == seq_drum_lane ? 2u : 1u));
+                set_key_led(KEY_LED(WHITE_KEYS[6u + k]), ((g_drums.mute_mask >> k) & 1u) ? 0u : 1u);
+            }
+            set_key_led(KEY_LED(WHITE_KEYS[12]), ((g_drums.mute_mask >> seq_drum_lane) & 1u) ? 2u : 1u);
+            for (k = 13u; k < 16u; k++) set_key_led(KEY_LED(WHITE_KEYS[k]), 1u);
+            for (k = 0u; k < 5u; k++) set_key_led(KEY_LED(BLACK_KEYS[6u + k]), ((g_drums.live_fx_mask >> k) & 1u) ? 2u : 1u);
+        } else if (!viz_fullscreen && page == PAGE_ENV && (sub[PAGE_ENV] == 2u || sub[PAGE_ENV] == 3u)) {
+            uint8_t cur_w = (sub[PAGE_ENV] == 2u) ? (g_syn.bass_wave % 5u) : (g_syn.lead_wave % 5u);
+            fm1_led_key(BTN_OCT_DOWN, (int8_t)g_set.oct < 0);
+            fm1_led_key(BTN_OCT_UP,   (int8_t)g_set.oct > 0);
+            for (k = 0u; k < 16u; k++) {
+                uint8_t held = (uint8_t)((syn_held_mask >> WHITE_KEYS[k]) & 1u);
+                set_key_led(KEY_LED(WHITE_KEYS[k]), held ? 2u : (k == 7u ? 2u : 1u));
+            }
+            for (k = 0u; k < 5u; k++) set_key_led(KEY_LED(BLACK_KEYS[k]), (k == cur_w) ? 2u : 1u);
+            set_key_led(KEY_LED(BLACK_KEYS[5]), syn_acc_lock ? 2u : 1u);
+            for (k = 0u; k < 5u; k++) set_key_led(KEY_LED(BLACK_KEYS[6u + k]), ((g_syn.live_fx_mask >> k) & 1u) ? 2u : 1u);
+        } else {
+            fm1_led_key(BTN_OCT_DOWN, (int8_t)g_set.oct < 0);
+            fm1_led_key(BTN_OCT_UP,   (int8_t)g_set.oct > 0);
+            for (k = 0u; k < 27u; k++) {
+                set_key_led(KEY_LED(k), ((g_mod.held_mask >> k) & 1u) ? 2u : 0u);
+            }
+        }
+
+        /* Dirty-Region Split-HUD Refresh (or Fullscreen 240x240 strips) */
+        if (page != prev_page || sub[page & 7u] != prev_sub) {
+            prev_sub = sub[page & 7u];
+            dirty_hdr = dirty_stage = dirty_dock = 1u;
+        }
+        {
+            uint8_t cur_banner = (banner_ms && (fm1_ms - banner_ms < 1300u)) ? 1u : 0u;
+            uint8_t cur_live = (uint8_t)(g_fx.live_mode > 0u || g_fx.perf_flags);
+            if (had_banner && !cur_banner) dirty_dock = dirty_stage = 1u;
+            had_banner = cur_banner;
+            if (cur_live != prev_live) { prev_live = cur_live; dirty_hdr = dirty_dock = 1u; }
+        }
+        if (g_mod.seq_playing != prev_seq_play || g_mod.seq_step != prev_seq_step) {
+            prev_seq_play = g_mod.seq_playing;
+            prev_seq_step = g_mod.seq_step;
+            if (page == PAGE_SEQ && !viz_fullscreen) {
+                if (g_mod.bank_follow && g_mod.seq_playing) {
+                    seq_bank = (g_mod.seq_step >> 4) & 3u;
+                }
+                dirty_stage = 1u;
+            }
+        }
+        if ((g_eng.morph_active || g_mod.chaos_drift > 0u) && page == PAGE_EDIT && sub[PAGE_EDIT] == 0u && !viz_fullscreen) {
+            dirty_stage = dirty_dock = 1u;
+        }
+
+        if (!help_active) {
+            idle_ok = 1u;
+            if (viz_fullscreen) {
+                if (dirty_stage || (fm1_ms - last_viz >= 55u)) {
+                    last_viz = fm1_ms;
+                    draw_visualizer_fullscreen();
+                    dirty_stage = dirty_hdr = dirty_dock = 0u;
+                }
+            } else {
+                if (dirty_hdr || (fm1_ms - last_hdr >= 500u)) {
+                    last_hdr = fm1_ms;
+                    draw_header();
+                    dirty_hdr = 0u;
+                }
+                if (stage_is_static()) {
+                    if (dirty_stage) {
+                        draw_active_stage();
+                        dirty_stage = 0u;
+                    }
+                } else if (dirty_stage || (fm1_ms - last_viz >= 60u)) {
+                    last_viz = fm1_ms;
+                    draw_active_stage();
+                    dirty_stage = 0u;
+                }
+                if (dirty_dock) {
+                    draw_page_dock();
+                    dirty_dock = 0u;
+                }
+            }
+            idle_ok = 0u;
+        }
+    }
+}

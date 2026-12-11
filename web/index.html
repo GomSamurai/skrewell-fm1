@@ -1,0 +1,1868 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SKREWELL-FM1 — GoM × T-Brothers Masterpiece Groovebox</title>
+<style>
+  :root {
+    --bg: #08090e;
+    --panel: #141721;
+    --panel2: #1c202e;
+    --panel3: #10121a;
+    --border: #2e3447;
+    --text: #eef1f8;
+    --muted: #8b94ad;
+    --accent: #b48cff;
+    --cyan: #4be1c3;
+    --amber: #ffb454;
+    --pink: #ff6b9d;
+    --danger: #ff5566;
+  }
+  * { box-sizing: border-box; user-select: none; }
+  body {
+    margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    background: radial-gradient(circle at top, #1b1f30, #06070b 75%);
+    color: var(--text); min-height: 100vh; display: flex; justify-content: center; padding: 14px;
+  }
+  .chassis {
+    width: 100%; max-width: 1140px; background: var(--panel); border: 2px solid var(--border);
+    border-radius: 14px; padding: 14px 16px; box-shadow: 0 24px 70px rgba(0,0,0,0.82);
+  }
+  .topbar {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between;
+    border-bottom: 1px solid var(--border); padding-bottom: 10px; margin-bottom: 12px;
+  }
+  .brand { font-size: 16px; font-weight: 700; letter-spacing: 1px; color: var(--accent); }
+  .sub { font-size: 11px; color: var(--muted); }
+  .btn {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    padding: 6px 10px; border-radius: 6px; font-family: inherit; font-size: 11px; cursor: pointer;
+    transition: all 0.1s; display: inline-flex; align-items: center; gap: 5px;
+  }
+  .btn:hover { border-color: var(--accent); }
+  .btn.active { background: var(--accent); color: #111; border-color: var(--accent); font-weight: 700; }
+  .btn.cyan.active { background: var(--cyan); color: #081412; border-color: var(--cyan); }
+  .btn.amber.active { background: var(--amber); color: #1b1102; border-color: var(--amber); }
+  .btn.pink.active { background: var(--pink); color: #19050d; border-color: var(--pink); }
+  .btn.play { background: var(--cyan); color: #091412; border-color: var(--cyan); font-weight: 700; }
+  .btn.rec { border-color: var(--danger); color: var(--danger); }
+  .btn.rec.active { background: var(--danger); color: #fff; }
+  .btn.muted-v { background: #26141b; border-color: var(--danger); color: var(--danger); }
+
+  .main-grid { display: grid; grid-template-columns: 276px 1fr; gap: 14px; align-items: start; }
+  @media (max-width: 880px) { .main-grid { grid-template-columns: 1fr; } }
+
+  .left-col { display: flex; flex-direction: column; gap: 10px; }
+  .tft-bezel {
+    background: #050609; border: 4px solid #2b3040; border-radius: 10px; padding: 10px;
+    display: flex; flex-direction: column; align-items: center; gap: 8px;
+  }
+  #tft { width: 240px; height: 240px; image-rendering: pixelated; border-radius: 4px; background: #000; cursor: crosshair; }
+  .viz-tabs { display: grid; grid-template-columns: repeat(6, 1fr); gap: 4px; width: 100%; }
+  .viz-tabs .btn { padding: 4px 2px; font-size: 10px; justify-content: center; }
+  .fullviz-modal {
+    display: none; position: fixed; inset: 0; background: rgba(4, 6, 10, 0.94);
+    z-index: 60; align-items: center; justify-content: center; padding: 14px;
+  }
+  .fullviz-modal.open { display: flex; }
+  .fullviz-card {
+    width: 100%; max-width: 780px; background: var(--panel); border: 2px solid var(--cyan);
+    border-radius: 12px; padding: 14px; box-shadow: 0 24px 70px rgba(0,0,0,0.95);
+  }
+  #fullVizCanvas { width: 100%; height: auto; border-radius: 8px; border: 1px solid var(--border); background: #05060a; display: block; }
+  .pr-drums { display: grid; gap: 3px; margin-top: 8px; }
+  .pr-row { display: grid; grid-template-columns: 36px repeat(16, 1fr); gap: 3px; align-items: center; }
+  .pr-lbl { font-size: 9px; font-weight: 700; color: var(--amber); text-align: center; cursor: pointer; background: var(--panel3); border-radius: 3px; padding: 4px 0; }
+  .pr-lbl.sel { background: var(--amber); color: #160d02; }
+  .pr-cell { height: 22px; background: var(--panel3); border: 1px solid var(--border); border-radius: 3px; cursor: pointer; }
+  .pr-cell.on { background: var(--accent); border-color: #c9b5ff; }
+  .pr-cell.sel-lane.on { background: var(--amber); border-color: #ffe0a3; }
+  .pr-cell.out-len { opacity: 0.35; }
+  .pr-cell.playing { box-shadow: 0 0 0 2px var(--cyan); }
+  .thm-tabs { display: grid; grid-template-columns: repeat(5, 1fr); gap: 3px; width: 100%; }
+  .thm-tabs .btn { padding: 3px 1px; font-size: 9px; justify-content: center; }
+
+  .hw-buttons {
+    background: var(--panel3); border: 1px solid var(--border); border-radius: 8px; padding: 8px;
+  }
+  .hw-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; margin-top: 6px; }
+  .hw-btn {
+    background: #1c1f29; border: 1px solid #353b4d; color: var(--text); border-radius: 5px;
+    padding: 6px 2px; font-family: inherit; font-size: 10px; cursor: pointer;
+    display: flex; flex-direction: column; align-items: center; gap: 3px;
+  }
+  .hw-btn .led { width: 16px; height: 3px; border-radius: 2px; background: #2c3140; }
+  .hw-btn.lit .led { background: var(--cyan); box-shadow: 0 0 6px var(--cyan); }
+  .hw-btn.lit-amb .led { background: var(--amber); box-shadow: 0 0 6px var(--amber); }
+  .hw-btn.lit { border-color: var(--cyan); }
+
+  .right-col { display: flex; flex-direction: column; gap: 10px; }
+  .card { background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+  .section-title { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.8px; margin-bottom: 6px; }
+
+  .macros { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  @media (max-width: 560px) { .macros { grid-template-columns: repeat(2, 1fr); } }
+  .knob-box {
+    background: var(--panel3); border: 1px solid var(--border); border-radius: 7px; padding: 7px 8px; text-align: center;
+  }
+  .knob-box.flow { border-color: var(--amber); }
+  .knob-box.mix { border-color: #2f4058; }
+  .knob-label { font-size: 10px; color: var(--muted); }
+  .knob-box.flow .knob-label { color: var(--amber); font-weight: 700; }
+  .knob-val { font-size: 13px; font-weight: 700; margin: 2px 0 4px; }
+  input[type=range] { width: 100%; accent-color: var(--accent); cursor: pointer; margin: 0; }
+  .knob-box.flow input[type=range] { accent-color: var(--amber); }
+  select {
+    background: var(--panel3); color: var(--text); border: 1px solid var(--border);
+    border-radius: 5px; padding: 4px 6px; font-family: inherit; font-size: 11px;
+  }
+
+  .live-pads { display: grid; grid-template-columns: repeat(6, 1fr); gap: 5px; }
+  @media (max-width: 680px) { .live-pads { grid-template-columns: repeat(4, 1fr); } }
+  .pad-btn {
+    background: #141720; border: 1px solid #353b4e; color: var(--text); border-radius: 6px;
+    padding: 7px 3px; font-family: inherit; font-size: 10px; cursor: pointer; text-align: center;
+    transition: all 0.06s;
+  }
+  .pad-btn small { display: block; color: var(--muted); font-size: 9px; margin-top: 2px; }
+  .pad-btn.active { background: var(--amber); color: #140d02; border-color: #ffd08a; font-weight: 700; box-shadow: 0 0 12px rgba(255,180,84,0.45); }
+  .pad-btn.active small { color: #3a2304; }
+  .pad-btn.surge.active { background: var(--pink); color: #19050d; border-color: #ff9ec0; box-shadow: 0 0 12px rgba(255,107,157,0.5); }
+  .pad-btn.drop.active { background: var(--cyan); color: #051613; border-color: #9bf5e4; box-shadow: 0 0 12px rgba(75,225,195,0.5); }
+
+  .flex-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  @media (max-width: 680px) { .grid-2, .grid-3, .grid-4 { grid-template-columns: 1fr; } }
+
+  .subpanel { background: var(--panel3); border: 1px solid var(--border); border-radius: 7px; padding: 9px; }
+  .param-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 11px; margin: 5px 0; }
+  .param-row label { color: var(--muted); min-width: 72px; }
+  .param-row span { min-width: 34px; text-align: right; font-weight: 700; }
+
+  .bar-editor { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 8px; }
+  .bar-col { background: var(--panel3); border: 1px solid var(--border); border-radius: 6px; padding: 8px; text-align: center; }
+  .bar-col input[type=range] { writing-mode: vertical-lr; direction: rtl; height: 96px; width: 24px; }
+
+  .seq-grid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 5px; margin-top: 8px; }
+  @media (max-width: 600px) { .seq-grid { grid-template-columns: repeat(4, 1fr); } }
+  .step-cell {
+    background: var(--panel3); border: 1px solid var(--border); border-radius: 6px; padding: 5px;
+    font-size: 10px; text-align: center; cursor: pointer;
+  }
+  .step-cell.on { border-color: var(--accent); background: #231e33; }
+  .step-cell.out-len { opacity: 0.38; }
+  .step-cell.playing { box-shadow: 0 0 0 2px var(--cyan); }
+  .step-cell.selected { outline: 2px solid var(--amber); }
+
+  .perf-strip {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+    gap: 8px; margin-top: 7px; padding-top: 7px; border-top: 1px solid var(--border);
+  }
+  .scene-grid { display: flex; flex-wrap: wrap; gap: 4px; }
+  .scene-btn { padding: 4px 7px; font-size: 10px; }
+
+  .kbd-wrap { margin-top: 12px; background: var(--panel3); border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
+  .kbd-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 11px; color: var(--muted); }
+  .kbd { position: relative; height: 70px; display: flex; gap: 2px; }
+  .key-w {
+    flex: 1; background: #e3e6f0; color: #222; border-radius: 0 0 4px 4px; display: flex;
+    align-items: flex-end; justify-content: center; padding-bottom: 4px; font-size: 9px; cursor: pointer;
+  }
+  .key-w.active { background: var(--accent); color: #111; font-weight: 700; }
+  .key-b {
+    position: absolute; top: 0; width: 3.1%; height: 42px; background: #141720; border: 1px solid #3c4254;
+    border-radius: 0 0 3px 3px; z-index: 2; cursor: pointer;
+  }
+  .key-b.active { background: var(--cyan); }
+  .page { display: none; }
+  .page.active { display: block; }
+
+  .help-modal {
+    display: none; position: fixed; inset: 0; background: rgba(4, 6, 10, 0.84);
+    z-index: 50; align-items: center; justify-content: center; padding: 16px;
+  }
+  .help-modal.open { display: flex; }
+  .help-card {
+    width: 100%; max-width: 650px; background: var(--panel); border: 2px solid var(--cyan);
+    border-radius: 12px; padding: 16px; box-shadow: 0 20px 60px rgba(0,0,0,0.9);
+  }
+  .help-row {
+    display: flex; justify-content: space-between; gap: 12px; padding: 5px 0;
+    border-bottom: 1px solid #232738; font-size: 11px;
+  }
+  .help-key { color: var(--amber); font-weight: 700; white-space: nowrap; }
+</style>
+</head>
+<body>
+<div class="chassis">
+  <div class="topbar">
+    <div>
+      <div class="brand">SKREWELL-FM1 <span style="color:var(--cyan);font-size:11px;">GoM × T-BROTHERS MASTERPIECE</span></div>
+      <div class="sub">Groovebox 4 Pistas (Skrewell + 6-Voice Drum Kit + Acid Bass + Chord Lead) · 64 Pasos A/B/C/D · Multi-Subpáginas</div>
+    </div>
+    <div class="flex-row">
+      <button id="btnAudio" class="btn play">▶ ACTIVAR AUDIO</button>
+      <button id="btnRec" class="btn rec">● REC WAV</button>
+      <button id="btnReplayIntro" class="btn">★ INTRO GoM</button>
+      <button id="btnHelp" class="btn cyan">? AYUDA (HOME)</button>
+      <button id="btnReset" class="btn">PANIC</button>
+      <div class="flex-row" style="font-size:11px;color:var(--muted);margin-left:4px;">
+        <span>VOL</span>
+        <input id="slMaster" type="range" min="0" max="32767" value="24576" style="width:76px;">
+      </div>
+    </div>
+  </div>
+
+  <div class="main-grid">
+    <!-- LEFT: 240x240 TFT + 5 AGC VIZ MODES + 14 HARDWARE BUTTONS -->
+    <div class="left-col">
+      <div class="tft-bezel">
+        <canvas id="tft" width="240" height="240"></canvas>
+        <div class="viz-tabs">
+          <button class="btn active" data-viz="xy">XY</button>
+          <button class="btn" data-viz="vec">VEC</button>
+          <button class="btn" data-viz="spec">SPEC</button>
+          <button class="btn" data-viz="bars">BARS</button>
+          <button class="btn" data-viz="radar">RADAR</button>
+          <button class="btn cyan" id="btnFullViz" title="Visualizador pantalla completa">⛶ FULL</button>
+        </div>
+        <div class="thm-tabs" title="Tema visual TFT (igual que GLO 2/3 en el FM-1)">
+          <button class="btn active" data-thm="0">CRIM</button>
+          <button class="btn" data-thm="1">CYB</button>
+          <button class="btn" data-thm="2">AMB</button>
+          <button class="btn" data-thm="3">ICE</button>
+          <button class="btn" data-thm="4">MON</button>
+        </div>
+      </div>
+
+      <div class="hw-buttons">
+        <div class="section-title" style="display:flex;justify-content:space-between;">
+          <span>Botones FM-1 (Pulsa=Subpág · HOME=Ayuda)</span>
+          <span id="bpmBadge" style="color:var(--cyan);">120 BPM</span>
+        </div>
+        <div class="hw-grid">
+          <button class="hw-btn lit" id="hwHome" data-page="home"><span class="led"></span>HOME/?</button>
+          <button class="hw-btn" id="hwEdit" data-page="edit"><span class="led"></span>EDIT</button>
+          <button class="hw-btn" id="hwFx" data-page="fx"><span class="led"></span>FX</button>
+          <button class="hw-btn" id="hwGlo" data-page="glo"><span class="led"></span>GLO</button>
+
+          <button class="hw-btn" id="hwLfo" data-page="lfo"><span class="led"></span>LFO</button>
+          <button class="hw-btn" id="hwEnv" data-page="env"><span class="led"></span>ENV/SYN</button>
+          <button class="hw-btn" id="hwArp" data-page="arp"><span class="led"></span>ARP/DRM</button>
+          <button class="hw-btn" id="hwSeq" data-page="seq"><span class="led"></span>SEQ 64</button>
+
+          <button class="hw-btn" id="hwPlay"><span class="led"></span>PLAY</button>
+          <button class="hw-btn" id="hwRec"><span class="led"></span>REC/MRPH</button>
+          <button class="hw-btn" id="hwSel"><span class="led"></span>SEL/VIZ</button>
+          <button class="hw-btn" id="hwSave"><span class="led"></span>SAVE</button>
+
+          <button class="hw-btn" id="hwOctDown"><span class="led"></span>OCT-/BNK-</button>
+          <button class="hw-btn" id="hwOctUp"><span class="led"></span>OCT+/BNK+</button>
+          <button class="hw-btn" id="hwRand"><span class="led"></span>RAND!</button>
+          <button class="hw-btn" id="hwTap"><span class="led"></span>TAP</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- RIGHT: MACROS + 4-TRACK MIXER + 12 LIVE FX + SCENES + MULTI-PAGE PANELS -->
+    <div class="right-col">
+      <!-- 4 Main Encoders + 4-Track Mixer -->
+      <div class="card">
+        <div class="macros">
+          <div class="knob-box">
+            <div class="knob-label">K1 · PITCH</div>
+            <div class="knob-val" id="valPitch">512</div>
+            <input id="slPitch" type="range" min="0" max="1023" value="512">
+          </div>
+          <div class="knob-box">
+            <div class="knob-label">K2 · CUTOFF</div>
+            <div class="knob-val" id="valCutoff">540</div>
+            <input id="slCutoff" type="range" min="0" max="1023" value="540">
+          </div>
+          <div class="knob-box">
+            <div class="knob-label">K3 · DELAY</div>
+            <div class="knob-val" id="valDelay">680</div>
+            <input id="slDelay" type="range" min="0" max="1023" value="680">
+          </div>
+          <div class="knob-box flow">
+            <div class="knob-label">K4 · FLOW (CAOS)</div>
+            <div class="knob-val" id="valFlow">220</div>
+            <input id="slFlow" type="range" min="0" max="1023" value="220">
+          </div>
+        </div>
+
+        <div class="macros" style="margin-top:8px;">
+          <div class="knob-box mix">
+            <div class="knob-label">TRK1 · SKREWELL <button class="btn cyan active" id="btnTMute0" style="padding:1px 5px;font-size:9px;">ON</button></div>
+            <div class="knob-val" id="vMixSkrw">720</div>
+            <input id="slMixSkrw" type="range" min="0" max="1023" value="720">
+          </div>
+          <div class="knob-box mix">
+            <div class="knob-label">TRK2 · DRUMS <button class="btn cyan active" id="btnTMute1" style="padding:1px 5px;font-size:9px;">ON</button> <label style="cursor:pointer;"><input type="checkbox" id="chkDrumFx" checked>→FX</label></div>
+            <div class="knob-val" id="vMixDrum">880</div>
+            <input id="slMixDrum" type="range" min="0" max="1023" value="880">
+          </div>
+          <div class="knob-box mix">
+            <div class="knob-label">TRK3 · ACID BASS <button class="btn cyan active" id="btnTMute2" style="padding:1px 5px;font-size:9px;">ON</button></div>
+            <div class="knob-val" id="vMixBass">840</div>
+            <input id="slMixBass" type="range" min="0" max="1023" value="840">
+          </div>
+          <div class="knob-box mix">
+            <div class="knob-label">TRK4 · LEAD <button class="btn cyan active" id="btnTMute3" style="padding:1px 5px;font-size:9px;">ON</button> <label style="cursor:pointer;"><input type="checkbox" id="chkSynFx" checked>→FX</label></div>
+            <div class="knob-val" id="vMixLead">780</div>
+            <input id="slMixLead" type="range" min="0" max="1023" value="780">
+          </div>
+        </div>
+        <div class="flex-row" style="margin-top:8px;justify-content:space-between;background:var(--panel);border:1px solid var(--border);border-radius:7px;padding:6px 10px;">
+          <label style="font-size:10px;color:var(--muted);">Stereo Width <input id="slWidth" type="range" min="0" max="1023" value="640" style="width:76px;"><span id="vWidth">640</span></label>
+          <label style="font-size:10px;color:var(--muted);">Sidechain <input id="slSidechain" type="range" min="0" max="1023" value="0" style="width:76px;"><span id="vSidechain">0</span></label>
+          <label style="font-size:10px;color:var(--muted);">Master Glue <input id="slGlue" type="range" min="0" max="1023" value="320" style="width:76px;"><span id="vGlue">320</span></label>
+          <button class="btn cyan" id="btnFreeze">COMB FREEZE</button>
+        </div>
+      </div>
+
+      <!-- 12 Live Performance FX Pads + Voice Mutes + 8 RAM Scenes -->
+      <div class="card">
+        <div class="section-title" style="display:flex;justify-content:space-between;align-items:center;">
+          <span>LIVE PERFORMANCE FX (Teclas 1–8 + 4 DJ Drops acumulables)</span>
+          <label style="color:var(--text);cursor:pointer;font-size:10px;">
+            <input type="checkbox" id="chkPadLatch"> Latch Pads
+          </label>
+        </div>
+        <div class="live-pads" id="livePads">
+          <button class="pad-btn" data-live="1">STUT 1/4<small>[1]</small></button>
+          <button class="pad-btn" data-live="2">STUT 1/8<small>[2]</small></button>
+          <button class="pad-btn" data-live="3">STUT 1/16<small>[3]</small></button>
+          <button class="pad-btn" data-live="4">STUT 1/32<small>[4]</small></button>
+          <button class="pad-btn" data-live="5">FREEZE<small>[5]</small></button>
+          <button class="pad-btn" data-live="6">REVERSE<small>[6]</small></button>
+          <button class="pad-btn" data-live="7">TAPE STOP<small>[7]</small></button>
+          <button class="pad-btn surge" id="padSurge">FLOW SURGE<small>[8]</small></button>
+          <button class="pad-btn drop" data-perf="1">LP DIVE<small>DROP</small></button>
+          <button class="pad-btn drop" data-perf="2">HP DROP<small>SWEEP</small></button>
+          <button class="pad-btn drop" data-perf="4">CRUSH!<small>BLAST</small></button>
+          <button class="pad-btn drop" data-perf="8">ECHO THROW<small>DUB</small></button>
+        </div>
+
+        <div class="perf-strip">
+          <div class="flex-row" id="voiceMuteBar">
+            <span style="font-size:10px;color:var(--muted);">VOCES:</span>
+            <button class="btn cyan active" data-vmute="0">V1</button>
+            <button class="btn cyan active" data-vmute="1">V2</button>
+            <button class="btn cyan active" data-vmute="2">V3</button>
+            <button class="btn cyan active" data-vmute="3">V4</button>
+          </div>
+          <div class="flex-row">
+            <span style="font-size:10px;color:var(--muted);">RAM SCENES:</span>
+            <label style="font-size:10px;color:var(--amber);cursor:pointer;">
+              <input type="checkbox" id="chkSceneSave"> SAVE
+            </label>
+            <div class="scene-grid" id="sceneBtns"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- PAGE: HOME / PERFORM + CHAOS DRIFT -->
+      <div class="card page active" id="page-home">
+        <div class="flex-row" style="justify-content:space-between;margin-bottom:10px;">
+          <div>
+            <div class="section-title">Topología Skrewell (ALGORITHM)</div>
+            <div class="flex-row" id="topoBtns">
+              <button class="btn active" data-topo="0">LOOP (HP→LP)</button>
+              <button class="btn" data-topo="1">PRE (MULTIMODE)</button>
+              <button class="btn" data-topo="2">BARE (PARABOLIC)</button>
+              <button class="btn" data-topo="3">FOLD (WAVEFOLDER)</button>
+            </div>
+          </div>
+          <div>
+            <div class="section-title">Mutación y Chaos Drift</div>
+            <div class="flex-row">
+              <button id="btnRandAll" class="btn">RAND ALL</button>
+              <button id="btnRandFn" class="btn">RAND BAR</button>
+              <button id="btnMorph" class="btn">MORPH</button>
+              <label style="font-size:10px;color:var(--muted);">Drift <input id="slDrift" type="range" min="0" max="1023" value="0" style="width:74px;"><span id="vDrift">0</span></label>
+            </div>
+          </div>
+        </div>
+        <div class="section-title">24 Presets de fábrica (PRESETS)</div>
+        <div class="flex-row" id="presetBtns"></div>
+      </div>
+
+      <!-- PAGE: EDIT (8x4 BARS) -->
+      <div class="card page" id="page-edit">
+        <div class="flex-row" style="justify-content:space-between;">
+          <div class="section-title" style="margin:0;">Editor Matriz 8×4 (SELECT)</div>
+          <div class="flex-row" id="fnBtns"></div>
+        </div>
+        <div class="bar-editor" id="barEditor"></div>
+      </div>
+
+      <!-- PAGE: FX RACK -->
+      <div class="card page" id="page-fx">
+        <div class="section-title">Cadena FX Hardware Masterpiece (.pool 326.75 KiB)</div>
+        <div class="grid-3">
+          <div class="subpanel">
+            <div class="section-title" style="color:var(--pink);">1. Drive / Fold / Shimmer</div>
+            <div class="param-row"><label>Drive</label><input type="range" id="fxDrive" min="0" max="1023" value="0"><span id="vFxDrive">0</span></div>
+            <div class="param-row"><label>Wavefold</label><input type="range" id="fxFold" min="0" max="1023" value="0"><span id="vFxFold">0</span></div>
+            <div class="param-row"><label>Bitcrush</label><input type="range" id="fxCrush" min="0" max="1023" value="0"><span id="vFxCrush">0</span></div>
+            <div class="param-row"><label>Shimmer</label><input type="range" id="fxShimmer" min="0" max="1023" value="0"><span id="vFxShimmer">0</span></div>
+          </div>
+          <div class="subpanel">
+            <div class="section-title" style="color:var(--amber);">2. DJ Tilt Filter</div>
+            <div class="param-row"><label>Tilt LP↔HP</label><input type="range" id="fxTilt" min="0" max="1023" value="512"><span id="vFxTilt">512</span></div>
+            <div class="param-row"><label>Resonance</label><input type="range" id="fxTiltRes" min="0" max="1023" value="280"><span id="vFxTiltRes">280</span></div>
+            <div style="text-align:right;margin-top:10px;"><button class="btn" id="btnTiltCenter">Centrar Tilt (512)</button></div>
+          </div>
+          <div class="subpanel">
+            <div class="section-title" style="color:var(--cyan);">3. Chorus / Flanger</div>
+            <div class="param-row"><label>Rate</label><input type="range" id="fxChorusRate" min="0" max="1023" value="220"><span id="vFxChorusRate">220</span></div>
+            <div class="param-row"><label>Depth</label><input type="range" id="fxChorusDepth" min="0" max="1023" value="480"><span id="vFxChorusDepth">480</span></div>
+            <div class="param-row"><label>Mix</label><input type="range" id="fxChorusMix" min="0" max="1023" value="0"><span id="vFxChorusMix">0</span></div>
+            <div class="param-row"><label>Flange Fbk</label><input type="range" id="fxChorusFbk" min="0" max="800" value="0"><span id="vFxChorusFbk">0</span></div>
+          </div>
+          <div class="subpanel">
+            <div class="section-title" style="color:var(--pink);">4. Trance Gate & Auto-Pan</div>
+            <div class="param-row"><label>Gate Mode</label>
+              <select id="fxGateMode">
+                <option value="0">OFF</option><option value="1">1/8</option><option value="2">1/16</option>
+                <option value="3">1/32</option><option value="4">EUCLID</option><option value="5">CHAOS</option>
+              </select>
+            </div>
+            <div class="param-row"><label>Auto-Pan</label><input type="range" id="fxAutopan" min="0" max="1023" value="0"><span id="vFxAutopan">0</span></div>
+          </div>
+          <div class="subpanel">
+            <div class="section-title" style="color:var(--cyan);">5. Ping-Pong Delay</div>
+            <div class="param-row"><label>BPM Sync</label>
+              <select id="fxDelSync">
+                <option value="0">FREE</option><option value="1">1/16</option><option value="2">1/8</option>
+                <option value="3">3/16</option><option value="4">1/4</option>
+              </select>
+            </div>
+            <div class="param-row"><label>Time</label><input type="range" id="fxDelTime" min="0" max="1023" value="360"><span id="vFxDelTime">360</span></div>
+            <div class="param-row"><label>Feedback</label><input type="range" id="fxDelFbk" min="0" max="950" value="380"><span id="vFxDelFbk">380</span></div>
+            <div class="param-row"><label>Damping</label><input type="range" id="fxDelDamp" min="0" max="1023" value="450"><span id="vFxDelDamp">450</span></div>
+            <div class="param-row"><label>Mix</label><input type="range" id="fxDelMix" min="0" max="1023" value="0"><span id="vFxDelMix">0</span></div>
+          </div>
+          <div class="subpanel">
+            <div class="section-title" style="color:var(--accent);">6. Integer Reverb</div>
+            <div class="param-row"><label>Size</label><input type="range" id="fxRevSize" min="0" max="1023" value="680"><span id="vFxRevSize">680</span></div>
+            <div class="param-row"><label>Damping</label><input type="range" id="fxRevDamp" min="0" max="1023" value="420"><span id="vFxRevDamp">420</span></div>
+            <div class="param-row"><label>Mix</label><input type="range" id="fxRevMix" min="0" max="1023" value="0"><span id="vFxRevMix">0</span></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- PAGE: DUAL LFO + GROOVE -->
+      <div class="card page" id="page-lfo">
+        <div class="section-title">Moduladores LFO Duales (Incl. Bass Cut & Lead Cut)</div>
+        <div class="grid-2" id="lfoContainer"></div>
+      </div>
+
+      <!-- PAGE: ENV & COMPANION SYNTHS -->
+      <div class="card page" id="page-env">
+        <div class="section-title">Envolvente Skrewell + Sintetizadores Acompañantes (Track 3 Bass & Track 4 Lead/Chord)</div>
+        <div class="flex-row" style="margin-bottom:8px;">
+          <span style="font-size:11px;color:var(--muted);">VCA Modo:</span>
+          <button class="btn cyan active" data-envmode="0">DRONE</button>
+          <button class="btn cyan" data-envmode="1">GATE</button>
+          <button class="btn cyan" data-envmode="2">TRIG</button>
+          <button class="btn amber" id="btnTrigEnv">DISPARAR TRIG</button>
+        </div>
+        <div class="grid-2" style="margin-bottom:8px;">
+          <div class="subpanel">
+            <div class="section-title" style="color:var(--cyan);">ADSR Skrewell</div>
+            <div class="param-row"><label>Attack</label><input type="range" id="envAtk" min="0" max="1023" value="80"><span id="vEnvAtk">80</span></div>
+            <div class="param-row"><label>Decay</label><input type="range" id="envDec" min="0" max="1023" value="350"><span id="vEnvDec">350</span></div>
+            <div class="param-row"><label>Sustain</label><input type="range" id="envSus" min="0" max="1023" value="760"><span id="vEnvSus">760</span></div>
+            <div class="param-row"><label>Release</label><input type="range" id="envRel" min="0" max="1023" value="420"><span id="vEnvRel">420</span></div>
+            <div class="param-row"><label>Env→Flow</label><input type="range" id="envFlow" min="-512" max="511" value="180"><span id="vEnvFlow">180</span></div>
+          </div>
+          <div class="subpanel">
+            <div class="section-title" style="color:var(--amber);">Track 3: Acid / Sub / Reese Bass Synth</div>
+            <div class="param-row"><label>Onda</label>
+              <select id="synBassWave"><option value="0">SUB</option><option value="1" selected>SAW</option><option value="2">SQR</option><option value="3">FM-ACD</option><option value="4">REESE</option></select>
+            </div>
+            <div class="param-row"><label>Cutoff</label><input type="range" id="synBassCut" min="0" max="1023" value="420"><span id="vSynBassCut">420</span></div>
+            <div class="param-row"><label>Resonance</label><input type="range" id="synBassRes" min="0" max="1023" value="540"><span id="vSynBassRes">540</span></div>
+            <div class="param-row"><label>Sub -1 Oct</label><input type="range" id="synBassSub" min="0" max="1023" value="240"><span id="vSynBassSub">240</span></div>
+            <div class="param-row"><label>Decay</label><input type="range" id="synBassDec" min="0" max="1023" value="480"><span id="vSynBassDec">480</span></div>
+          </div>
+        </div>
+        <div class="subpanel">
+          <div class="section-title" style="color:var(--pink);">Track 4: 3-Osc Poly / Chord / Bell / Pluck Lead Synth</div>
+          <div class="grid-3">
+            <div class="param-row"><label>Modo</label>
+              <select id="synLeadWave"><option value="0">DETUNE</option><option value="1">FM-BEL</option><option value="2" selected>MIN-CH</option><option value="3">5TH-PD</option><option value="4">PLUCK</option></select>
+            </div>
+            <div class="param-row"><label>Cutoff</label><input type="range" id="synLeadCut" min="0" max="1023" value="620"><span id="vSynLeadCut">620</span></div>
+            <div class="param-row"><label>Resonance</label><input type="range" id="synLeadRes" min="0" max="1023" value="280"><span id="vSynLeadRes">280</span></div>
+            <div class="param-row"><label>Detune</label><input type="range" id="synLeadDet" min="0" max="1023" value="340"><span id="vSynLeadDet">340</span></div>
+            <div class="param-row"><label>Release</label><input type="range" id="synLeadRel" min="0" max="1023" value="520"><span id="vSynLeadRel">520</span></div>
+          </div>
+          <div class="flex-row" id="synLiveFxBtns" style="margin-top:8px;">
+            <span style="font-size:10px;color:var(--pink);">SYNTH LIVE FX (B7-B11):</span>
+            <button class="btn amber" data-sfx="1">OPEN</button>
+            <button class="btn amber" data-sfx="2">ACID!</button>
+            <button class="btn amber" data-sfx="4">OCT+1</button>
+            <button class="btn amber" data-sfx="8">DRIVE</button>
+            <button class="btn amber" data-sfx="16">ECHO!</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- PAGE: CHAOS ARP + 6-VOICE DRUM KIT DESIGNER -->
+      <div class="card page" id="page-arp">
+        <div class="section-title">Chaos Arpeggiator + Escalas + Track 2 Algorithmic 6-Voice Drum Kit</div>
+        <div class="grid-4" style="margin-bottom:8px;">
+          <div class="subpanel">
+            <div class="param-row"><label>Arp Modo</label>
+              <select id="arpMode">
+                <option value="0">OFF</option><option value="1">UP</option><option value="2">DOWN</option>
+                <option value="3">UP/DOWN</option><option value="4">RANDOM</option><option value="5">CHAOS</option>
+              </select>
+            </div>
+          </div>
+          <div class="subpanel">
+            <div class="param-row"><label>División</label>
+              <select id="arpDiv"><option value="0">1/4</option><option value="1">1/8</option><option value="2" selected>1/16</option><option value="3">1/32</option></select>
+            </div>
+          </div>
+          <div class="subpanel">
+            <div class="param-row"><label>Octavas</label>
+              <select id="arpOct"><option value="1" selected>1 Oct</option><option value="2">2 Oct</option><option value="3">3 Oct</option></select>
+            </div>
+          </div>
+          <div class="subpanel">
+            <div class="param-row"><label>Escala</label>
+              <select id="scaleSel">
+                <option value="0">CHROM</option><option value="1">MINOR</option><option value="2">DORIAN</option>
+                <option value="3">PHRYG</option><option value="4">PENT</option><option value="5">WHOLE</option><option value="6">5THS</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="subpanel">
+            <div class="section-title" style="color:var(--cyan);">Drum Kit & Tono</div>
+            <div class="param-row"><label>Kit</label>
+              <select id="drmKit"><option value="0">TECHNO</option><option value="1">808 SUB</option><option value="2">INDUS</option><option value="3">GLITCH</option><option value="4">909 CLUB</option><option value="5">ACID DUB</option></select>
+            </div>
+            <div class="param-row"><label>Kick Punch</label><input type="range" id="drmPunch" min="0" max="1023" value="560"><span id="vDrmPunch">560</span></div>
+            <div class="param-row"><label>Kick Decay</label><input type="range" id="drmBdDecay" min="0" max="1023" value="520"><span id="vDrmBdDecay">520</span></div>
+            <div class="param-row"><label>Snare Snap</label><input type="range" id="drmSnap" min="0" max="1023" value="580"><span id="vDrmSnap">580</span></div>
+            <div class="param-row"><label>Hat Tone</label><input type="range" id="drmHatTone" min="0" max="1023" value="540"><span id="vDrmHatTone">540</span></div>
+          </div>
+          <div class="subpanel">
+            <div class="section-title" style="color:var(--amber);">Niveles & Pads Manuales</div>
+            <div class="param-row"><label>Kick Lvl</label><input type="range" id="drmBdLvl" min="0" max="1023" value="940"><span id="vDrmBdLvl">940</span></div>
+            <div class="param-row"><label>Snare Lvl</label><input type="range" id="drmSdLvl" min="0" max="1023" value="900"><span id="vDrmSdLvl">900</span></div>
+            <div class="param-row"><label>Hat Lvl</label><input type="range" id="drmHatLvl" min="0" max="1023" value="820"><span id="vDrmHatLvl">820</span></div>
+            <div class="param-row"><label>Clap/Perc Lvl</label><input type="range" id="drmPercLvl" min="0" max="1023" value="880"><span id="vDrmPercLvl">880</span></div>
+            <div class="param-row"><label>Drum Drive</label><input type="range" id="drmDrive" min="0" max="1023" value="220"><span id="vDrmDrive">220</span></div>
+            <div class="flex-row" id="drumTrigPads" style="margin-top:6px;">
+              <button class="btn cyan" data-dbit="1">KICK</button>
+              <button class="btn cyan" data-dbit="2">SNARE</button>
+              <button class="btn cyan" data-dbit="4">C.HAT</button>
+              <button class="btn cyan" data-dbit="8">O.HAT</button>
+              <button class="btn cyan" data-dbit="16">CLAP</button>
+              <button class="btn cyan" data-dbit="32">PERC</button>
+              <button class="btn pink" id="btnDrumFill">FILL 1/32</button>
+            </div>
+            <div class="flex-row" id="drmLiveFxBtns" style="margin-top:6px;">
+              <span style="font-size:10px;color:var(--amber);">DRUM FX (B7-B11):</span>
+              <button class="btn pink" data-dfx="2">RATCHET</button>
+              <button class="btn pink" data-dfx="4">GRIT</button>
+              <button class="btn pink" data-dfx="8">NO-KICK</button>
+              <button class="btn pink" data-dfx="16">SLAM!</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- PAGE: 64-STEP 4-TRACK GROOVEBOX SEQUENCER -->
+      <div class="card page" id="page-seq">
+        <div class="flex-row" style="justify-content:space-between;margin-bottom:6px;">
+          <div class="flex-row" id="seqTrkBtns">
+            <span style="font-size:10px;color:var(--muted);">PISTA:</span>
+            <button class="btn cyan active" data-strk="0">SKRW</button>
+            <button class="btn cyan" data-strk="1">DRUM</button>
+            <button class="btn cyan" data-strk="2">BASS</button>
+            <button class="btn cyan" data-strk="3">LEAD</button>
+          </div>
+          <div class="flex-row" id="seqBankBtns">
+            <span style="font-size:10px;color:var(--muted);">BANCO:</span>
+            <button class="btn amber active" data-sbank="0">A (1-16)</button>
+            <button class="btn amber" data-sbank="1">B (17-32)</button>
+            <button class="btn amber" data-sbank="2">C (33-48)</button>
+            <button class="btn amber" data-sbank="3">D (49-64)</button>
+          </div>
+        </div>
+        <div class="flex-row" style="justify-content:space-between;">
+          <div class="flex-row">
+            <label style="font-size:10px;color:var(--muted);">Pasos:
+              <select id="seqPatLen"><option value="16">16</option><option value="32" selected>32</option><option value="48">48</option><option value="64">64</option></select>
+            </label>
+            <label style="font-size:10px;color:var(--muted);">Swing: <input type="range" id="seqSwing" min="0" max="50" value="0" style="width:60px;"><span id="vSeqSwing">0%</span></label>
+            <label style="font-size:10px;color:var(--muted);">Prob: <input type="range" id="seqProb" min="10" max="100" value="100" style="width:60px;"><span id="vSeqProb">100%</span></label>
+          </div>
+          <div class="flex-row">
+            <button class="btn amber" id="btnGenTrack">✦ GEN PISTA</button>
+            <button class="btn pink" id="btnGenAll">✦ GEN ALL</button>
+            <button class="btn" id="btnCopyBank">CPY B→ALL</button>
+            <button class="btn" id="btnClearTrack">CLR TRK</button>
+            <button class="btn" id="btnLiveRec">● LIVE REC</button>
+            <button class="btn cyan active" id="btnSeqEnable">SKR SEQ</button>
+            <button class="btn play" id="btnSeqPlay">▶ PLAY</button>
+          </div>
+        </div>
+        <div class="flex-row" id="drumLaneBar" style="display:none;margin-top:6px;">
+          <span style="font-size:10px;color:var(--amber);">CARRIL DRUM:</span>
+          <button class="btn active" data-dlane="0">BD (Kick)</button>
+          <button class="btn" data-dlane="1">SD (Snare)</button>
+          <button class="btn" data-dlane="2">CH (Closed)</button>
+          <button class="btn" data-dlane="3">OH (Open)</button>
+          <button class="btn" data-dlane="4">CP (Clap)</button>
+          <button class="btn" data-dlane="5">PC (Perc)</button>
+        </div>
+
+        <div class="seq-grid" id="seqGrid"></div>
+
+        <div class="subpanel" style="margin-top:8px;">
+          <div class="flex-row" style="justify-content:space-between;font-size:11px;" id="stepEdRow">
+            <strong id="seqStepLabel" style="color:var(--amber);">PASO 1</strong>
+            <label><input type="checkbox" id="stActive"> Activo</label>
+            <label id="lblStAccent"><input type="checkbox" id="stAccent"> Accent</label>
+            <label id="lblStSlide" style="display:none;"><input type="checkbox" id="stSlide"> Slide</label>
+            <label id="lblStChord" style="display:none;"><input type="checkbox" id="stChord"> Chord</label>
+            <label id="lblStNote">Nota: <input type="range" id="stNote" min="-12" max="24" value="0" style="width:76px;"><span id="vStNote">0</span></label>
+            <label id="lblStFlow">Flow: <input type="range" id="stFlow" min="-1" max="1023" value="-1" style="width:70px;"><span id="vStFlow">OFF</span></label>
+            <label id="lblStStut">Stut:
+              <select id="stStut"><option value="0">OFF</option><option value="1">1/4</option><option value="2">1/8</option><option value="3">1/16</option><option value="4">1/32</option></select>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <!-- PAGE: GLOBAL -->
+      <div class="card page" id="page-glo">
+        <div class="section-title">Ajustes Globales y Memoria Persistente (8 Slots)</div>
+        <div class="grid-2">
+          <div class="subpanel">
+            <div class="param-row"><label>Tempo BPM</label><input type="range" id="gloBpm" min="40" max="240" value="120"><span id="vGloBpm">120</span></div>
+            <div class="param-row"><label>Morph Spd</label><input type="range" id="gloMorphSpd" min="20" max="900" value="240"><span id="vGloMorph">240</span></div>
+          </div>
+          <div class="subpanel">
+            <div class="section-title">Slots de Usuario (Navegador)</div>
+            <div class="flex-row" id="userSlots"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 27-KEY MINI KEYBOARD -->
+  <div class="kbd-wrap">
+    <div class="kbd-head">
+      <span>TECLADO 27 TECLAS (F3–G5 · QWERTY: Z..M / Q..P) · Transposición: <strong id="valTrans" style="color:var(--cyan);">0 st</strong></span>
+      <div class="flex-row">
+        <span style="font-size:10px;color:var(--muted);">DESTINO:</span>
+        <select id="kbdTarget" style="width:auto;padding:2px 6px;font-size:10px;">
+          <option value="0" selected>SKREWELL</option>
+          <option value="1">ACID BASS (+OVERDUB)</option>
+          <option value="2">CHORD LEAD (+OVERDUB)</option>
+          <option value="3">DRUM KIT (K1-6/7-12)</option>
+        </select>
+        <label style="color:var(--text);cursor:pointer;"><input type="checkbox" id="chkChordLatch"> Chord Latch (Arp/Gate)</label>
+        <button id="btnClearKeys" class="btn">Soltar todas</button>
+      </div>
+    </div>
+    <div class="kbd" id="kbd"></div>
+  </div>
+</div>
+
+<!-- HOLD-HOME 3-PAGE HELP MODAL -->
+<div class="help-modal" id="helpModal">
+  <div class="help-card">
+    <div class="flex-row" style="justify-content:space-between;margin-bottom:10px;">
+      <strong style="color:var(--cyan);font-size:13px;" id="helpTitle">AYUDA MASTERPIECE — PÁGINA 1/3</strong>
+      <div class="flex-row">
+        <button class="btn" id="helpP0">1: SECCIONES</button>
+        <button class="btn" id="helpP1">2: 64-SEQ & DRUMS</button>
+        <button class="btn" id="helpP2">3: LIVE FX & COMBOS</button>
+        <button class="btn amber" id="helpClose">CERRAR [ESC]</button>
+      </div>
+    </div>
+    <div id="helpBody"></div>
+  </div>
+</div>
+
+<script type="module">
+import {
+  SKR_PRESETS, BAR_NAMES, LFO_WAVES, MOD_DSTS, SCALE_NAMES, GATE_NAMES,
+  SKR_SEQ_STEPS, DRUM_LANES, DRM_BIT_ACC, STEP_BASS_ACT, STEP_BASS_SLIDE, STEP_BASS_ACC,
+  STEP_LEAD_ACT, STEP_LEAD_CHORD, SKR_NV, quantizeSt,
+} from './skrewell-engine.js';
+
+let ctx = null, node = null, analyser = null, freqBins = null;
+let audioRunning = false, recording = false, recBuffers = [];
+let currentPage = 'home', vizMode = 'xy', activeFn = 0, activePreset = 0;
+let octShift = 0, heldMask = 1 << 12;
+let seqTrack = 0, seqBank = 0, seqStepOfs = 0, drumLane = 0, patLen = 32;
+let morphOn = false, seqPlaying = false, seqEnabled = true, bpm = 120;
+let manualLiveFx = 0, flowSurge = false, perfFlags = 0, voiceMuteMask = 0, scaleId = 0;
+let trackMuteMask = 0, combFreeze = false, liveRec = false, kbdTarget = 0;
+let tapTimes = [], activeScene = 0;
+let helpOpen = false, helpPage = 0, homeHoldTimer = null, homeLongFired = false;
+let introFrames = 312; // ~5.2s minimalist crimson hexagon T-BROTHERS x GoM intro
+let uiTheme = 0;       // 0: CRIMSON, 1: CYBER, 2: AMBER, 3: ICE, 4: MONO
+
+let patch = {
+  topo: 0, macroPitch: 512, macroCutoff: 540, macroDelay: 680, flow: 220, transposeSt: 0,
+  skrwMixLvl: 720, stereoWidth: 640, combFreeze: false,
+  bars: SKR_PRESETS[0].bars.map(r => [...r]),
+  fx: {
+    drive: 0, fold: 0, crush: 0, shimmer: 0, tilt: 512, tiltRes: 280,
+    chorusRate: 260, chorusDepth: 480, chorusMix: 0, chorusFbk: 0, gateMode: 0, autopan: 0,
+    delaySync: 0, delayTime: 360, delayFbk: 380, delayDamp: 450, delayMix: 0, revSize: 680, revDamp: 420, revMix: 0, masterGlue: 320,
+  },
+  drums: { kitId: 0, toFx: 1, bdPunch: 560, bdDecay: 520, sdSnap: 580, hatTone: 540, bdLvl: 940, sdLvl: 900, hatLvl: 820, percLvl: 880, drive: 220, sidechain: 0, masterLvl: 880 },
+  synth: { bassWave: 1, bassCut: 420, bassRes: 540, bassDec: 480, bassSub: 240, bassLvl: 840, toFx: 1, leadWave: 2, leadCut: 620, leadRes: 280, leadDet: 340, leadRel: 520, leadLvl: 780 },
+};
+const lfos = [{ wave: 0, dst: 1, rate: 180, depth: 0 }, { wave: 1, dst: 3, rate: 320, depth: 0 }];
+let seqSteps = Array.from({ length: 64 }, () => ({ active: 0, noteOffset: 0, flowLock: -1, stutterLock: 0, accent: 0 }));
+let drumSteps = new Uint8Array(64);
+let bassSteps = Array.from({ length: 64 }, () => ({ flags: 0, note: 0 }));
+let leadSteps = Array.from({ length: 64 }, () => ({ flags: 0, note: 0 }));
+const ramScenes = Array.from({ length: 8 }, () => null);
+
+const trail = [];
+let voiceLevels = [0, 0, 0, 0], dspSpec = new Array(12).fill(0);
+let waveL = new Array(64).fill(0), waveR = new Array(64).fill(0);
+let curSeqStep = 0, curEnvLvl = 32767, curEffFlow = 220, curLiveMode = 0, curPerfFlags = 0;
+
+function post(msg) { if (node) node.port.postMessage(msg); }
+
+// ---- Page & Hardware Navigation ----
+const pageButtons = { home:'hwHome', edit:'hwEdit', fx:'hwFx', glo:'hwGlo', lfo:'hwLfo', env:'hwEnv', arp:'hwArp', seq:'hwSeq' };
+function switchPage(pg) {
+  currentPage = pg;
+  document.querySelectorAll('.page').forEach(el => el.classList.toggle('active', el.id === 'page-' + pg));
+  Object.entries(pageButtons).forEach(([k, id]) => document.getElementById(id).classList.toggle('lit', k === pg));
+}
+Object.entries(pageButtons).forEach(([pg, id]) => { if (id !== 'hwHome') document.getElementById(id).onclick = () => switchPage(pg); });
+
+const hwHomeBtn = document.getElementById('hwHome');
+hwHomeBtn.onpointerdown = () => {
+  homeLongFired = false; clearTimeout(homeHoldTimer);
+  homeHoldTimer = setTimeout(() => { homeLongFired = true; openHelp(true); }, 350);
+};
+hwHomeBtn.onpointerup = () => { clearTimeout(homeHoldTimer); if (!homeLongFired) switchPage('home'); };
+hwHomeBtn.onpointerleave = () => clearTimeout(homeHoldTimer);
+
+const vizOrder = ['xy', 'vec', 'spec', 'bars', 'radar'];
+function setViz(mode) {
+  vizMode = mode;
+  document.querySelectorAll('.viz-tabs .btn').forEach(x => x.classList.toggle('active', x.dataset.viz === mode));
+}
+document.querySelectorAll('.viz-tabs .btn').forEach(b => { b.onclick = () => setViz(b.dataset.viz); });
+document.getElementById('hwSel').onclick = () => setViz(vizOrder[(vizOrder.indexOf(vizMode) + 1) % vizOrder.length]);
+function setTheme(id) {
+  uiTheme = ((id | 0) % 5 + 5) % 5;
+  document.querySelectorAll('.thm-tabs .btn').forEach(x => x.classList.toggle('active', Number(x.dataset.thm) === uiTheme));
+}
+document.querySelectorAll('.thm-tabs .btn').forEach(b => { b.onclick = () => setTheme(Number(b.dataset.thm)); });
+
+// ---- 3-Page Help Modal ----
+const helpPages = [
+  [
+    ['Secciones Multi-Subpágina (FM-1)', 'Pulsa de nuevo HOME/EDIT/FX/LFO/ENV/ARP/SEQ/GLO en hardware para rotar sub-páginas'],
+    ['HOME (1..4)', 'Perform, Live FX (incl. PKEY 1 mano), Chaos/Rand/Drift, y Mixer 4 Pistas'],
+    ['ARP / DRUMS (1..3)', 'Chaos Arpeggiator + Cuantizador + Algorithmic 6-Voice Drum Kit'],
+    ['ENV / SYNTHS (1..4)', 'Skrewell ADSR + Track 3 Acid/Sub Bass + Track 4 Poly/Chord/Bell Lead'],
+    ['GLO (1..3)', 'Tempo/Swing/PLen, 5 Visualizadores + 5 Temas UI (CRIMSON def.) + Intro, y Flash'],
+  ],
+  [
+    ['SEQ 64 Pasos × 4 Pistas', 'Pistas: 1=SKRW, 2=DRUM (6 carriles), 3=BASS (Slide/Acc), 4=LEAD (Chord)'],
+    ['OCT- / OCT+ en SEQ', 'Cambia entre Banco A (1-16), B (17-32), C (33-48) y D (49-64)'],
+    ['Teclas 1..16 en SEQ', 'En el FM-1, pulsa las 16 teclas inferiores para activar/desactivar pasos del banco'],
+    ['GEN PISTA / GEN ALL', 'Genera patrones euclídeos, ritmos con redobles, bajos y acordes cuantizados'],
+    ['Swing & Step Probability', 'Swing 0–50% + Probabilidad por paso 10–100% + Chaos Drift orgánico'],
+  ],
+  [
+    ['FX + Teclas 1..12 (o PKEY=ON)', 'Stutter 1/4..1/32, Freeze, Reverse, TapeStop, Flow Surge, LP/HP/Crush/Echo Drops'],
+    ['EDIT + Teclas 1..4', 'Mute/Unmute instantáneo de las 4 voces estéreo de Skrewell'],
+    ['SAVE + Teclas 1..8 / SEL + 1..8', 'Guarda y recupera al instante 8 RAM Scenes completas (macros+FX+mutes+mix)'],
+    ['HOLD HOME (> 350 ms)', 'Abre/cierra esta ayuda interactiva de 3 páginas en hardware y simulador'],
+    ['OCT- al encender el FM-1', 'Modo rescate USB (FM-1_000) siempre protegido para flashear con M-Flasher'],
+  ],
+];
+function renderHelp() {
+  document.getElementById('helpTitle').textContent = `AYUDA MASTERPIECE — PÁGINA ${helpPage + 1}/3`;
+  document.getElementById('helpBody').innerHTML = helpPages[helpPage]
+    .map(([k, d]) => `<div class="help-row"><span class="help-key">${k}</span><span>${d}</span></div>`).join('');
+}
+function openHelp(show) { helpOpen = show; if (show) renderHelp(); document.getElementById('helpModal').classList.toggle('open', show); }
+document.getElementById('btnHelp').onclick = () => openHelp(!helpOpen);
+document.getElementById('helpClose').onclick = () => openHelp(false);
+document.getElementById('helpP0').onclick = () => { helpPage = 0; renderHelp(); };
+document.getElementById('helpP1').onclick = () => { helpPage = 1; renderHelp(); };
+document.getElementById('helpP2').onclick = () => { helpPage = 2; renderHelp(); };
+document.getElementById('helpModal').onclick = (e) => { if (e.target.id === 'helpModal') openHelp(false); };
+document.getElementById('btnReplayIntro').onclick = () => { introFrames = 312; };
+
+// ---- Presets & 8x4 Bars ----
+const presetBtnsEl = document.getElementById('presetBtns');
+SKR_PRESETS.forEach((pr, idx) => {
+  const b = document.createElement('button');
+  b.className = 'btn' + (idx === 0 ? ' active' : '');
+  b.textContent = `${idx + 1}. ${pr.name}`;
+  b.onclick = () => {
+    activePreset = idx;
+    Array.from(presetBtnsEl.children).forEach((el, i) => el.classList.toggle('active', i === idx));
+    post({ type: 'loadPreset', idx });
+  };
+  presetBtnsEl.appendChild(b);
+});
+
+const fnBtnsEl = document.getElementById('fnBtns');
+BAR_NAMES.forEach((nm, idx) => {
+  const b = document.createElement('button');
+  b.className = 'btn' + (idx === 0 ? ' active' : ''); b.style.padding = '3px 6px'; b.style.fontSize = '10px';
+  b.textContent = nm;
+  b.onclick = () => {
+    activeFn = idx;
+    Array.from(fnBtnsEl.children).forEach((el, i) => el.classList.toggle('active', i === idx));
+    renderBarEditor();
+  };
+  fnBtnsEl.appendChild(b);
+});
+const barEditorEl = document.getElementById('barEditor');
+function renderBarEditor() {
+  barEditorEl.innerHTML = '';
+  for (let v = 0; v < SKR_NV; v++) {
+    const col = document.createElement('div'); col.className = 'bar-col';
+    const val = patch.bars[activeFn][v];
+    col.innerHTML = `<div style="font-size:10px;color:var(--muted);">VOZ ${v + 1}</div>
+      <div style="font-size:12px;font-weight:700;margin:2px 0;" id="bv_${v}">${val}</div>
+      <input type="range" min="0" max="1023" value="${val}">`;
+    const sl = col.querySelector('input');
+    sl.oninput = () => {
+      const nv = sl.value | 0; patch.bars[activeFn][v] = nv;
+      col.querySelector(`#bv_${v}`).textContent = nv;
+      post({ type: 'setBar', fn: activeFn, voice: v, value: nv });
+    };
+    barEditorEl.appendChild(col);
+  }
+}
+renderBarEditor();
+
+const fxPairs = [
+  ['fxDrive','vFxDrive','drive'], ['fxFold','vFxFold','fold'], ['fxCrush','vFxCrush','crush'], ['fxShimmer','vFxShimmer','shimmer'],
+  ['fxTilt','vFxTilt','tilt'], ['fxTiltRes','vFxTiltRes','tiltRes'],
+  ['fxChorusRate','vFxChorusRate','chorusRate'], ['fxChorusDepth','vFxChorusDepth','chorusDepth'], ['fxChorusMix','vFxChorusMix','chorusMix'], ['fxChorusFbk','vFxChorusFbk','chorusFbk'],
+  ['fxAutopan','vFxAutopan','autopan'],
+  ['fxDelTime','vFxDelTime','delayTime'], ['fxDelFbk','vFxDelFbk','delayFbk'], ['fxDelDamp','vFxDelDamp','delayDamp'], ['fxDelMix','vFxDelMix','delayMix'],
+  ['fxRevSize','vFxRevSize','revSize'], ['fxRevDamp','vFxRevDamp','revDamp'], ['fxRevMix','vFxRevMix','revMix'],
+];
+function updateTrackMuteUI() {
+  for (let t = 0; t < 4; t++) {
+    const on = !((trackMuteMask >> t) & 1);
+    const b = document.getElementById(`btnTMute${t}`);
+    b.classList.toggle('active', on);
+    b.textContent = on ? 'ON' : 'MUTE';
+  }
+}
+function syncUI() {
+  [['slPitch','valPitch','macroPitch'],['slCutoff','valCutoff','macroCutoff'],
+   ['slDelay','valDelay','macroDelay'],['slFlow','valFlow','flow']].forEach(([s,v,k]) => {
+    document.getElementById(s).value = patch[k]; document.getElementById(v).textContent = patch[k];
+  });
+  document.getElementById('slMixSkrw').value = patch.skrwMixLvl; document.getElementById('vMixSkrw').textContent = patch.skrwMixLvl;
+  document.getElementById('slMixDrum').value = patch.drums.masterLvl; document.getElementById('vMixDrum').textContent = patch.drums.masterLvl;
+  document.getElementById('slMixBass').value = patch.synth.bassLvl; document.getElementById('vMixBass').textContent = patch.synth.bassLvl;
+  document.getElementById('slMixLead').value = patch.synth.leadLvl; document.getElementById('vMixLead').textContent = patch.synth.leadLvl;
+  if (patch.stereoWidth !== undefined) { document.getElementById('slWidth').value = patch.stereoWidth; document.getElementById('vWidth').textContent = patch.stereoWidth; }
+  if (patch.drums && patch.drums.sidechain !== undefined) { document.getElementById('slSidechain').value = patch.drums.sidechain; document.getElementById('vSidechain').textContent = patch.drums.sidechain; }
+  if (patch.fx && patch.fx.masterGlue !== undefined) { document.getElementById('slGlue').value = patch.fx.masterGlue; document.getElementById('vGlue').textContent = patch.fx.masterGlue; }
+  document.getElementById('btnFreeze').classList.toggle('active', !!patch.combFreeze);
+  document.querySelectorAll('#topoBtns .btn').forEach(b => b.classList.toggle('active', (b.dataset.topo | 0) === patch.topo));
+  fxPairs.forEach(([id, vid, k]) => {
+    if (patch.fx && patch.fx[k] !== undefined) { document.getElementById(id).value = patch.fx[k]; document.getElementById(vid).textContent = patch.fx[k]; }
+  });
+  if (patch.fx && patch.fx.gateMode !== undefined) document.getElementById('fxGateMode').value = patch.fx.gateMode;
+  if (patch.fx && patch.fx.delaySync !== undefined) document.getElementById('fxDelSync').value = patch.fx.delaySync;
+  document.getElementById('synBassWave').value = patch.synth.bassWave;
+  document.getElementById('synLeadWave').value = patch.synth.leadWave;
+  document.getElementById('drmKit').value = patch.drums.kitId;
+  if (patch.trackMuteMask !== undefined) { trackMuteMask = patch.trackMuteMask | 0; updateTrackMuteUI(); }
+  renderBarEditor();
+}
+
+// ---- Macros, Mixer, Topo, Drift & Morph ----
+[['slPitch','valPitch','pitch','macroPitch'],['slCutoff','valCutoff','cutoff','macroCutoff'],
+ ['slDelay','valDelay','delay','macroDelay'],['slFlow','valFlow','flow','flow']].forEach(([s,v,n,k]) => {
+  document.getElementById(s).oninput = (e) => {
+    const val = e.target.value | 0; patch[k] = val; document.getElementById(v).textContent = val;
+    post({ type: 'setMacro', name: n, value: val });
+  };
+});
+document.getElementById('slMaster').oninput = (e) => post({ type: 'setMacro', name: 'master', value: e.target.value | 0 });
+document.getElementById('slMixSkrw').oninput = (e) => { const v = e.target.value | 0; patch.skrwMixLvl = v; document.getElementById('vMixSkrw').textContent = v; post({ type: 'setMixer', skrw: v }); };
+document.getElementById('slMixDrum').oninput = (e) => { const v = e.target.value | 0; patch.drums.masterLvl = v; document.getElementById('vMixDrum').textContent = v; post({ type: 'setMixer', drum: v }); };
+document.getElementById('slMixBass').oninput = (e) => { const v = e.target.value | 0; patch.synth.bassLvl = v; document.getElementById('vMixBass').textContent = v; post({ type: 'setMixer', bass: v }); };
+document.getElementById('slMixLead').oninput = (e) => { const v = e.target.value | 0; patch.synth.leadLvl = v; document.getElementById('vMixLead').textContent = v; post({ type: 'setMixer', lead: v }); };
+document.getElementById('chkDrumFx').onchange = (e) => { patch.drums.toFx = e.target.checked ? 1 : 0; post({ type: 'setRouting', drumsToFx: patch.drums.toFx }); };
+document.getElementById('chkSynFx').onchange = (e) => { patch.synth.toFx = e.target.checked ? 1 : 0; post({ type: 'setRouting', synthsToFx: patch.synth.toFx }); };
+for (let t = 0; t < 4; t++) {
+  document.getElementById(`btnTMute${t}`).onclick = () => { trackMuteMask ^= (1 << t); updateTrackMuteUI(); post({ type: 'setTrackMuteMask', mask: trackMuteMask }); };
+}
+document.getElementById('slWidth').oninput = (e) => { const v = e.target.value | 0; patch.stereoWidth = v; document.getElementById('vWidth').textContent = v; post({ type: 'setEngineParam', key: 'stereoWidth', value: v }); };
+document.getElementById('slSidechain').oninput = (e) => { const v = e.target.value | 0; patch.drums.sidechain = v; document.getElementById('vSidechain').textContent = v; post({ type: 'setDrumParam', key: 'sidechain', value: v }); };
+document.getElementById('slGlue').oninput = (e) => { const v = e.target.value | 0; patch.fx.masterGlue = v; document.getElementById('vGlue').textContent = v; post({ type: 'setFx', key: 'masterGlue', value: v }); };
+document.getElementById('btnFreeze').onclick = (e) => { combFreeze = !combFreeze; patch.combFreeze = combFreeze; e.target.classList.toggle('active', combFreeze); post({ type: 'setEngineParam', key: 'combFreeze', value: combFreeze }); };
+document.getElementById('fxDelSync').onchange = (e) => { patch.fx.delaySync = e.target.value | 0; post({ type: 'setFx', key: 'delaySync', value: patch.fx.delaySync }); };
+
+document.querySelectorAll('#topoBtns .btn').forEach(b => {
+  b.onclick = () => { patch.topo = b.dataset.topo | 0; syncUI(); post({ type: 'setTopo', value: patch.topo }); };
+});
+document.getElementById('slDrift').oninput = (e) => {
+  const v = e.target.value | 0; document.getElementById('vDrift').textContent = v;
+  post({ type: 'setSeqConfig', chaosDrift: v });
+};
+document.getElementById('btnRandAll').onclick = () => post({ type: 'randomize', funcOnly: -1 });
+document.getElementById('hwRand').onclick = () => post({ type: 'randomize', funcOnly: -1 });
+document.getElementById('btnRandFn').onclick = () => post({ type: 'randomize', funcOnly: activeFn });
+function toggleMorph() {
+  morphOn = !morphOn;
+  document.getElementById('btnMorph').classList.toggle('active', morphOn);
+  document.getElementById('hwRec').classList.toggle('lit-amb', morphOn);
+  post({ type: 'setMorph', active: morphOn, speed: document.getElementById('gloMorphSpd').value | 0 });
+}
+document.getElementById('btnMorph').onclick = toggleMorph;
+document.getElementById('hwRec').onclick = toggleMorph;
+
+// ---- FX Rack ----
+fxPairs.forEach(([id,vid,key]) => {
+  document.getElementById(id).oninput = (e) => {
+    const v = e.target.value | 0; patch.fx[key] = v; document.getElementById(vid).textContent = v;
+    post({ type: 'setFx', key, value: v });
+  };
+});
+document.getElementById('fxGateMode').onchange = (e) => { patch.fx.gateMode = e.target.value | 0; post({ type: 'setFx', key: 'gateMode', value: patch.fx.gateMode }); };
+document.getElementById('btnTiltCenter').onclick = () => { patch.fx.tilt = 512; document.getElementById('fxTilt').value = 512; document.getElementById('vFxTilt').textContent = 512; post({ type: 'setFx', key: 'tilt', value: 512 }); };
+
+// ---- Live Performance FX + Mutes + RAM Scenes ----
+const latchChk = document.getElementById('chkPadLatch');
+function setLiveMode(mode) { manualLiveFx = mode; document.querySelectorAll('#livePads .pad-btn[data-live]').forEach(p => p.classList.toggle('active', (p.dataset.live | 0) === mode)); post({ type: 'setLiveFx', mode }); }
+function setSurge(active) { flowSurge = active; document.getElementById('padSurge').classList.toggle('active', active); post({ type: 'setFlowSurge', active }); }
+function updatePerfUI() { document.querySelectorAll('#livePads .pad-btn[data-perf]').forEach(p => p.classList.toggle('active', !!(perfFlags & (p.dataset.perf | 0)))); post({ type: 'setPerfFlags', flags: perfFlags }); }
+document.querySelectorAll('#livePads .pad-btn[data-live]').forEach(p => {
+  const m = p.dataset.live | 0;
+  p.onpointerdown = () => latchChk.checked ? setLiveMode(manualLiveFx === m ? 0 : m) : setLiveMode(m);
+  p.onpointerup = () => { if (!latchChk.checked) setLiveMode(0); };
+  p.onpointerleave = () => { if (!latchChk.checked && manualLiveFx === m) setLiveMode(0); };
+});
+document.querySelectorAll('#livePads .pad-btn[data-perf]').forEach(p => {
+  const bit = p.dataset.perf | 0;
+  p.onpointerdown = () => { if (latchChk.checked) perfFlags ^= bit; else perfFlags |= bit; updatePerfUI(); };
+  p.onpointerup = () => { if (!latchChk.checked && (perfFlags & bit)) { perfFlags &= ~bit; updatePerfUI(); } };
+  p.onpointerleave = () => { if (!latchChk.checked && (perfFlags & bit)) { perfFlags &= ~bit; updatePerfUI(); } };
+});
+const surgeBtn = document.getElementById('padSurge');
+surgeBtn.onpointerdown = () => setSurge(latchChk.checked ? !flowSurge : true);
+surgeBtn.onpointerup = () => { if (!latchChk.checked) setSurge(false); };
+surgeBtn.onpointerleave = () => { if (!latchChk.checked && flowSurge) setSurge(false); };
+
+document.querySelectorAll('#voiceMuteBar [data-vmute]').forEach(b => {
+  b.onclick = () => {
+    const v = b.dataset.vmute | 0; voiceMuteMask ^= (1 << v);
+    const muted = !!((voiceMuteMask >> v) & 1);
+    b.classList.toggle('active', !muted); b.classList.toggle('muted-v', muted);
+    post({ type: 'setVoiceMute', mask: voiceMuteMask });
+  };
+});
+
+const sceneBtnsEl = document.getElementById('sceneBtns');
+function renderScenes() {
+  sceneBtnsEl.innerHTML = '';
+  for (let s = 0; s < 8; s++) {
+    const b = document.createElement('button'); const filled = !!ramScenes[s];
+    b.className = 'btn scene-btn' + (filled ? ' cyan' : '') + (activeScene === s && filled ? ' active' : '');
+    b.textContent = `S${s + 1}`;
+    b.onclick = () => {
+      if (document.getElementById('chkSceneSave').checked) {
+        ramScenes[s] = JSON.parse(JSON.stringify({ patch, scaleId, voiceMuteMask }));
+        activeScene = s; document.getElementById('chkSceneSave').checked = false; renderScenes();
+      } else if (ramScenes[s]) {
+        const sc = ramScenes[s]; activeScene = s; patch = JSON.parse(JSON.stringify(sc.patch));
+        scaleId = sc.scaleId | 0; voiceMuteMask = sc.voiceMuteMask | 0;
+        document.getElementById('scaleSel').value = scaleId;
+        post({ type: 'loadUserPatch', data: patch }); post({ type: 'setScale', scaleId }); post({ type: 'setVoiceMute', mask: voiceMuteMask });
+        syncUI(); renderScenes();
+      }
+    };
+    sceneBtnsEl.appendChild(b);
+  }
+}
+renderScenes();
+
+// ---- Dual LFOs ----
+const lfoCont = document.getElementById('lfoContainer');
+lfos.forEach((l, idx) => {
+  const box = document.createElement('div'); box.className = 'subpanel';
+  box.innerHTML = `<div class="section-title" style="color:var(--cyan);">LFO ${idx + 1}</div>
+    <div class="param-row"><label>Forma</label><select class="lw">${LFO_WAVES.map((w,i)=>`<option value="${i}" ${i===l.wave?'selected':''}>${w}</option>`).join('')}</select></div>
+    <div class="param-row"><label>Destino</label><select class="ld">${MOD_DSTS.map((d,i)=>`<option value="${i}" ${i===l.dst?'selected':''}>${d}</option>`).join('')}</select></div>
+    <div class="param-row"><label>Rate</label><input type="range" class="lr" min="0" max="1023" value="${l.rate}"><span class="lrv">${l.rate}</span></div>
+    <div class="param-row"><label>Depth</label><input type="range" class="ldp" min="-512" max="511" value="${l.depth}"><span class="ldpv">${l.depth}</span></div>`;
+  box.querySelector('.lw').onchange = (e) => { l.wave = e.target.value | 0; post({ type:'setLfo', idx, patch:{ wave:l.wave } }); };
+  box.querySelector('.ld').onchange = (e) => { l.dst = e.target.value | 0; post({ type:'setLfo', idx, patch:{ dst:l.dst } }); };
+  box.querySelector('.lr').oninput = (e) => { l.rate = e.target.value | 0; box.querySelector('.lrv').textContent = l.rate; post({ type:'setLfo', idx, patch:{ rate:l.rate } }); };
+  box.querySelector('.ldp').oninput = (e) => { l.depth = e.target.value | 0; box.querySelector('.ldpv').textContent = l.depth; post({ type:'setLfo', idx, patch:{ depth:l.depth } }); };
+  lfoCont.appendChild(box);
+});
+
+// ---- ENV + COMPANION SYNTHS ----
+document.querySelectorAll('[data-envmode]').forEach(b => {
+  b.onclick = () => {
+    const mode = b.dataset.envmode | 0;
+    document.querySelectorAll('[data-envmode]').forEach(x => x.classList.toggle('active', x === b));
+    post({ type: 'setEnv', patch: { mode } });
+  };
+});
+document.getElementById('btnTrigEnv').onclick = () => post({ type: 'trigEnv' });
+[['envAtk','vEnvAtk','attack'],['envDec','vEnvDec','decay'],['envSus','vEnvSus','sustain'],['envRel','vEnvRel','release'],['envFlow','vEnvFlow','envToFlow']].forEach(([id,vid,key]) => {
+  document.getElementById(id).oninput = (e) => { const v = e.target.value | 0; document.getElementById(vid).textContent = v; post({ type:'setEnv', patch:{ [key]: v } }); };
+});
+document.getElementById('synBassWave').onchange = (e) => { patch.synth.bassWave = e.target.value | 0; post({ type:'setSynthParam', key:'bassWave', value: patch.synth.bassWave }); };
+document.getElementById('synLeadWave').onchange = (e) => { patch.synth.leadWave = e.target.value | 0; post({ type:'setSynthParam', key:'leadWave', value: patch.synth.leadWave }); };
+[['synBassCut','vSynBassCut','bassCut'],['synBassRes','vSynBassRes','bassRes'],['synBassSub','vSynBassSub','bassSub'],['synBassDec','vSynBassDec','bassDec'],
+ ['synLeadCut','vSynLeadCut','leadCut'],['synLeadRes','vSynLeadRes','leadRes'],['synLeadDet','vSynLeadDet','leadDet'],['synLeadRel','vSynLeadRel','leadRel']].forEach(([id,vid,key]) => {
+  document.getElementById(id).oninput = (e) => { const v = e.target.value | 0; patch.synth[key] = v; document.getElementById(vid).textContent = v; post({ type:'setSynthParam', key, value: v }); };
+});
+
+// ---- ARP + DRUM KIT ----
+document.getElementById('arpMode').onchange = (e) => post({ type:'setArp', patch:{ mode: e.target.value | 0 } });
+document.getElementById('arpDiv').onchange = (e) => post({ type:'setArp', patch:{ divIdx: e.target.value | 0 } });
+document.getElementById('arpOct').onchange = (e) => post({ type:'setArp', patch:{ octaves: e.target.value | 0 } });
+document.getElementById('scaleSel').onchange = (e) => { scaleId = e.target.value | 0; post({ type:'setScale', scaleId }); };
+document.getElementById('drmKit').onchange = (e) => { patch.drums.kitId = e.target.value | 0; post({ type:'setDrumParam', key:'kitId', value: patch.drums.kitId }); };
+[['drmPunch','vDrmPunch','bdPunch'],['drmBdDecay','vDrmBdDecay','bdDecay'],['drmSnap','vDrmSnap','sdSnap'],['drmHatTone','vDrmHatTone','hatTone'],
+ ['drmBdLvl','vDrmBdLvl','bdLvl'],['drmSdLvl','vDrmSdLvl','sdLvl'],['drmHatLvl','vDrmHatLvl','hatLvl'],['drmPercLvl','vDrmPercLvl','percLvl'],['drmDrive','vDrmDrive','drive']].forEach(([id,vid,key]) => {
+  document.getElementById(id).oninput = (e) => { const v = e.target.value | 0; patch.drums[key] = v; document.getElementById(vid).textContent = v; post({ type:'setDrumParam', key, value: v }); };
+});
+document.querySelectorAll('#drumTrigPads [data-dbit]').forEach(b => {
+  b.onpointerdown = () => {
+    const bit = b.dataset.dbit | 0;
+    drumLane = Math.max(0, Math.min(5, Math.round(Math.log2(bit))));
+    post({ type: 'trigDrum', mask: bit, accent: 1 });
+  };
+});
+const fillBtn = document.getElementById('btnDrumFill');
+fillBtn.onpointerdown = () => { fillBtn.classList.add('active'); post({ type: 'setFillActive', active: true }); };
+const clearFill = () => { fillBtn.classList.remove('active'); post({ type: 'setFillActive', active: false }); };
+fillBtn.onpointerup = clearFill; fillBtn.onpointerleave = clearFill;
+
+let webDrumFx = 0, webSynFx = 0;
+document.querySelectorAll('#drmLiveFxBtns [data-dfx]').forEach(b => {
+  const m = b.dataset.dfx | 0;
+  const off = () => { webDrumFx &= ~m; b.classList.remove('active'); post({ type: 'setDrumLiveFx', mask: webDrumFx, lane: drumLane }); };
+  b.onpointerdown = () => { webDrumFx |= m; b.classList.add('active'); post({ type: 'setDrumLiveFx', mask: webDrumFx, lane: drumLane }); };
+  b.onpointerup = off; b.onpointerleave = off;
+});
+document.querySelectorAll('#synLiveFxBtns [data-sfx]').forEach(b => {
+  const m = b.dataset.sfx | 0;
+  const off = () => { webSynFx &= ~m; b.classList.remove('active'); post({ type: 'setSynthLiveFx', mask: webSynFx }); };
+  b.onpointerdown = () => { webSynFx |= m; b.classList.add('active'); post({ type: 'setSynthLiveFx', mask: webSynFx }); };
+  b.onpointerup = off; b.onpointerleave = off;
+});
+
+// ---- 64-STEP 4-TRACK SEQUENCER ----
+const seqGridEl = document.getElementById('seqGrid');
+function switchSeqTrack(t) {
+  seqTrack = t | 0;
+  document.querySelectorAll('#seqTrkBtns [data-strk]').forEach(b => b.classList.toggle('active', (b.dataset.strk | 0) === seqTrack));
+  document.getElementById('drumLaneBar').style.display = (seqTrack === 1) ? 'flex' : 'none';
+  syncStepEditor(); renderSeqGrid();
+}
+function switchSeqBank(bk) {
+  seqBank = bk & 3;
+  document.querySelectorAll('#seqBankBtns [data-sbank]').forEach(b => b.classList.toggle('active', (b.dataset.sbank | 0) === seqBank));
+  syncStepEditor(); renderSeqGrid();
+}
+document.querySelectorAll('#seqTrkBtns [data-strk]').forEach(b => b.onclick = () => switchSeqTrack(b.dataset.strk | 0));
+document.querySelectorAll('#seqBankBtns [data-sbank]').forEach(b => b.onclick = () => switchSeqBank(b.dataset.sbank | 0));
+document.querySelectorAll('#drumLaneBar [data-dlane]').forEach(b => {
+  b.onclick = () => {
+    drumLane = b.dataset.dlane | 0;
+    document.querySelectorAll('#drumLaneBar [data-dlane]').forEach(x => x.classList.toggle('active', x === b));
+    renderSeqGrid();
+  };
+});
+document.getElementById('seqPatLen').onchange = (e) => { patLen = e.target.value | 0; post({ type:'setSeqConfig', patLen }); renderSeqGrid(); };
+document.getElementById('seqSwing').oninput = (e) => { const v = e.target.value | 0; document.getElementById('vSeqSwing').textContent = `${v}%`; post({ type:'setSeqConfig', swing: v }); };
+document.getElementById('seqProb').oninput = (e) => { const v = e.target.value | 0; document.getElementById('vSeqProb').textContent = `${v}%`; post({ type:'setSeqConfig', stepProb: v }); };
+document.getElementById('btnGenTrack').onclick = () => post({ type: 'genTrack', trackId: seqTrack });
+document.getElementById('btnGenAll').onclick = () => post({ type: 'genTrack', trackId: 4 });
+document.getElementById('btnCopyBank').onclick = () => post({ type: 'copyBank', trackId: 4, srcBank: seqBank, dstBank: -1 });
+document.getElementById('btnClearTrack').onclick = () => post({ type: 'clearTrack', trackId: seqTrack });
+document.getElementById('btnLiveRec').onclick = (e) => {
+  liveRec = !liveRec;
+  e.target.classList.toggle('active', liveRec);
+  post({ type: 'setLiveRec', active: liveRec });
+};
+
+function renderSeqGrid() {
+  seqGridEl.innerHTML = '';
+  const bankOfs = seqBank * 16;
+  if (seqTrack === 1) {
+    seqGridEl.className = 'pr-drums';
+    DRUM_LANES.forEach((ln, li) => {
+      const row = document.createElement('div');
+      row.className = 'pr-row';
+      const lbl = document.createElement('div');
+      lbl.className = 'pr-lbl' + (li === drumLane ? ' sel' : '');
+      lbl.textContent = ln;
+      lbl.onclick = () => {
+        drumLane = li;
+        document.querySelectorAll('#drumLaneBar [data-dlane]').forEach(x => x.classList.toggle('active', (x.dataset.dlane | 0) === li));
+        post({ type: 'trigDrum', mask: 1 << li, accent: 0 });
+        syncStepEditor(); renderSeqGrid();
+      };
+      row.appendChild(lbl);
+      for (let i = 0; i < 16; i++) {
+        const absS = bankOfs + i;
+        const on = ((drumSteps[absS] >> li) & 1) !== 0;
+        const c = document.createElement('div');
+        c.className = 'pr-cell' + (on ? ' on' : '') + (li === drumLane ? ' sel-lane' : '') +
+                      (absS >= patLen ? ' out-len' : '') + (seqPlaying && absS === curSeqStep ? ' playing' : '');
+        c.title = `${ln} Paso ${absS + 1}`;
+        c.onclick = () => {
+          drumLane = li; seqStepOfs = i;
+          drumSteps[absS] ^= (1 << li);
+          post({ type: 'setDrumStep', idx: absS, val: drumSteps[absS] });
+          if ((drumSteps[absS] >> li) & 1) post({ type: 'trigDrum', mask: 1 << li, accent: 0 });
+          syncStepEditor(); renderSeqGrid();
+        };
+        row.appendChild(c);
+      }
+      seqGridEl.appendChild(row);
+    });
+    return;
+  }
+  seqGridEl.className = 'seq-grid';
+  for (let i = 0; i < 16; i++) {
+    const absS = bankOfs + i;
+    let isAct = false, mainTxt = '', tagTxt = '&nbsp;';
+    if (seqTrack === 0) {
+      const st = seqSteps[absS]; isAct = !!st.active;
+      mainTxt = `${st.noteOffset >= 0 ? '+' : ''}${st.noteOffset}st`;
+      tagTxt = (st.flowLock >= 0 ? `F${st.flowLock}` : '') + (st.stutterLock ? ` S${1<<(st.stutterLock+1)}` : '') || '&nbsp;';
+    } else if (seqTrack === 1) {
+      const dm = drumSteps[absS]; isAct = !!((dm >> drumLane) & 1);
+      mainTxt = DRUM_LANES.filter((_, li) => (dm >> li) & 1).join(' ') || '·';
+      tagTxt = (dm & DRM_BIT_ACC) ? 'ACC' : '&nbsp;';
+    } else if (seqTrack === 2) {
+      const bs = bassSteps[absS]; isAct = !!(bs.flags & STEP_BASS_ACT);
+      mainTxt = `${bs.note >= 0 ? '+' : ''}${bs.note}st`;
+      tagTxt = ((bs.flags & STEP_BASS_SLIDE) ? 'SLD ' : '') + ((bs.flags & STEP_BASS_ACC) ? 'ACC' : '') || '&nbsp;';
+    } else {
+      const ls = leadSteps[absS]; isAct = !!(ls.flags & STEP_LEAD_ACT);
+      mainTxt = `${ls.note >= 0 ? '+' : ''}${ls.note}st`;
+      tagTxt = (ls.flags & STEP_LEAD_CHORD) ? 'CHRD' : '&nbsp;';
+    }
+
+    const d = document.createElement('div');
+    d.className = 'step-cell' + (isAct ? ' on' : '') + (absS >= patLen ? ' out-len' : '') +
+                  (i === seqStepOfs ? ' selected' : '') + (seqPlaying && absS === curSeqStep ? ' playing' : '');
+    d.innerHTML = `<strong>${absS + 1}</strong><div>${mainTxt}</div><div style="color:var(--amber);font-size:9px;min-height:11px;">${tagTxt}</div>`;
+    d.onclick = () => {
+      if (seqStepOfs === i) {
+        if (seqTrack === 0) { seqSteps[absS].active = seqSteps[absS].active ? 0 : 1; post({ type:'setSeqStep', idx: absS, patch:{ active: seqSteps[absS].active } }); }
+        else if (seqTrack === 1) { drumSteps[absS] ^= (1 << drumLane); post({ type:'setDrumStep', idx: absS, val: drumSteps[absS] }); }
+        else if (seqTrack === 2) { bassSteps[absS].flags ^= STEP_BASS_ACT; post({ type:'setBassStep', idx: absS, patch:{ flags: bassSteps[absS].flags } }); }
+        else { leadSteps[absS].flags ^= STEP_LEAD_ACT; post({ type:'setLeadStep', idx: absS, patch:{ flags: leadSteps[absS].flags } }); }
+      }
+      seqStepOfs = i; syncStepEditor(); renderSeqGrid();
+    };
+    seqGridEl.appendChild(d);
+  }
+}
+
+function syncStepEditor() {
+  const absS = seqBank * 16 + seqStepOfs;
+  document.getElementById('seqStepLabel').textContent = `PASO ${absS + 1} (${['SKRW','DRUM','BASS','LEAD'][seqTrack]})`;
+  document.getElementById('lblStAccent').style.display = (seqTrack <= 2) ? 'inline-flex' : 'none';
+  document.getElementById('lblStSlide').style.display = (seqTrack === 2) ? 'inline-flex' : 'none';
+  document.getElementById('lblStChord').style.display = (seqTrack === 3) ? 'inline-flex' : 'none';
+  document.getElementById('lblStNote').style.display = (seqTrack !== 1) ? 'inline-flex' : 'none';
+  document.getElementById('lblStFlow').style.display = (seqTrack === 0) ? 'inline-flex' : 'none';
+  document.getElementById('lblStStut').style.display = (seqTrack === 0) ? 'inline-flex' : 'none';
+
+  if (seqTrack === 0) {
+    const st = seqSteps[absS];
+    document.getElementById('stActive').checked = !!st.active;
+    document.getElementById('stAccent').checked = !!st.accent;
+    document.getElementById('stNote').value = st.noteOffset; document.getElementById('vStNote').textContent = st.noteOffset;
+    document.getElementById('stFlow').value = st.flowLock; document.getElementById('vStFlow').textContent = st.flowLock < 0 ? 'OFF' : st.flowLock;
+    document.getElementById('stStut').value = st.stutterLock;
+  } else if (seqTrack === 1) {
+    const dm = drumSteps[absS];
+    document.getElementById('stActive').checked = !!((dm >> drumLane) & 1);
+    document.getElementById('stAccent').checked = !!(dm & DRM_BIT_ACC);
+  } else if (seqTrack === 2) {
+    const bs = bassSteps[absS];
+    document.getElementById('stActive').checked = !!(bs.flags & STEP_BASS_ACT);
+    document.getElementById('stAccent').checked = !!(bs.flags & STEP_BASS_ACC);
+    document.getElementById('stSlide').checked = !!(bs.flags & STEP_BASS_SLIDE);
+    document.getElementById('stNote').value = bs.note; document.getElementById('vStNote').textContent = bs.note;
+  } else {
+    const ls = leadSteps[absS];
+    document.getElementById('stActive').checked = !!(ls.flags & STEP_LEAD_ACT);
+    document.getElementById('stChord').checked = !!(ls.flags & STEP_LEAD_CHORD);
+    document.getElementById('stNote').value = ls.note; document.getElementById('vStNote').textContent = ls.note;
+  }
+}
+
+document.getElementById('stActive').onchange = (e) => {
+  const absS = seqBank * 16 + seqStepOfs, on = e.target.checked;
+  if (seqTrack === 0) { seqSteps[absS].active = on?1:0; post({ type:'setSeqStep', idx: absS, patch:{ active: on?1:0 } }); }
+  else if (seqTrack === 1) { if (on) drumSteps[absS] |= (1<<drumLane); else drumSteps[absS] &= ~(1<<drumLane); post({ type:'setDrumStep', idx: absS, val: drumSteps[absS] }); }
+  else if (seqTrack === 2) { if (on) bassSteps[absS].flags |= STEP_BASS_ACT; else bassSteps[absS].flags &= ~STEP_BASS_ACT; post({ type:'setBassStep', idx: absS, patch:{ flags: bassSteps[absS].flags } }); }
+  else { if (on) leadSteps[absS].flags |= STEP_LEAD_ACT; else leadSteps[absS].flags &= ~STEP_LEAD_ACT; post({ type:'setLeadStep', idx: absS, patch:{ flags: leadSteps[absS].flags } }); }
+  renderSeqGrid();
+};
+document.getElementById('stAccent').onchange = (e) => {
+  const absS = seqBank * 16 + seqStepOfs, on = e.target.checked;
+  if (seqTrack === 0) { seqSteps[absS].accent = on?1:0; post({ type:'setSeqStep', idx: absS, patch:{ accent: on?1:0 } }); }
+  else if (seqTrack === 1) { if (on) drumSteps[absS] |= DRM_BIT_ACC; else drumSteps[absS] &= ~DRM_BIT_ACC; post({ type:'setDrumStep', idx: absS, val: drumSteps[absS] }); }
+  else if (seqTrack === 2) { if (on) bassSteps[absS].flags |= STEP_BASS_ACC; else bassSteps[absS].flags &= ~STEP_BASS_ACC; post({ type:'setBassStep', idx: absS, patch:{ flags: bassSteps[absS].flags } }); }
+  renderSeqGrid();
+};
+document.getElementById('stSlide').onchange = (e) => {
+  const absS = seqBank * 16 + seqStepOfs;
+  if (e.target.checked) bassSteps[absS].flags |= STEP_BASS_SLIDE; else bassSteps[absS].flags &= ~STEP_BASS_SLIDE;
+  post({ type:'setBassStep', idx: absS, patch:{ flags: bassSteps[absS].flags } }); renderSeqGrid();
+};
+document.getElementById('stChord').onchange = (e) => {
+  const absS = seqBank * 16 + seqStepOfs;
+  if (e.target.checked) leadSteps[absS].flags |= STEP_LEAD_CHORD; else leadSteps[absS].flags &= ~STEP_LEAD_CHORD;
+  post({ type:'setLeadStep', idx: absS, patch:{ flags: leadSteps[absS].flags } }); renderSeqGrid();
+};
+document.getElementById('stNote').oninput = (e) => {
+  const absS = seqBank * 16 + seqStepOfs, v = e.target.value | 0; document.getElementById('vStNote').textContent = v;
+  if (seqTrack === 0) { seqSteps[absS].noteOffset = v; post({ type:'setSeqStep', idx: absS, patch:{ noteOffset: v } }); }
+  else if (seqTrack === 2) { bassSteps[absS].note = v; post({ type:'setBassStep', idx: absS, patch:{ note: v } }); }
+  else if (seqTrack === 3) { leadSteps[absS].note = v; post({ type:'setLeadStep', idx: absS, patch:{ note: v } }); }
+  renderSeqGrid();
+};
+document.getElementById('stFlow').oninput = (e) => { const absS = seqBank*16+seqStepOfs, v = e.target.value|0; seqSteps[absS].flowLock = v; document.getElementById('vStFlow').textContent = v<0?'OFF':v; post({ type:'setSeqStep', idx:absS, patch:{ flowLock: v } }); renderSeqGrid(); };
+document.getElementById('stStut').onchange = (e) => { const absS = seqBank*16+seqStepOfs, v = e.target.value|0; seqSteps[absS].stutterLock = v; post({ type:'setSeqStep', idx:absS, patch:{ stutterLock: v } }); renderSeqGrid(); };
+
+function togglePlay() {
+  seqPlaying = !seqPlaying;
+  document.getElementById('hwPlay').classList.toggle('lit', seqPlaying);
+  document.getElementById('btnSeqPlay').textContent = seqPlaying ? '■ STOP' : '▶ PLAY';
+  post({ type: 'setTransport', playing: seqPlaying });
+}
+document.getElementById('hwPlay').onclick = togglePlay;
+document.getElementById('btnSeqPlay').onclick = togglePlay;
+document.getElementById('btnSeqEnable').onclick = (e) => { seqEnabled = !seqEnabled; e.target.classList.toggle('active', seqEnabled); post({ type:'setTransport', enabled: seqEnabled }); };
+renderSeqGrid(); syncStepEditor();
+
+// ---- BPM, Tap, User Slots ----
+function setBpm(v) {
+  bpm = Math.max(40, Math.min(240, v | 0));
+  document.getElementById('gloBpm').value = bpm; document.getElementById('vGloBpm').textContent = bpm;
+  document.getElementById('bpmBadge').textContent = `${bpm} BPM`;
+  post({ type: 'setTransport', bpm });
+}
+document.getElementById('gloBpm').oninput = (e) => setBpm(e.target.value);
+document.getElementById('gloMorphSpd').oninput = (e) => { const v = e.target.value|0; document.getElementById('vGloMorph').textContent = v; post({ type:'setMorph', active: morphOn, speed: v }); };
+document.getElementById('hwTap').onclick = () => {
+  const now = performance.now(); tapTimes.push(now); if (tapTimes.length > 4) tapTimes.shift();
+  if (tapTimes.length >= 2) {
+    const diffs = []; for (let i = 1; i < tapTimes.length; i++) diffs.push(tapTimes[i] - tapTimes[i - 1]);
+    const avg = diffs.reduce((a, b) => a + b, 0) / diffs.length;
+    if (avg > 200 && avg < 2000) setBpm(Math.round(60000 / avg));
+  }
+};
+const userSlotsEl = document.getElementById('userSlots');
+for (let s = 0; s < 4; s++) {
+  const bSave = document.createElement('button'); bSave.className = 'btn'; bSave.textContent = `Save U${s+1}`;
+  bSave.onclick = () => { localStorage.setItem(`skrewell_v3_${s}`, JSON.stringify(patch)); document.getElementById('hwSave').classList.add('lit-amb'); setTimeout(() => document.getElementById('hwSave').classList.remove('lit-amb'), 450); };
+  const bLoad = document.createElement('button'); bLoad.className = 'btn cyan'; bLoad.textContent = `Load U${s+1}`;
+  bLoad.onclick = () => { const raw = localStorage.getItem(`skrewell_v3_${s}`); if (raw) post({ type: 'loadUserPatch', data: JSON.parse(raw) }); };
+  userSlotsEl.appendChild(bSave); userSlotsEl.appendChild(bLoad);
+}
+document.getElementById('hwSave').onclick = () => { localStorage.setItem('skrewell_v3_0', JSON.stringify(patch)); document.getElementById('hwSave').classList.add('lit-amb'); setTimeout(() => document.getElementById('hwSave').classList.remove('lit-amb'), 450); };
+
+// ---- 27-Key Keyboard + QWERTY ----
+const NOTE_NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const kbdEl = document.getElementById('kbd'), keyEls = []; let whiteCount = 0;
+for (let k = 0; k < 27; k++) {
+  const midi = 53 + k, isBlack = [1,3,6,8,10].includes(midi % 12);
+  const el = document.createElement('div'); el.className = isBlack ? 'key-b' : 'key-w';
+  if (!isBlack) { el.textContent = NOTE_NAMES[midi % 12] + (Math.floor(midi / 12) - 1); kbdEl.appendChild(el); whiteCount++; }
+  else { el.style.left = `calc(${(whiteCount / 16) * 100}% - 1.55%)`; kbdEl.appendChild(el); }
+  el.onpointerdown = () => pressKey(k); el.onpointerup = () => releaseKey(k);
+  keyEls.push(el);
+}
+function updateKeyUI() {
+  let first = -1;
+  for (let k = 0; k < 27; k++) { const on = !!((heldMask >>> k) & 1); keyEls[k].classList.toggle('active', on); if (on && first < 0) first = k; }
+  const st = first >= 0 ? (first - 12 + octShift * 12) : octShift * 12;
+  document.getElementById('valTrans').textContent = (st >= 0 ? '+' : '') + st + ' st';
+  post({ type: 'setHeldMask', mask: heldMask });
+}
+document.getElementById('kbdTarget').onchange = (e) => { kbdTarget = e.target.value | 0; };
+function pressKey(k) {
+  if (kbdTarget === 1) {
+    const q = quantizeSt(k - 12, scaleId), bn = Math.max(24, Math.min(84, 41 + patch.transposeSt + q));
+    post({ type: 'trigBass', midiNote: bn, accent: k >= 12, slide: false, noteOfs: q });
+    if (liveRec && seqPlaying) post({ type: 'getPatch' });
+    return;
+  } else if (kbdTarget === 2) {
+    const q = quantizeSt(k - 12, scaleId), ln = Math.max(36, Math.min(100, 65 + patch.transposeSt + q));
+    post({ type: 'trigLead', midiNote: ln, chord: k >= 12, noteOfs: q });
+    if (liveRec && seqPlaying) post({ type: 'getPatch' });
+    return;
+  } else if (kbdTarget === 3) {
+    if (k < 12) post({ type: 'trigDrum', mask: 1 << (k % 6), accent: k >= 6 });
+    return;
+  }
+  if (document.getElementById('chkChordLatch').checked) heldMask ^= (1 << k); else heldMask = (1 << k);
+  updateKeyUI();
+}
+function releaseKey(k) {
+  if (kbdTarget !== 0) return;
+  if (!document.getElementById('chkChordLatch').checked && document.getElementById('arpMode').value !== '0') { heldMask &= ~(1 << k); updateKeyUI(); }
+}
+document.getElementById('btnClearKeys').onclick = () => { heldMask = 0; updateKeyUI(); };
+document.getElementById('hwOctDown').onclick = () => {
+  if (currentPage === 'seq') switchSeqBank((seqBank + 3) & 3);
+  else { octShift = Math.max(-1, octShift - 1); post({ type:'setTranspose', value: octShift*12 }); updateKeyUI(); }
+};
+document.getElementById('hwOctUp').onclick = () => {
+  if (currentPage === 'seq') switchSeqBank((seqBank + 1) & 3);
+  else { octShift = Math.min(1, octShift + 1); post({ type:'setTranspose', value: octShift*12 }); updateKeyUI(); }
+};
+updateKeyUI();
+
+const qwertyMap = { z:0,s:1,x:2,d:3,c:4,v:5,g:6,b:7,h:8,n:9,j:10,m:11, q:12,'2':13,w:14,'3':15,e:16,r:17,'5':18,t:19,'6':20,y:21,'7':22,u:23,i:24,'9':25,o:26 };
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && helpOpen) { openHelp(false); return; }
+  if (e.repeat) return;
+  if (e.key >= '1' && e.key <= '7' && !e.shiftKey) { setLiveMode(e.key | 0); return; }
+  if (e.key === '8' && !e.shiftKey) { setSurge(true); return; }
+  if (e.key === ' ') { e.preventDefault(); togglePlay(); return; }
+  const k = qwertyMap[e.key.toLowerCase()];
+  if (k !== undefined) pressKey(k);
+});
+window.addEventListener('keyup', (e) => {
+  if (e.key >= '1' && e.key <= '7' && !latchChk.checked) setLiveMode(0);
+  if (e.key === '8' && !latchChk.checked) setSurge(false);
+});
+
+// ---- AudioWorklet + WAV Export ----
+const btnAudio = document.getElementById('btnAudio');
+btnAudio.onclick = async () => {
+  if (!ctx) {
+    ctx = new AudioContext({ sampleRate: 44100 });
+    await ctx.audioWorklet.addModule('./skrewell-worklet.js');
+    node = new AudioWorkletNode(ctx, 'skrewell-worklet', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
+    analyser = ctx.createAnalyser(); analyser.fftSize = 128; freqBins = new Uint8Array(analyser.frequencyBinCount);
+    node.connect(analyser); analyser.connect(ctx.destination);
+
+    node.port.onmessage = (ev) => {
+      const m = ev.data;
+      if (m.type === 'patchState') { patch = { ...patch, ...m }; syncUI(); }
+      else if (m.type === 'seqState') {
+        if (m.patLen) { patLen = m.patLen; document.getElementById('seqPatLen').value = patLen; }
+        if (m.steps) m.steps.forEach((st, i) => { seqSteps[i] = { ...st }; });
+        if (m.drumSteps) m.drumSteps.forEach((dm, i) => { drumSteps[i] = dm; });
+        if (m.bassSteps) m.bassSteps.forEach((bs, i) => { bassSteps[i] = { ...bs }; });
+        if (m.leadSteps) m.leadSteps.forEach((ls, i) => { leadSteps[i] = { ...ls }; });
+        syncStepEditor(); renderSeqGrid();
+      } else if (m.type === 'recChunk') { recBuffers.push(m.pcm); }
+      else if (m.type === 'telemetry') {
+        voiceLevels = m.lv; if (m.spec) dspSpec = m.spec; waveL = m.waveL; waveR = m.waveR;
+        curSeqStep = m.seqStep; curEnvLvl = m.envLvl; curEffFlow = m.effFlow;
+        curLiveMode = m.liveMode; curPerfFlags = m.perfFlags | 0;
+        trail.length = 0; for (let k = 0; k < m.ptsX.length; k++) trail.push({ sx: m.ptsX[k], sy: m.ptsY[k] });
+        if (m.bars) { patch.bars = m.bars; if (currentPage === 'edit') renderBarEditor(); }
+        if (currentPage === 'seq' && m.seqPlaying) renderSeqGrid();
+      }
+    };
+    audioRunning = true; btnAudio.textContent = '⏸ PAUSAR AUDIO';
+    post({ type: 'getPatch' });
+    return;
+  }
+  if (audioRunning) { await ctx.suspend(); audioRunning = false; btnAudio.textContent = '▶ REANUDAR AUDIO'; }
+  else { await ctx.resume(); audioRunning = true; btnAudio.textContent = '⏸ PAUSAR AUDIO'; }
+};
+document.getElementById('btnReset').onclick = () => { perfFlags = 0; manualLiveFx = 0; flowSurge = false; updatePerfUI(); setLiveMode(0); setSurge(false); post({ type: 'resetAudio' }); };
+
+function buildWavBlob(chunks, sampleRate) {
+  let totalSamples = 0; chunks.forEach(c => { totalSamples += c.length; });
+  const dataBytes = totalSamples * 2, buf = new ArrayBuffer(44 + dataBytes), view = new DataView(buf);
+  const wStr = (o, s) => { for (let i = 0; i < s.length; i++) view.setUint8(o + i, s.charCodeAt(i)); };
+  wStr(0, 'RIFF'); view.setUint32(4, 36 + dataBytes, true); wStr(8, 'WAVE');
+  wStr(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true);
+  view.setUint16(22, 2, true); view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 4, true); view.setUint16(32, 4, true); view.setUint16(34, 16, true);
+  wStr(36, 'data'); view.setUint32(40, dataBytes, true);
+  let ofs = 44; chunks.forEach(c => { for (let i = 0; i < c.length; i++) { view.setInt16(ofs, c[i], true); ofs += 2; } });
+  return new Blob([buf], { type: 'audio/wav' });
+}
+document.getElementById('btnRec').onclick = (e) => {
+  if (!ctx || !node) { alert('Activa el audio primero.'); return; }
+  recording = !recording; e.target.classList.toggle('active', recording);
+  if (recording) { recBuffers = []; post({ type: 'setRecording', value: true }); e.target.textContent = '■ PARAR WAV'; }
+  else {
+    post({ type: 'setRecording', value: false }); e.target.textContent = '● REC WAV';
+    if (recBuffers.length) {
+      const a = document.createElement('a'); a.href = URL.createObjectURL(buildWavBlob(recBuffers, ctx.sampleRate || 44100));
+      a.download = `skrewell-fm1-${SKR_PRESETS[activePreset].name.toLowerCase()}.wav`; a.click();
+    }
+  }
+};
+
+// ---- TFT Canvas: Minimalist Crimson Hexagon Intro + Boutique 240x240 Split-HUD ----
+const tft = document.getElementById('tft'), g = tft.getContext('2d');
+tft.addEventListener('pointerdown', (e) => {
+  if (introFrames > 0) { if (introFrames < 280) introFrames = 0; return; }
+  handleTftDrag(e);
+});
+tft.addEventListener('pointermove', (e) => { if ((e.buttons & 1) && introFrames === 0) handleTftDrag(e); });
+function handleTftDrag(e) {
+  if (vizMode !== 'bars') return;
+  const r = tft.getBoundingClientRect(), x = (e.clientX - r.left) * (240 / r.width), y = (e.clientY - r.top) * (240 / r.height);
+  if (y < 36 || y > 132) return;
+  const v = Math.max(0, Math.min(3, Math.floor((x - 12) / 56))), val = Math.max(0, Math.min(1023, Math.round(((126 - y) / 68) * 1023)));
+  patch.bars[activeFn][v] = val; renderBarEditor(); post({ type: 'setBar', fn: activeFn, voice: v, value: val });
+}
+
+const TFT_THEMES = [
+  { name: 'CRIMSON', bg: '#06070a', hdr: '#0e0f16', panel: '#0b0d13', card: '#12141d', bdr: '#2a2e3e', cya: '#ec2438', acc: '#60e1d2', amb: '#ffba52', pnk: '#b982ff', txt: '#f4f6fc', dim: '#747a90', red: '#ff4454', v: [[236,36,56],[96,225,210],[255,186,82],[185,130,255]] },
+  { name: 'CYBER',   bg: '#05060a', hdr: '#0e111a', panel: '#0a0c12', card: '#121622', bdr: '#262c42', cya: '#4be1c3', acc: '#b48cff', amb: '#ffb454', pnk: '#ff6b9d', txt: '#ecf0f8', dim: '#68728c', red: '#ff4454', v: [[75,225,195],[180,140,255],[255,180,84],[255,107,157]] },
+  { name: 'AMBER',   bg: '#070504', hdr: '#160f0a', panel: '#0e0a07', card: '#1a120c', bdr: '#3a281a', cya: '#ffc34b', acc: '#ff8040', amb: '#ffe078', pnk: '#e65c44', txt: '#faeed7', dim: '#8a6c54', red: '#ff4454', v: [[255,195,75],[255,128,64],[255,224,120],[230,92,68]] },
+  { name: 'ICE',     bg: '#04070c', hdr: '#0a1420', panel: '#080e18', card: '#0e1826', bdr: '#203652', cya: '#6eeeff', acc: '#60a0ff', amb: '#d7f4ff', pnk: '#a582ff', txt: '#eef8ff', dim: '#607c9c', red: '#ff4454', v: [[110,238,255],[96,160,255],[215,244,255],[165,130,255]] },
+  { name: 'MONO',    bg: '#050506', hdr: '#121216', panel: '#0b0b0e', card: '#16161b', bdr: '#303038', cya: '#f2f2f8', acc: '#afafbe', amb: '#ffffff', pnk: '#91919e', txt: '#f4f4f8', dim: '#767682', red: '#ff4454', v: [[242,242,248],[175,175,190],[255,255,255],[145,145,158]] },
+];
+const topoNames = ['LOOP', 'PRE', 'BARE', 'FOLD'];
+
+function hexPoints(cx, cy, r, rot = 0) {
+  const pts = [];
+  for (let i = 0; i < 6; i++) {
+    const a = (i * Math.PI) / 3 + rot - Math.PI / 2;
+    pts.push([cx + Math.cos(a) * r, cy + Math.sin(a) * r]);
+  }
+  return pts;
+}
+
+function strokeHex(cx, cy, r, rot, col, lw = 2, dots = false, dotCol = '#fff') {
+  const pts = hexPoints(cx, cy, r, rot);
+  g.save();
+  g.strokeStyle = col; g.lineWidth = lw; g.lineJoin = 'miter';
+  g.beginPath();
+  pts.forEach(([px, py], i) => i === 0 ? g.moveTo(px, py) : g.lineTo(px, py));
+  g.closePath(); g.stroke();
+  if (dots) {
+    g.fillStyle = dotCol;
+    pts.forEach(([px, py]) => g.fillRect(px - 1.5, py - 1.5, 3, 3));
+  }
+  g.restore();
+  return pts;
+}
+
+function drawGomHero(cx, cy, mainCol, redCol, clipHalfW = 999) {
+  g.save();
+  if (clipHalfW < 48) {
+    g.beginPath(); g.rect(cx - clipHalfW, cy - 22, clipHalfW * 2, 44); g.clip();
+  }
+  g.font = 'bold 26px ui-monospace, monospace';
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillStyle = mainCol;
+  g.fillText('G', cx - 22, cy);
+  strokeHex(cx, cy + 1, 9, 0, redCol, 2, false);
+  g.fillStyle = mainCol; g.fillRect(cx - 1.2, cy - 0.2, 2.4, 2.4);
+  g.fillText('M', cx + 22, cy);
+  g.restore();
+  if (clipHalfW >= 1 && clipHalfW < 46) {
+    g.fillStyle = redCol;
+    g.fillRect(cx - clipHalfW, cy - 13, 1.5, 26);
+    g.fillRect(cx + clipHalfW, cy - 13, 1.5, 26);
+  }
+}
+
+function drawGomBootIntro() {
+  const el = ((312 - introFrames) / 312) * 5200;
+  const fade = el > 4450 ? Math.max(0, (5200 - el) / 750) : 1;
+  g.fillStyle = '#050508'; g.fillRect(0, 0, 240, 240);
+
+  if (el < 1400) {
+    const p = el / 1400, e = 1 - Math.pow(1 - p, 2);
+    const rad = 10 + e * 68, rot = 1.05 * (1 - e);
+    if (rad > 20) strokeHex(120, 118, rad - 13, -rot * 0.5, `rgba(110, 16, 28, ${(e * 0.65).toFixed(2)})`, 1, false);
+    strokeHex(120, 118, rad, rot, `rgba(236, 32, 50, ${(0.35 + e * 0.65).toFixed(2)})`, 2.2, true, '#ffffff');
+    if (el > 300) {
+      const tp = Math.min(1, (el - 300) / 1100);
+      g.textAlign = 'center'; g.textBaseline = 'alphabetic';
+      g.fillStyle = `rgba(255, 255, 255, ${tp.toFixed(2)})`; g.font = 'bold 12px ui-monospace, monospace';
+      g.fillText('T-BROTHERS', 120, 110);
+      g.fillStyle = `rgba(236, 32, 50, ${tp.toFixed(2)})`;
+      g.fillRect(120 - tp * 44, 118, tp * 88, 1);
+      g.fillStyle = `rgba(145, 152, 172, ${tp.toFixed(2)})`; g.font = '9px ui-monospace, monospace';
+      g.fillText('PRESENTS', 120, 134);
+      g.textAlign = 'left';
+    }
+  } else if (el < 2600) {
+    const p = (el - 1400) / 1200, e = 1 - Math.pow(1 - p, 2);
+    const rad = 78 + e * 8, tbY = 110 - e * 82;
+    strokeHex(120, 118, rad + 7, 0, `rgba(72, 10, 18, ${(e * 0.75).toFixed(2)})`, 1, false);
+    strokeHex(120, 118, rad, 0, '#ec2032', 2.2, true, '#ffc3c8');
+    g.textAlign = 'center'; g.textBaseline = 'alphabetic';
+    g.fillStyle = '#dfe5f2'; g.font = 'bold 12px ui-monospace, monospace';
+    g.fillText('T-BROTHERS', 120, tbY);
+    drawGomHero(120, 106, '#ffffff', '#ec2032', e * 48);
+    g.fillStyle = '#ec2032'; g.fillRect(120 - e * 42, 129, e * 84, 1);
+    if (p > 0.38) {
+      const sp = Math.min(1, (p - 0.38) / 0.62);
+      g.fillStyle = `rgba(232, 236, 246, ${sp.toFixed(2)})`; g.font = 'bold 10px ui-monospace, monospace';
+      g.fillText('S K R E W E L L', 120, 147);
+    }
+    g.textAlign = 'left';
+  } else {
+    const phaseEl = el - 2600;
+    const rad = 86 + Math.sin(el * 0.004) * 2;
+    g.save(); g.globalAlpha = fade;
+    strokeHex(120, 118, rad + 7, 0, '#400a12', 1, false);
+    const pts = strokeHex(120, 118, rad, 0, '#ec2032', 2.2, true, '#ff96a0');
+
+    const pos = (phaseEl * 60) / 310;
+    const ei = Math.floor(pos / 100) % 6, ej = (ei + 1) % 6;
+    const t0 = (pos % 100) / 100, t1 = Math.min(1, t0 + 0.38);
+    const [x0, y0] = pts[ei], [x1, y1] = pts[ej];
+    g.strokeStyle = '#ff9aa4'; g.lineWidth = 2.6;
+    g.beginPath();
+    g.moveTo(x0 + (x1 - x0) * t0, y0 + (y1 - y0) * t0);
+    g.lineTo(x0 + (x1 - x0) * t1, y0 + (y1 - y0) * t1);
+    g.stroke();
+
+    g.textAlign = 'center'; g.textBaseline = 'alphabetic';
+    g.fillStyle = '#c6cee0'; g.font = 'bold 11px ui-monospace, monospace';
+    g.fillText('T-BROTHERS', 120, 28);
+    drawGomHero(120, 106, '#ffffff', '#ec2032', 999);
+    g.fillStyle = '#ec2032'; g.fillRect(78, 129, 84, 1);
+    g.fillStyle = '#e8ecf6'; g.font = 'bold 10px ui-monospace, monospace';
+    g.fillText('S K R E W E L L', 120, 147);
+    g.fillStyle = '#7a8296'; g.font = '9px ui-monospace, monospace';
+    g.fillText('FM-1 WORKSTATION', 120, 218);
+    g.fillStyle = '#1a1c26'; g.fillRect(60, 230, 120, 2);
+    g.fillStyle = '#ec2032'; g.fillRect(60, 230, Math.min(120, Math.round((el / 5200) * 120)), 2);
+    g.restore(); g.textAlign = 'left';
+  }
+  introFrames--;
+}
+
+function drawReticleBox(x, y, w, h, T) {
+  g.fillStyle = T.panel; g.fillRect(x, y, w, h);
+  g.strokeStyle = T.bdr; g.lineWidth = 1; g.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+  g.fillStyle = T.dim;
+  g.fillRect(x + 2, y + 2, 5, 1); g.fillRect(x + 2, y + 2, 1, 5);
+  g.fillRect(x + w - 7, y + 2, 5, 1); g.fillRect(x + w - 3, y + 2, 1, 5);
+  g.fillRect(x + 2, y + h - 3, 5, 1); g.fillRect(x + 2, y + h - 7, 1, 5);
+  g.fillRect(x + w - 7, y + h - 3, 5, 1); g.fillRect(x + w - 3, y + h - 7, 1, 5);
+}
+
+function drawDockTft(T) {
+  g.fillStyle = T.bdr; g.fillRect(0, 136, 240, 1);
+  g.fillStyle = T.panel; g.fillRect(0, 137, 240, 20);
+  g.fillStyle = T.cya; g.fillRect(4, 140, 3, 14);
+  g.font = 'bold 10px monospace'; g.fillStyle = T.txt;
+  if (currentPage === 'seq') {
+    g.fillText(`SEQ:${['SKRW','DRUM','BASS','LEAD'][seqTrack]} B${'ABCD'[seqBank]} ${curSeqStep + 1}/${patLen}`, 11, 151);
+  } else {
+    g.fillText(`${currentPage.toUpperCase()} · #${activePreset + 1} ${SKR_PRESETS[activePreset].name} (${SCALE_NAMES[scaleId]})`, 11, 151);
+  }
+
+  const cards = [
+    { lbl: 'PTCH', val: patch.macroPitch, max: 1023, col: T.cya, hi: false },
+    { lbl: 'CUT',  val: patch.macroCutoff, max: 1023, col: T.acc, hi: false },
+    { lbl: 'DEL',  val: patch.macroDelay, max: 1023, col: T.amb, hi: false },
+    { lbl: 'FLOW', val: curEffFlow, max: 1023, col: T.pnk, hi: true },
+  ];
+  cards.forEach((c, i) => {
+    const x = 4 + i * 59;
+    g.fillStyle = T.card; g.fillRect(x, 160, 55, 76);
+    g.strokeStyle = c.hi ? T.amb : T.bdr; g.strokeRect(x + 0.5, 160.5, 54, 75);
+    g.fillStyle = c.hi ? T.amb : c.col; g.fillRect(x + 2, 161, 51, 2);
+    g.textAlign = 'center'; g.font = 'bold 10px monospace';
+    g.fillStyle = T.dim; g.fillText(c.lbl, x + 28, 177);
+    const segs = Math.min(9, Math.max(0, Math.round((c.val / c.max) * 9)));
+    for (let sg = 0; sg < 9; sg++) {
+      g.fillStyle = sg < segs ? (sg === segs - 1 ? '#ffffff' : c.col) : T.panel;
+      g.fillRect(x + 5 + sg * 5, 189, 4, 7);
+    }
+    g.fillStyle = c.hi ? T.amb : T.txt; g.font = 'bold 11px monospace';
+    g.fillText(String(c.val), x + 28, 219);
+    g.textAlign = 'left';
+  });
+}
+
+function drawTft() {
+  if (introFrames > 0) { drawGomBootIntro(); requestAnimationFrame(drawTft); return; }
+  const T = TFT_THEMES[uiTheme % TFT_THEMES.length];
+
+  g.fillStyle = T.bg; g.fillRect(0, 0, 240, 240);
+
+  // Header (32px): [GoM] badge, Preset, [TOPO], [LIVE/BPM], Sub-page segments & S/D/B/L LEDs
+  g.fillStyle = T.hdr; g.fillRect(0, 0, 240, 32);
+  g.fillStyle = T.cya; g.fillRect(4, 3, 30, 17);
+  g.font = 'bold 11px monospace'; g.textAlign = 'center'; g.fillStyle = T.bg; g.fillText('GoM', 19, 15);
+  g.textAlign = 'left'; g.fillStyle = T.txt; g.fillText(SKR_PRESETS[activePreset].name, 38, 15);
+  g.fillStyle = T.card; g.fillRect(118, 3, 40, 17); g.strokeStyle = T.acc; g.strokeRect(118.5, 3.5, 39, 16);
+  g.textAlign = 'center'; g.fillStyle = T.acc; g.fillText(topoNames[patch.topo], 138, 15);
+  if (curLiveMode > 0 || curPerfFlags > 0) {
+    g.fillStyle = T.red; g.fillRect(194, 3, 42, 17);
+    g.fillStyle = '#ffffff'; g.fillText('LIVE', 215, 15);
+  } else {
+    g.fillStyle = T.card; g.fillRect(194, 3, 42, 17); g.strokeStyle = T.bdr; g.strokeRect(194.5, 3.5, 41, 16);
+    g.fillStyle = T.txt; g.fillText(`${bpm}B`, 215, 15);
+  }
+  g.textAlign = 'left';
+
+  // Row 2 (y=24): page indicator strip + bank dots + S/D/B/L track LEDs
+  const pgList = ['home','edit','fx','lfo','env','arp','seq','glo'];
+  const pgIdx = Math.max(0, pgList.indexOf(currentPage));
+  for (let i = 0; i < 8; i++) {
+    g.fillStyle = i === pgIdx ? T.cya : T.bdr;
+    g.fillRect(4 + i * 15, 24, 13, 4);
+  }
+  g.fillStyle = seqPlaying ? T.acc : T.dim; g.fillRect(128, 23, 6, 6);
+  for (let i = 0; i < 4; i++) {
+    const inLen = i * 16 < patLen;
+    g.fillStyle = (i === seqBank && currentPage === 'seq') ? T.amb : (inLen ? T.dim : T.panel);
+    g.fillRect(140 + i * 7, 24, 5, 4);
+  }
+  const skAct = (voiceLevels[0] + voiceLevels[1] + voiceLevels[2] + voiceLevels[3]) > 800;
+  [skAct, seqPlaying && patch.drums.masterLvl > 0, seqPlaying && patch.synth.bassLvl > 0, seqPlaying && patch.synth.leadLvl > 0]
+    .forEach((on, i) => {
+      const [r, gr, b] = T.v[i];
+      g.fillStyle = on ? `rgb(${r},${gr},${b})` : T.card;
+      g.fillRect(182 + i * 14, 24, 11, 4);
+    });
+  g.fillStyle = T.bdr; g.fillRect(0, 31, 240, 1);
+
+  // Stage (y = 32..135, 240x104)
+  if (vizMode === 'xy') {
+    let peak = 1800;
+    for (let t = 0; t < trail.length; t++) for (let v = 0; v < SKR_NV; v++) peak = Math.max(peak, Math.abs(trail[t].sx[v]), Math.abs(trail[t].sy[v]));
+    for (let v = 0; v < SKR_NV; v++) peak = Math.max(peak, voiceLevels[v]);
+
+    drawReticleBox(6, 36, 166, 96, T);
+    for (let i = 10; i < 168; i += 5) g.fillRect(i, 84, 1, 1);
+    for (let i = 40; i < 128; i += 5) g.fillRect(89, i, 1, 1);
+
+    for (let t = 1; t < trail.length; t++) {
+      const age = (t + 1) / trail.length, alpha = age * age * 0.95, f0 = trail[t - 1], f1 = trail[t];
+      for (let v = 0; v < SKR_NV; v++) {
+        if ((voiceMuteMask >> v) & 1) continue;
+        const x0 = Math.max(9, Math.min(168, 89 + (f0.sx[v] / peak) * 73)), y0 = Math.max(39, Math.min(128, 84 - (f0.sy[v] / peak) * 41));
+        const x1 = Math.max(9, Math.min(168, 89 + (f1.sx[v] / peak) * 73)), y1 = Math.max(39, Math.min(128, 84 - (f1.sy[v] / peak) * 41));
+        const [r, gr, b] = T.v[v];
+        g.strokeStyle = `rgba(${r},${gr},${b},${alpha.toFixed(2)})`; g.lineWidth = age > 0.72 ? 1.8 : 1.0;
+        g.beginPath(); g.moveTo(x0, y0); g.lineTo(x1, y1); g.stroke();
+      }
+    }
+    for (let v = 0; v < SKR_NV; v++) {
+      const bx = 178 + v * 15, muted = !!((voiceMuteMask >> v) & 1);
+      const segs = Math.min(22, Math.round((voiceLevels[v] / peak) * 22));
+      const [r, gr, b] = T.v[v];
+      g.fillStyle = T.panel; g.fillRect(bx - 1, 36, 12, 96);
+      g.strokeStyle = T.bdr; g.strokeRect(bx - 0.5, 36.5, 11, 95);
+      if (muted) { g.fillStyle = T.red; g.fillRect(bx + 1, 120, 8, 8); }
+      else {
+        for (let s = 0; s < 22; s++) {
+          g.fillStyle = s < segs ? (s === segs - 1 ? '#ffffff' : `rgb(${r},${gr},${b})`) : T.card;
+          g.fillRect(bx + 1, 126 - s * 4, 8, 3);
+        }
+      }
+    }
+  } else if (vizMode === 'vec') {
+    const cx = 120, cy = 84;
+    drawReticleBox(6, 36, 228, 96, T);
+    g.strokeStyle = T.bdr; g.beginPath();
+    g.moveTo(cx, 40); g.lineTo(212, cy); g.lineTo(cx, 128); g.lineTo(28, cy); g.closePath(); g.stroke();
+    let vPeak = 1800; for (let i = 0; i < 64; i++) vPeak = Math.max(vPeak, Math.abs((waveL[i]+waveR[i])>>1), Math.abs((waveL[i]-waveR[i])>>1));
+    g.strokeStyle = T.cya; g.lineWidth = 1.4; g.beginPath();
+    for (let i = 0; i < 64; i++) {
+      const px = cx + (((waveL[i]+waveR[i])>>1) / vPeak) * 86, py = cy - (((waveL[i]-waveR[i])>>1) / vPeak) * 41;
+      if (i === 0) g.moveTo(px, py); else g.lineTo(px, py);
+    }
+    g.stroke();
+  } else if (vizMode === 'spec') {
+    drawReticleBox(6, 36, 228, 96, T);
+    let sPeak = 2000; for (let b = 0; b < 12; b++) if (dspSpec[b] > sPeak) sPeak = dspSpec[b];
+    for (let b = 0; b < 12; b++) {
+      let norm = Math.min(1, dspSpec[b] / sPeak);
+      if (norm === 0 && analyser && freqBins) { analyser.getByteFrequencyData(freqBins); norm = freqBins[Math.min(63, b * 3 + 1)] / 255; }
+      const segs = Math.round(norm * 21);
+      const col = b < 4 ? T.acc : b < 8 ? T.cya : T.amb;
+      for (let s = 0; s < 21; s++) {
+        g.fillStyle = s < segs ? (s === segs - 1 ? '#ffffff' : col) : T.card;
+        g.fillRect(11 + b * 18, 124 - s * 4, 13, 3);
+      }
+    }
+  } else if (vizMode === 'bars') {
+    g.fillStyle = T.card; g.fillRect(6, 35, 98, 17); g.strokeStyle = T.acc; g.strokeRect(6.5, 35.5, 97, 16);
+    g.fillStyle = T.acc; g.font = 'bold 10px monospace'; g.fillText(`BAR:${BAR_NAMES[activeFn]}`, 12, 47);
+    g.fillStyle = T.dim; g.fillText('ARRASTRA V1-V4', 112, 47);
+    for (let v = 0; v < SKR_NV; v++) {
+      const bx = 12 + v * 56, val = patch.bars[activeFn][v], h = Math.round((val / 1023) * 68);
+      const [r, gr, b] = T.v[v];
+      g.fillStyle = T.panel; g.fillRect(bx, 56, 46, 76); g.strokeStyle = T.bdr; g.strokeRect(bx + 0.5, 56.5, 45, 75);
+      if (h > 0) {
+        g.fillStyle = `rgb(${r},${gr},${b})`; g.fillRect(bx + 8, 126 - h, 30, h);
+        g.fillStyle = '#ffffff'; g.fillRect(bx + 6, 125 - h, 34, 2);
+      }
+    }
+  } else {
+    drawReticleBox(6, 36, 100, 96, T);
+    const cx = 56, cy = 84, R = 36;
+    let peak = 1800; for (let v = 0; v < 4; v++) peak = Math.max(peak, voiceLevels[v]);
+    g.strokeStyle = T.bdr; g.beginPath();
+    g.moveTo(cx, cy - R); g.lineTo(cx + R, cy); g.lineTo(cx, cy + R); g.lineTo(cx - R, cy); g.closePath();
+    g.moveTo(cx - R, cy); g.lineTo(cx + R, cy); g.moveTo(cx, cy - R); g.lineTo(cx, cy + R); g.stroke();
+    const dx = [0, 1, 0, -1], dy = [-1, 0, 1, 0];
+    g.strokeStyle = T.cya; g.lineWidth = 1.8; g.beginPath();
+    for (let v = 0; v < 4; v++) {
+      const mag = ((voiceMuteMask >> v) & 1) ? 3 : 5 + Math.min(1, voiceLevels[v] / peak) * (R - 5);
+      const px = cx + dx[v] * mag, py = cy + dy[v] * mag;
+      if (v === 0) g.moveTo(px, py); else g.lineTo(px, py);
+    }
+    g.closePath(); g.stroke();
+    [[112, 36, `FLOW ${curEffFlow}`, T.cya], [112, 69, `SCL ${SCALE_NAMES[scaleId]}`, T.amb], [112, 102, `PLEN ${patLen}`, T.acc]]
+      .forEach(([rx, ry, txt, col]) => {
+        g.fillStyle = T.card; g.fillRect(rx, ry, 122, 29); g.strokeStyle = T.bdr; g.strokeRect(rx + 0.5, ry + 0.5, 121, 28);
+        g.fillStyle = col; g.font = 'bold 10px monospace'; g.fillText(txt, rx + 8, ry + 18);
+      });
+  }
+
+  drawDockTft(T);
+  if (typeof drawFullVizModal === 'function' && fullVizOpen) drawFullVizModal(T);
+  requestAnimationFrame(drawTft);
+}
+requestAnimationFrame(drawTft);
+
+// Fullscreen Reactive Visualizer Modal
+let fullVizOpen = false;
+const fvModal = document.createElement('div');
+fvModal.className = 'fullviz-modal';
+fvModal.innerHTML = `<div class="fullviz-card">
+  <div class="flex-row" style="justify-content:space-between;margin-bottom:8px;">
+    <strong style="color:var(--cyan);">SKREWELL-FM1 · VISUALIZADOR REACTIVO A PANTALLA COMPLETA</strong>
+    <div class="flex-row">
+      <button class="btn" data-fviz="xy">XY</button>
+      <button class="btn" data-fviz="vec">VEC</button>
+      <button class="btn" data-fviz="spec">SPEC</button>
+      <button class="btn" data-fviz="radar">RADAR</button>
+      <button class="btn rec" id="btnCloseFullViz">✕ SALIR (ESC)</button>
+    </div>
+  </div>
+  <canvas id="fullVizCanvas" width="720" height="400"></canvas>
+  <div class="macros" style="margin-top:10px;">
+    <div class="knob-box"><div class="knob-label">PITCH</div><input id="fvPitch" type="range" min="0" max="1023" value="512"></div>
+    <div class="knob-box"><div class="knob-label">CUTOFF</div><input id="fvCut" type="range" min="0" max="1023" value="540"></div>
+    <div class="knob-box"><div class="knob-label">DELAY</div><input id="fvDel" type="range" min="0" max="1023" value="680"></div>
+    <div class="knob-box flow"><div class="knob-label">FLOW</div><input id="fvFlow" type="range" min="0" max="1023" value="220"></div>
+  </div>
+</div>`;
+document.body.appendChild(fvModal);
+const fvCtx = document.getElementById('fullVizCanvas').getContext('2d');
+function setFullViz(open) {
+  fullVizOpen = !!open;
+  fvModal.classList.toggle('open', fullVizOpen);
+  if (fullVizOpen) {
+    document.getElementById('fvPitch').value = patch.macroPitch;
+    document.getElementById('fvCut').value = patch.macroCutoff;
+    document.getElementById('fvDel').value = patch.macroDelay;
+    document.getElementById('fvFlow').value = patch.flow;
+  }
+}
+document.getElementById('btnFullViz').onclick = () => setFullViz(true);
+document.getElementById('btnCloseFullViz').onclick = () => setFullViz(false);
+fvModal.querySelectorAll('[data-fviz]').forEach(b => b.onclick = () => {
+  vizMode = b.dataset.fviz;
+  document.querySelectorAll('.viz-tabs [data-viz]').forEach(x => x.classList.toggle('active', x.dataset.viz === vizMode));
+});
+[['fvPitch','slPitch','valPitch','pitch','macroPitch'],['fvCut','slCutoff','valCutoff','cutoff','macroCutoff'],
+ ['fvDel','slDelay','valDelay','delay','macroDelay'],['fvFlow','slFlow','valFlow','flow','flow']].forEach(([fvid,s,v,n,k]) => {
+  document.getElementById(fvid).oninput = (e) => {
+    const val = e.target.value | 0; patch[k] = val;
+    document.getElementById(s).value = val; document.getElementById(v).textContent = val;
+    post({ type:'setMacro', name: n, value: val });
+  };
+});
+window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && fullVizOpen) setFullViz(false); });
+
+function drawFullVizModal(T) {
+  const W = 720, H = 400, fg = fvCtx;
+  fg.fillStyle = T.bg; fg.fillRect(0, 0, W, H);
+  let peak = 1800;
+  for (let t = 0; t < trail.length; t++) for (let v = 0; v < SKR_NV; v++) peak = Math.max(peak, Math.abs(trail[t].sx[v]), Math.abs(trail[t].sy[v]));
+  for (let v = 0; v < SKR_NV; v++) peak = Math.max(peak, voiceLevels[v]);
+
+  fg.fillStyle = T.hdr; fg.fillRect(0, 0, W, 32);
+  fg.fillStyle = T.cya; fg.font = 'bold 14px monospace';
+  fg.fillText(`GoM × SKREWELL · ${SKR_PRESETS[activePreset].name} · ${topoNames[patch.topo]} · ${vizMode.toUpperCase()}`, 14, 21);
+
+  if (vizMode === 'vec') {
+    let vPeak = 1800; for (let i = 0; i < 64; i++) vPeak = Math.max(vPeak, Math.abs((waveL[i]+waveR[i])>>1), Math.abs((waveL[i]-waveR[i])>>1));
+    fg.strokeStyle = T.bdr; fg.beginPath(); fg.moveTo(360, 48); fg.lineTo(660, 216); fg.lineTo(360, 384); fg.lineTo(60, 216); fg.closePath(); fg.stroke();
+    fg.strokeStyle = T.cya; fg.lineWidth = 2.4; fg.beginPath();
+    for (let i = 0; i < 64; i++) {
+      const px = 360 + (((waveL[i]+waveR[i])>>1) / vPeak) * 290, py = 216 - (((waveL[i]-waveR[i])>>1) / vPeak) * 160;
+      if (i === 0) fg.moveTo(px, py); else fg.lineTo(px, py);
+    }
+    fg.stroke();
+  } else if (vizMode === 'spec') {
+    let sPeak = 2000; for (let b = 0; b < 12; b++) if (dspSpec[b] > sPeak) sPeak = dspSpec[b];
+    for (let b = 0; b < 12; b++) {
+      const norm = Math.min(1, dspSpec[b] / sPeak), h = Math.round(norm * 320);
+      fg.fillStyle = b < 4 ? T.acc : b < 8 ? T.cya : T.amb;
+      fg.fillRect(42 + b * 54, 376 - h, 40, h);
+    }
+  } else if (vizMode === 'radar') {
+    const cx = 360, cy = 216, R = 160, dx = [0,1,0,-1], dy = [-1,0,1,0];
+    fg.strokeStyle = T.bdr; fg.beginPath(); fg.moveTo(cx, cy-R); fg.lineTo(cx+R, cy); fg.lineTo(cx, cy+R); fg.lineTo(cx-R, cy); fg.closePath(); fg.stroke();
+    fg.strokeStyle = T.cya; fg.lineWidth = 3; fg.beginPath();
+    for (let v = 0; v < 4; v++) {
+      const mag = 16 + Math.min(1, voiceLevels[v] / peak) * (R - 16);
+      const px = cx + dx[v]*mag, py = cy + dy[v]*mag;
+      if (v === 0) fg.moveTo(px, py); else fg.lineTo(px, py);
+    }
+    fg.closePath(); fg.stroke();
+  } else {
+    for (let t = 1; t < trail.length; t++) {
+      const age = (t + 1) / trail.length, f0 = trail[t - 1], f1 = trail[t];
+      for (let v = 0; v < SKR_NV; v++) {
+        if ((voiceMuteMask >> v) & 1) continue;
+        const x0 = 360 + (f0.sx[v] / peak) * 310, y0 = 216 - (f0.sy[v] / peak) * 165;
+        const x1 = 360 + (f1.sx[v] / peak) * 310, y1 = 216 - (f1.sy[v] / peak) * 165;
+        const [r, gr, b] = T.v[v];
+        fg.strokeStyle = `rgba(${r},${gr},${b},${(age*age).toFixed(2)})`; fg.lineWidth = age > 0.7 ? 2.8 : 1.4;
+        fg.beginPath(); fg.moveTo(x0, y0); fg.lineTo(x1, y1); fg.stroke();
+      }
+    }
+  }
+}
+</script>
+</body>
+</html>

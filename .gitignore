@@ -1,0 +1,23 @@
+# Reference repositories (cloned read-only for study)
+references/
+
+# Build artifacts
+build/
+*.o
+*.d
+*.elf
+*.bin
+*.fwsc
+*.map
+*.lst
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+*.swp
+*.tmp
+__pycache__/
+*.pyc
+*.pyo
+

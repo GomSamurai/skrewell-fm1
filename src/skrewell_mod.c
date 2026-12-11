@@ -1,0 +1,608 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/* Skrewell-FM1 fixed-point modulation, Arp & 64-Step 4-Track Groovebox Sequencer.
+ * Strict JieLi pi32v2 compliance: zero float/double, zero 64-bit div. */
+#include "skrewell_mod.h"
+#include "skrewell_tables.h"
+#ifndef SKR_FREESTANDING
+#include <string.h>
+#endif
+
+static uint32_t mod_rng(uint32_t *s)
+{
+    uint32_t x = *s;
+    if (!x) x = 0xCAFEBABEu;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *s = x;
+    return x;
+}
+
+static uint32_t env_rate_step(uint16_t knob_0_1023, uint32_t n_frames)
+{
+    uint32_t ms = 3u + (((uint32_t)knob_0_1023 * (uint32_t)knob_0_1023) >> 8);
+    uint32_t total_samples = ms * 44u;
+    uint32_t step = (32767u * n_frames) / (total_samples ? total_samples : 1u);
+    return step < 1u ? 1u : step;
+}
+
+static const uint16_t SCALE_MASKS[7] = {
+    0x0FFFu, /* 0: CHROMATIC */
+    0x0AB5u, /* 1: NATURAL MINOR (0,2,3,5,7,8,10) */
+    0x0AD5u, /* 2: DORIAN        (0,2,3,5,7,9,10) */
+    0x0AB3u, /* 3: PHRYGIAN      (0,1,3,5,7,8,10) */
+    0x05A9u, /* 4: MINOR PENT    (0,3,5,7,10) */
+    0x0555u, /* 5: WHOLE TONE    (0,2,4,6,8,10) */
+    0x0081u  /* 6: FIFTHS        (0,7) */
+};
+
+int8_t skr_quantize_st(int32_t st, uint8_t scale_id)
+{
+    uint16_t mask;
+    int32_t oct, semi, best, best_d = 99, d;
+    if (scale_id == SCALE_CHROM || scale_id > SCALE_FIFTHS) return (int8_t)st;
+    mask = SCALE_MASKS[scale_id];
+    oct = st >= 0 ? (st / 12) : -(((-st) + 11) / 12);
+    semi = st - oct * 12;
+    best = 0;
+    for (d = 0; d < 12; d++) {
+        if ((mask >> d) & 1u) {
+            int32_t dist = d > semi ? (d - semi) : (semi - d);
+            if (dist < best_d) { best_d = dist; best = d; }
+        }
+    }
+    return (int8_t)(oct * 12 + best);
+}
+
+void skr_mod_init(skr_mod_t *m, uint32_t seed)
+{
+    uint32_t i;
+    static const int8_t pat_sk[16]   = {0, 0, 7, 0, 3, 0, 12, -5, 0, 5, 7, 10, 0, -2, 3, 7};
+    static const int8_t pat_bass[16] = {0, 0, 12, 0, 3, 0, 7, 5, 0, 0, 10, 7, -2, 0, 3, 5};
+    static const uint8_t b_act[16]   = {1, 0, 1, 1, 1, 0, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1};
+    memset(m, 0, sizeof(*m));
+    m->rng = seed ? seed : 0xA5A55A5Au;
+    m->bpm = 120u;
+    m->pat_len = 32u;
+    m->swing = 0u;
+    m->step_prob = 100u;
+    m->bank_follow = 0u;
+    m->chaos_drift = 0u;
+
+    /* Default LFO 1 & 2 */
+    m->lfo[0].wave = LFO_WAVE_SINE;
+    m->lfo[0].dst  = MOD_DST_FLOW;
+    m->lfo[0].rate = 180u;
+    m->lfo[0].depth = 0;
+
+    m->lfo[1].wave = LFO_WAVE_TRI;
+    m->lfo[1].dst  = MOD_DST_CUTOFF;
+    m->lfo[1].rate = 320u;
+    m->lfo[1].depth = 0;
+
+    /* Default Env: DRONE mode so Skrewell breathes immediately */
+    m->env.mode = ENV_MODE_DRONE;
+    m->env.attack = 80u;
+    m->env.decay = 350u;
+    m->env.sustain = 760u;
+    m->env.release = 420u;
+    m->env.env_to_flow = 180;
+    m->env.level_q15 = 32767u;
+
+    /* Default Arp */
+    m->arp.mode = ARP_OFF;
+    m->arp.div_idx = 2u; /* 1/16 */
+    m->arp.octaves = 1u;
+    m->arp.dir = 1;
+
+    /* Preload 64-step 4-track pattern with phrasing variations across bars 1..4 */
+    for (i = 0; i < SKR_SEQ_STEPS; i++) {
+        uint32_t s = i & 15u;
+        uint8_t dm = 0u;
+        int8_t note = pat_sk[s];
+        if ((i >> 4) == 1u && s >= 12u) note = (int8_t)(note + 5);
+        if ((i >> 4) == 3u && s >= 12u) note = (int8_t)(note + 7);
+
+        m->steps[i].active = (s % 2u == 0u || s == 7u || s == 11u || s == 15u) ? 1u : 0u;
+        m->steps[i].note_offset = note;
+        m->steps[i].flow_lock = -1;
+        m->steps[i].stutter_lock = 0u;
+        m->steps[i].accent = (s % 4u == 0u) ? 1u : 0u;
+
+        /* Drums: 4-on-the-floor kick, snare+clap on 4&12, offbeat hats, bar-end fills */
+        if ((s & 3u) == 0u) dm |= (uint8_t)DRM_BIT_BD;
+        if (s == 4u || s == 12u) dm |= (uint8_t)(DRM_BIT_SD | DRM_BIT_CP);
+        if ((s & 3u) == 2u) dm |= (uint8_t)DRM_BIT_CH;
+        else if ((s & 1u) == 1u) dm |= (uint8_t)DRM_BIT_CH;
+        if (s == 10u) dm |= (uint8_t)DRM_BIT_OH;
+        if (s == 14u) dm |= (uint8_t)DRM_BIT_PC;
+        if (i == 30u || i == 31u || i >= 61u) dm |= (uint8_t)(DRM_BIT_SD | DRM_BIT_PC | DRM_BIT_ACC);
+        if (s == 0u || s == 12u) dm |= (uint8_t)DRM_BIT_ACC;
+        m->drum_steps[i] = dm;
+
+        /* Bass: Acid/Sub quantized line */
+        m->bass_steps[i].flags = b_act[s] ? (uint8_t)STEP_BASS_ACT : 0u;
+        if (s == 6u || s == 14u) m->bass_steps[i].flags |= (uint8_t)STEP_BASS_SLIDE;
+        if (s == 0u || s == 10u) m->bass_steps[i].flags |= (uint8_t)STEP_BASS_ACC;
+        m->bass_steps[i].note = pat_bass[s];
+
+        /* Lead / Chords: atmospheric sparse stabs */
+        m->lead_steps[i].flags = (s == 0u || s == 6u || s == 12u) ? (uint8_t)(STEP_LEAD_ACT | STEP_LEAD_CHORD) : 0u;
+        m->lead_steps[i].note = (s == 6u) ? 7 : ((s == 12u) ? 3 : 0);
+    }
+    m->seq_enabled = 1u;
+}
+
+void skr_mod_start_seq(skr_mod_t *m)
+{
+    uint8_t safe_len;
+    if (!m) return;
+    safe_len = (m->pat_len >= 16u && m->pat_len <= SKR_SEQ_STEPS) ? m->pat_len : 32u;
+    m->seq_step = (uint8_t)(safe_len - 1u);
+    m->step_acc = 100000u;
+    m->seq_playing = 1u;
+}
+
+void skr_mod_trigger_env(skr_mod_t *m)
+{
+    m->env.stage = ENV_STAGE_ATK;
+    m->env.gate_held = 1u;
+}
+
+void skr_mod_gen_track(skr_mod_t *m, uint32_t track_id)
+{
+    uint32_t i;
+    uint8_t sc = m->scale_id ? m->scale_id : (uint8_t)SCALE_MINOR;
+
+    if (track_id == 0u || track_id >= 4u) {
+        uint32_t pulses = 6u + (mod_rng(&m->rng) % 6u);
+        uint32_t rot = mod_rng(&m->rng) & 15u;
+        uint32_t bucket = 0u;
+        for (i = 0; i < SKR_SEQ_STEPS; i++) {
+            uint32_t idx = (i + rot) & 63u;
+            uint32_t r = mod_rng(&m->rng);
+            bucket += pulses;
+            if (bucket >= 16u) {
+                bucket -= 16u;
+                m->steps[idx].active = 1u;
+            } else {
+                m->steps[idx].active = 0u;
+            }
+            m->steps[idx].note_offset = skr_quantize_st((int32_t)(r % 25u) - 12, sc);
+            m->steps[idx].accent = ((r >> 8) & 3u) == 0u ? 1u : 0u;
+            m->steps[idx].flow_lock = ((r >> 12) & 7u) == 0u ? (int16_t)((r >> 16) & 1023u) : -1;
+            m->steps[idx].stutter_lock = ((r >> 26) & 15u) == 0u ? (uint8_t)(1u + (r & 3u)) : 0u;
+        }
+    }
+
+    if (track_id == 1u || track_id >= 4u) {
+        uint32_t bd_style = mod_rng(&m->rng) & 3u;
+        for (i = 0; i < SKR_SEQ_STEPS; i++) {
+            uint32_t s = i & 15u;
+            uint32_t r = mod_rng(&m->rng);
+            uint8_t dm = 0u;
+            if (bd_style == 0u) {
+                if ((s & 3u) == 0u) dm |= (uint8_t)DRM_BIT_BD;
+            } else {
+                if (s == 0u || s == 3u || s == 6u || s == 10u || (s == 14u && (r & 1u))) dm |= (uint8_t)DRM_BIT_BD;
+            }
+            if (s == 4u || s == 12u) dm |= (uint8_t)(DRM_BIT_SD | ((r & 1u) ? DRM_BIT_CP : 0u));
+            if ((s & 1u) == 0u || (r & 3u) == 0u) dm |= (uint8_t)DRM_BIT_CH;
+            if ((s == 2u || s == 10u) && ((r >> 4) & 1u)) dm = (uint8_t)((dm & ~DRM_BIT_CH) | DRM_BIT_OH);
+            if (((r >> 8) & 7u) == 0u) dm |= (uint8_t)DRM_BIT_PC;
+            if ((i & 15u) == 15u) dm |= (uint8_t)(DRM_BIT_SD | DRM_BIT_PC | DRM_BIT_ACC);
+            if (s == 0u || s == 12u) dm |= (uint8_t)DRM_BIT_ACC;
+            m->drum_steps[i] = dm;
+        }
+    }
+
+    if (track_id == 2u || track_id >= 4u) {
+        static const int8_t oct_pool[4] = {0, 0, 12, 7};
+        for (i = 0; i < SKR_SEQ_STEPS; i++) {
+            uint32_t r = mod_rng(&m->rng);
+            uint8_t fl = ((r & 3u) != 0u) ? (uint8_t)STEP_BASS_ACT : 0u;
+            if ((r & 15u) == 2u) fl |= (uint8_t)STEP_BASS_SLIDE;
+            if ((r & 7u) == 0u)  fl |= (uint8_t)STEP_BASS_ACC;
+            m->bass_steps[i].flags = fl;
+            m->bass_steps[i].note = skr_quantize_st((int32_t)oct_pool[(r >> 4) & 3u] + (int32_t)((r >> 8) % 7u) - 2, sc);
+        }
+    }
+
+    if (track_id == 3u || track_id >= 4u) {
+        for (i = 0; i < SKR_SEQ_STEPS; i++) {
+            uint32_t s = i & 15u;
+            uint32_t r = mod_rng(&m->rng);
+            uint8_t act = (s == 0u || s == 6u || s == 12u || ((r & 15u) == 0u)) ? 1u : 0u;
+            m->lead_steps[i].flags = act ? (uint8_t)(STEP_LEAD_ACT | (((r >> 2) & 1u) ? STEP_LEAD_CHORD : 0u)) : 0u;
+            m->lead_steps[i].note = skr_quantize_st((int32_t)((r >> 6) % 15u) - 3, sc);
+        }
+    }
+}
+
+void skr_mod_gen_pattern(skr_mod_t *m)
+{
+    skr_mod_gen_track(m, 0u);
+}
+
+void skr_mod_copy_bank(skr_mod_t *m, uint32_t track_id, uint32_t src_bank, int dst_bank)
+{
+    uint32_t sb = src_bank & 3u, b, i;
+    uint32_t src_ofs = sb * 16u;
+    for (b = 0u; b < 4u; b++) {
+        uint32_t dst_ofs = b * 16u;
+        if (b == sb) continue;
+        if (dst_bank >= 0 && (uint32_t)dst_bank != b) continue;
+        for (i = 0u; i < 16u; i++) {
+            if (track_id == 0u || track_id >= 4u) m->steps[dst_ofs + i] = m->steps[src_ofs + i];
+            if (track_id == 1u || track_id >= 4u) m->drum_steps[dst_ofs + i] = m->drum_steps[src_ofs + i];
+            if (track_id == 2u || track_id >= 4u) m->bass_steps[dst_ofs + i] = m->bass_steps[src_ofs + i];
+            if (track_id == 3u || track_id >= 4u) m->lead_steps[dst_ofs + i] = m->lead_steps[src_ofs + i];
+        }
+    }
+}
+
+void skr_mod_clear_track(skr_mod_t *m, uint32_t track_id)
+{
+    uint32_t i;
+    for (i = 0u; i < SKR_SEQ_STEPS; i++) {
+        if (track_id == 0u || track_id >= 4u) m->steps[i].active = 0u;
+        if (track_id == 1u || track_id >= 4u) m->drum_steps[i] = 0u;
+        if (track_id == 2u || track_id >= 4u) { m->bass_steps[i].flags = 0u; m->bass_steps[i].note = 0; }
+        if (track_id == 3u || track_id >= 4u) { m->lead_steps[i].flags = 0u; m->lead_steps[i].note = 0; }
+    }
+}
+
+static void step_lfo(skr_lfo_t *l, uint32_t n_frames, uint32_t *rng)
+{
+    uint32_t r2 = ((uint32_t)l->rate * (uint32_t)l->rate) >> 6;
+    uint32_t inc_per_frame = 4868u + r2 * 119u;
+    uint32_t prev = l->phase;
+    uint32_t ph = prev + inc_per_frame * n_frames;
+    uint32_t top = ph >> 24;
+    l->phase = ph;
+
+    if (ph < prev) {
+        l->sh_val = (int32_t)(mod_rng(rng) & 0xFFFFu) - 32768;
+    }
+
+    switch (l->wave) {
+    case LFO_WAVE_SINE:
+        l->out_q15 = SKR_SINE_Q15[top & 255u];
+        break;
+    case LFO_WAVE_TRI: {
+        int32_t t = (int32_t)(ph >> 16);
+        l->out_q15 = t < 32768 ? (t * 2 - 32767) : (98302 - t * 2);
+        break;
+    }
+    case LFO_WAVE_SAW:
+        l->out_q15 = (int32_t)(ph >> 16) - 32768;
+        break;
+    case LFO_WAVE_SQR:
+        l->out_q15 = (ph < 0x80000000u) ? 32767 : -32767;
+        break;
+    default:
+        l->out_q15 = l->sh_val;
+        break;
+    }
+}
+
+static void step_env(skr_env_t *env, uint32_t has_gate, uint32_t n_frames)
+{
+    uint32_t sus_q15 = ((uint32_t)env->sustain << 15) / 1023u;
+    if (env->mode == ENV_MODE_DRONE) {
+        env->level_q15 = 32767u;
+        env->stage = ENV_STAGE_SUS;
+        return;
+    }
+    if (env->mode == ENV_MODE_GATE) {
+        if (has_gate && !env->gate_held) {
+            env->gate_held = 1u;
+            env->stage = ENV_STAGE_ATK;
+        } else if (!has_gate && (env->gate_held || (env->stage != ENV_STAGE_IDLE && env->stage != ENV_STAGE_REL))) {
+            env->gate_held = 0u;
+            env->stage = ENV_STAGE_REL;
+        }
+    }
+
+    switch (env->stage) {
+    case ENV_STAGE_ATK: {
+        uint32_t st = env_rate_step(env->attack, n_frames);
+        env->level_q15 += st;
+        if (env->level_q15 >= 32767u) {
+            env->level_q15 = 32767u;
+            env->stage = ENV_STAGE_DEC;
+        }
+        break;
+    }
+    case ENV_STAGE_DEC: {
+        uint32_t st = env_rate_step(env->decay, n_frames);
+        if (env->level_q15 > sus_q15 + st) {
+            env->level_q15 -= st;
+        } else {
+            env->level_q15 = sus_q15;
+            env->stage = (env->mode == ENV_MODE_TRIG) ? ENV_STAGE_REL : ENV_STAGE_SUS;
+        }
+        break;
+    }
+    case ENV_STAGE_SUS:
+        env->level_q15 = sus_q15;
+        break;
+    case ENV_STAGE_REL: {
+        uint32_t st = env_rate_step(env->release, n_frames);
+        if (env->level_q15 > st) {
+            env->level_q15 -= st;
+        } else {
+            env->level_q15 = 0u;
+            env->stage = ENV_STAGE_IDLE;
+        }
+        break;
+    }
+    default:
+        env->level_q15 = 0u;
+        break;
+    }
+}
+
+static void step_arp(skr_mod_t *m)
+{
+    int8_t notes[27];
+    uint32_t count = 0u, k;
+    skr_arp_t *a = &m->arp;
+
+    for (k = 0u; k < 27u; k++) {
+        if ((m->held_mask >> k) & 1u) {
+            notes[count++] = (int8_t)((int32_t)k - 12);
+        }
+    }
+    if (!count || a->mode == ARP_OFF) {
+        a->out_st = 0;
+        return;
+    }
+
+    switch (a->mode) {
+    case ARP_UP:
+        a->cur_pos++;
+        if (a->cur_pos >= count) {
+            a->cur_pos = 0u;
+            a->cur_oct = (uint8_t)((a->cur_oct + 1u) % (a->octaves ? a->octaves : 1u));
+        }
+        break;
+    case ARP_DOWN:
+        if (a->cur_pos == 0u) {
+            a->cur_pos = (uint8_t)(count - 1u);
+            a->cur_oct = (uint8_t)((a->cur_oct + 1u) % (a->octaves ? a->octaves : 1u));
+        } else {
+            a->cur_pos--;
+        }
+        break;
+    case ARP_UPDOWN:
+        if (count == 1u) {
+            a->cur_pos = 0u;
+            a->cur_oct = (uint8_t)((a->cur_oct + 1u) % (a->octaves ? a->octaves : 1u));
+        } else {
+            int32_t nxt = (int32_t)a->cur_pos + a->dir;
+            if (nxt >= (int32_t)count) { a->dir = -1; nxt = (int32_t)count - 2; }
+            else if (nxt < 0) { a->dir = 1; nxt = 1; a->cur_oct = (uint8_t)((a->cur_oct + 1u) % (a->octaves ? a->octaves : 1u)); }
+            a->cur_pos = (uint8_t)nxt;
+        }
+        break;
+    default: /* RANDOM / CHAOS */
+        a->cur_pos = (uint8_t)(mod_rng(&m->rng) % count);
+        a->cur_oct = (uint8_t)(mod_rng(&m->rng) % (a->octaves ? a->octaves : 1u));
+        break;
+    }
+
+    if (a->cur_pos >= count) a->cur_pos = 0u;
+    a->out_st = (int8_t)(notes[a->cur_pos] + (int8_t)(a->cur_oct * 12u));
+    if (m->env.mode == ENV_MODE_TRIG) {
+        skr_mod_trigger_env(m);
+    }
+}
+
+void skr_mod_tick(skr_mod_t *m, skr_engine_t *e, skr_fx_t *fx,
+                  skr_drums_t *drums, skr_synth_t *syn, uint32_t n_frames)
+{
+    uint32_t i;
+    uint32_t bpm = m->bpm < 40u ? 40u : (m->bpm > 240u ? 240u : m->bpm);
+    uint32_t base_16 = (44100u * 15u) / bpm;
+    uint32_t sw = m->swing > 50u ? 50u : m->swing;
+    uint32_t sw_ofs = (base_16 * sw) / 150u;
+    uint32_t step_16_smp = ((m->seq_step & 1u) == 0u) ? (base_16 + sw_ofs) : (base_16 - sw_ofs);
+    uint32_t arp_div_smp = (44100u * 60u) / bpm;
+    uint32_t safe_len = m->pat_len;
+    uint32_t new_keys = m->held_mask & ~m->prev_held_mask;
+    uint32_t has_gate = (m->held_mask != 0u) ? 1u : 0u;
+    int32_t mod_pitch = 0, mod_cut = 0, mod_del = 0, mod_flow = 0, mod_tilt = 0, mod_drv = 0;
+    int32_t mod_bass_cut = 0, mod_lead_cut = 0, arp_chaos_flow = 0;
+
+    if (safe_len < 16u || safe_len > SKR_SEQ_STEPS) safe_len = 32u;
+    if (step_16_smp < 256u) step_16_smp = 256u;
+
+    if (m->arp.div_idx == 1u) arp_div_smp >>= 1;
+    else if (m->arp.div_idx == 2u) arp_div_smp >>= 2;
+    else if (m->arp.div_idx >= 3u) arp_div_smp >>= 3;
+
+    /* Key edge triggers for TRIG mode and transpose */
+    if (new_keys) {
+        if (m->env.mode == ENV_MODE_TRIG) skr_mod_trigger_env(m);
+        if (m->arp.mode == ARP_OFF) {
+            uint32_t k;
+            for (k = 0u; k < 27u; k++) {
+                if ((new_keys >> k) & 1u) {
+                    e->patch.transpose_st = (int8_t)((int32_t)k - 12);
+                    break;
+                }
+            }
+        }
+    }
+    m->prev_held_mask = m->held_mask;
+
+    /* Chaos Drift: slow organic parameter walk every ~0.5s */
+    if (m->chaos_drift > 0u) {
+        m->drift_acc += n_frames;
+        if (m->drift_acc >= 22050u) {
+            uint32_t r = mod_rng(&m->rng);
+            uint32_t fn = r & 7u;
+            uint32_t vc = (r >> 3) & 3u;
+            int32_t span = 4 + (int32_t)(m->chaos_drift >> 5);
+            int32_t delta = (int32_t)((r >> 8) % (uint32_t)(span * 2 + 1)) - span;
+            int32_t nv = (int32_t)e->patch.bars[fn][vc] + delta;
+            if (nv < 0) nv = 0; else if (nv > 1023) nv = 1023;
+            e->patch.bars[fn][vc] = (uint16_t)nv;
+            m->drift_acc = 0u;
+        }
+    }
+
+    /* Arp clock */
+    if (m->arp.mode != ARP_OFF && m->held_mask != 0u) {
+        m->arp_acc += n_frames;
+        if (m->arp_acc >= arp_div_smp) {
+            m->arp_acc -= arp_div_smp;
+            step_arp(m);
+        }
+        if (m->arp.mode == ARP_CHAOS) {
+            arp_chaos_flow = (int32_t)(mod_rng(&m->rng) & 255u) - 64;
+        }
+    } else {
+        m->arp_acc = 0u;
+        m->arp.out_st = 0;
+    }
+
+    /* Live Drum 1/32 Fill Roll & Lane Ratchet (work live even when sequencer stopped) */
+    if (drums && !(m->track_mute_mask & 2u)) {
+        uint32_t fdiv = base_16 >> 1;
+        if (fdiv < 128u) fdiv = 128u;
+        if (m->fill_active || (drums->live_fx_mask & DRM_FX_FILL)) {
+            m->fill_acc += n_frames;
+            if (m->fill_acc >= fdiv) {
+                m->fill_acc -= fdiv;
+                skr_drums_trigger(drums, (uint8_t)(DRM_BIT_SD | DRM_BIT_CH | DRM_BIT_PC), 1u);
+            }
+        } else {
+            m->fill_acc = 0u;
+        }
+        if (drums->live_fx_mask & DRM_FX_RATCHET) {
+            drums->ratchet_acc += n_frames;
+            if (drums->ratchet_acc >= fdiv) {
+                drums->ratchet_acc -= fdiv;
+                skr_drums_trigger(drums, (uint8_t)(1u << (drums->ratchet_lane % DRM_NUM_VOICES)), 1u);
+            }
+        } else {
+            drums->ratchet_acc = 0u;
+        }
+    } else {
+        m->fill_acc = 0u;
+        if (drums) drums->ratchet_acc = 0u;
+    }
+
+    /* 64-Step 4-Track Sequencer clock (Internal or External MIDI Clock Lock) */
+    if (m->seq_playing) {
+        uint8_t step_adv = 0u;
+        if (m->ext_clk_active) {
+            if (m->ext_step_pulse) {
+                m->ext_step_pulse = 0u;
+                step_adv = 1u;
+            }
+        } else {
+            m->step_acc += n_frames;
+            if (m->step_acc >= step_16_smp) {
+                m->step_acc -= step_16_smp;
+                if (m->step_acc >= step_16_smp) m->step_acc = 0u;
+                step_adv = 1u;
+            }
+        }
+
+        if (step_adv) {
+            m->seq_step = (uint8_t)((m->seq_step + 1u) % safe_len);
+            uint8_t pass = (m->step_prob >= 100u) || ((mod_rng(&m->rng) % 100u) < m->step_prob);
+            if (pass) {
+                uint8_t dm = m->drum_steps[m->seq_step];
+                const skr_bass_step_t *bs = &m->bass_steps[m->seq_step];
+                const skr_lead_step_t *ls = &m->lead_steps[m->seq_step];
+                if (m->seq_enabled && !(m->track_mute_mask & 1u) && m->steps[m->seq_step].active && m->env.mode == ENV_MODE_TRIG) {
+                    skr_mod_trigger_env(m);
+                }
+                if (drums && !(m->track_mute_mask & 2u) && (dm & 0x3Fu)) {
+                    uint8_t dacc = (uint8_t)(((dm >> 6) & 1u) | ((drums->live_fx_mask & DRM_FX_SLAM) ? 1u : 0u));
+                    skr_drums_trigger(drums, (uint8_t)(dm & 0x3Fu), dacc);
+                }
+                if (syn && !(m->track_mute_mask & 4u) && (bs->flags & STEP_BASS_ACT)) {
+                    int32_t bnote = 41 + (int32_t)e->patch.transpose_st +
+                                    (int32_t)skr_quantize_st(bs->note, m->scale_id);
+                    if (bnote < 24) bnote = 24; else if (bnote > 84) bnote = 84;
+                    skr_synth_trig_bass(syn, (uint8_t)bnote,
+                                        (uint8_t)((bs->flags & STEP_BASS_ACC) ? 1u : 0u),
+                                        (uint8_t)((bs->flags & STEP_BASS_SLIDE) ? 1u : 0u));
+                }
+                if (syn && !(m->track_mute_mask & 8u) && (ls->flags & STEP_LEAD_ACT)) {
+                    int32_t lnote = 65 + (int32_t)e->patch.transpose_st +
+                                    (int32_t)skr_quantize_st(ls->note, m->scale_id);
+                    if (lnote < 36) lnote = 36; else if (lnote > 100) lnote = 100;
+                    skr_synth_trig_lead(syn, (uint8_t)lnote,
+                                        (uint8_t)((ls->flags & STEP_LEAD_CHORD) ? 1u : 0u), m->scale_id);
+                }
+            }
+        }
+        if (m->seq_enabled) {
+            const skr_seq_step_t *st = &m->steps[m->seq_step];
+            int32_t raw_tr = (int32_t)m->arp.out_st + (st->active ? (int32_t)st->note_offset : 0);
+            has_gate |= st->active ? 1u : 0u;
+            e->mod_transpose = skr_quantize_st(raw_tr, m->scale_id);
+            if (st->active && st->flow_lock >= 0) {
+                mod_flow += st->flow_lock - (int32_t)e->patch.flow;
+            }
+            if (st->active && st->accent) {
+                mod_flow += 180;
+            }
+            if (m->manual_live_fx == FX_LIVE_OFF && st->active && st->stutter_lock > 0u) {
+                fx->live_mode = st->stutter_lock;
+            } else {
+                fx->live_mode = m->manual_live_fx;
+            }
+        } else {
+            e->mod_transpose = skr_quantize_st(m->arp.out_st, m->scale_id);
+            fx->live_mode = m->manual_live_fx;
+        }
+    } else {
+        e->mod_transpose = skr_quantize_st(m->arp.out_st, m->scale_id);
+        fx->live_mode = m->manual_live_fx;
+    }
+
+    /* LFOs */
+    for (i = 0; i < SKR_NUM_LFOS; i++) {
+        int32_t val;
+        step_lfo(&m->lfo[i], n_frames, &m->rng);
+        val = (m->lfo[i].out_q15 * (int32_t)m->lfo[i].depth) >> 15;
+        switch (m->lfo[i].dst) {
+        case MOD_DST_FLOW:     mod_flow     += val; break;
+        case MOD_DST_PITCH:    mod_pitch    += val; break;
+        case MOD_DST_CUTOFF:   mod_cut      += val; break;
+        case MOD_DST_DELAY:    mod_del      += val; break;
+        case MOD_DST_TILT:     mod_tilt     += val; break;
+        case MOD_DST_DRIVE:    mod_drv      += val; break;
+        case MOD_DST_BASS_CUT: mod_bass_cut += val; break;
+        case MOD_DST_LEAD_CUT: mod_lead_cut += val; break;
+        default: break;
+        }
+    }
+
+    /* ADSR Envelope */
+    step_env(&m->env, has_gate, n_frames);
+    mod_flow += ((int32_t)m->env.level_q15 * (int32_t)m->env.env_to_flow) >> 15;
+    if (m->flow_surge) mod_flow += 512;
+    mod_flow += arp_chaos_flow;
+
+    e->mod_pitch   = (int16_t)mod_pitch;
+    e->mod_cutoff  = (int16_t)mod_cut;
+    e->mod_delay   = (int16_t)mod_del;
+    e->mod_flow    = (int16_t)mod_flow;
+    e->mod_amp_q15 = (uint16_t)m->env.level_q15;
+
+    fx->mod_tilt   = (int16_t)mod_tilt;
+    fx->mod_drive  = (int16_t)mod_drv;
+
+    if (syn) {
+        syn->mod_bass_cut = (int16_t)mod_bass_cut;
+        syn->mod_lead_cut = (int16_t)mod_lead_cut;
+    }
+}

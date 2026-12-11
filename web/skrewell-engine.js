@@ -1,0 +1,1575 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Exact JS mirror of src/skrewell_dsp.c + src/skrewell_fx.c + src/skrewell_mod.c ("GoM Edition")
+import {
+  SKR_TAN_Q14, SKR_TANH_Q15, SKR_EXP2_FRAC_Q15, SKR_PITCH_INC,
+  SKR_DEL_SMP_Q8, SKR_QRT_Q15, SKR_ONEPOLE_Q15, SKR_SINE_Q15, SKR_PULSE_Q14,
+} from './skrewell-tables.js';
+
+export const SKR_NV = 4;
+export const SKR_NLEV = SKR_NV * 2;
+export const SKR_DELAY_LEN = 8192;
+export const SKR_DELAY_MASK = SKR_DELAY_LEN - 1;
+export const SKR_CTRL_N = 32;
+export const SKR_NUM_BARS = 8;
+export const SKR_SCOPE_PTS = 32;
+
+export const SKR_FX_STUT_LEN = 16384;
+export const SKR_FX_STUT_MASK = SKR_FX_STUT_LEN - 1;
+export const SKR_FX_DEL_LEN = 16384;
+export const SKR_FX_DEL_MASK = SKR_FX_DEL_LEN - 1;
+export const SKR_FX_REV_LEN = 10240;
+export const SKR_FX_CHORUS_LEN = 512;
+export const SKR_FX_CHORUS_MASK = SKR_FX_CHORUS_LEN - 1;
+export const SKR_SPEC_BANDS = 12;
+
+export const TOPO_LOOP = 0;
+export const TOPO_PRE = 1;
+export const TOPO_BARE = 2;
+export const TOPO_FOLD = 3;
+
+export const FX_LIVE_OFF = 0;
+export const FX_LIVE_STUT_4 = 1;
+export const FX_LIVE_STUT_8 = 2;
+export const FX_LIVE_STUT_16 = 3;
+export const FX_LIVE_STUT_32 = 4;
+export const FX_LIVE_FREEZE = 5;
+export const FX_LIVE_REVERSE = 6;
+export const FX_LIVE_TAPE_STOP = 7;
+
+export const PERF_LP_DIVE = 1 << 0;
+export const PERF_HP_DROP = 1 << 1;
+export const PERF_CRUSH_BLAST = 1 << 2;
+export const PERF_ECHO_THROW = 1 << 3;
+
+export const BAR_NAMES = ['PITCH', 'FM', 'AMP', 'AM', 'CUT/HP', 'TYP/LP', 'TIME', 'FBK'];
+export const LFO_WAVES = ['SINE', 'TRI', 'SAW', 'SQR', 'CHAOS'];
+export const MOD_DSTS = ['OFF', 'FLOW', 'PITCH', 'CUTOFF', 'DELAY', 'TILT', 'DRIVE', 'BASS CUT', 'LEAD CUT'];
+export const ENV_MODES = ['DRONE', 'GATE', 'TRIG'];
+export const ARP_MODES = ['OFF', 'UP', 'DOWN', 'UP/DN', 'RAND', 'CHAOS'];
+export const SCALE_NAMES = ['CHROM', 'MINOR', 'DORIAN', 'PHRYG', 'PENT', 'WHOLE', '5THS'];
+export const GATE_NAMES = ['OFF', '1/8', '1/16', '1/32', 'EUCLID', 'CHAOS'];
+export const DSYNC_NAMES = ['FREE', '1/16', '1/8', '3/16', '1/4'];
+
+export const SKR_SEQ_STEPS = 64;
+export const DRM_BIT_BD = 1;
+export const DRM_BIT_SD = 2;
+export const DRM_BIT_CH = 4;
+export const DRM_BIT_OH = 8;
+export const DRM_BIT_CP = 16;
+export const DRM_BIT_PC = 32;
+export const DRM_BIT_ACC = 64;
+export const DRUM_KITS = ['TECHNO', '808 SUB', 'INDUS', 'GLITCH', '909 CLUB', 'ACID DUB'];
+export const DRUM_LANES = ['BD', 'SD', 'CH', 'OH', 'CP', 'PC'];
+
+export const DRM_FX_FILL = 1 << 0;
+export const DRM_FX_RATCHET = 1 << 1;
+export const DRM_FX_CRUSH = 1 << 2;
+export const DRM_FX_NOKICK = 1 << 3;
+export const DRM_FX_SLAM = 1 << 4;
+
+export const SYN_FX_OPEN = 1 << 0;
+export const SYN_FX_SCREAM = 1 << 1;
+export const SYN_FX_OCT = 1 << 2;
+export const SYN_FX_DRIVE = 1 << 3;
+export const SYN_FX_ECHO = 1 << 4;
+
+export const STEP_BASS_ACT = 1;
+export const STEP_BASS_SLIDE = 2;
+export const STEP_BASS_ACC = 4;
+export const STEP_LEAD_ACT = 1;
+export const STEP_LEAD_CHORD = 2;
+export const BASS_WAVES = ['SUB', 'SAW', 'SQR', 'FM-ACD', 'REESE'];
+export const LEAD_WAVES = ['DETUNE', 'FM-BEL', 'MIN-CH', '5TH-PD', 'PLUCK'];
+
+const DRM_KITS_SPEC = [
+  { bdInc: 5064748, bdSw: 32000000, sdInc: 18018815, pcCar: 14608900, pcMod: 35061360, bdDec: 32640, sdDec: 32510, chDec: 32000, ohDec: 32690, cpDec: 32520, pcDec: 32540 },
+  { bdInc: 4285556, bdSw: 22000000, sdInc: 16557800, pcCar: 11687120, pcMod: 22205528, bdDec: 32710, sdDec: 32560, chDec: 32120, ohDec: 32715, cpDec: 32550, pcDec: 32610 },
+  { bdInc: 6038738, bdSw: 44000000, sdInc: 23374140, pcCar: 19478533, pcMod: 52592040, bdDec: 32600, sdDec: 32460, chDec: 31900, ohDec: 32660, cpDec: 32490, pcDec: 32480 },
+  { bdInc: 4675152, bdSw: 62000000, sdInc: 27270000, pcCar: 29217800, pcMod: 81809840, bdDec: 32480, sdDec: 32340, chDec: 31680, ohDec: 32590, cpDec: 32410, pcDec: 32360 },
+  { bdInc: 5649142, bdSw: 40000000, sdInc: 20453800, pcCar: 16557800, pcMod: 42100000, bdDec: 32665, sdDec: 32535, chDec: 32080, ohDec: 32700, cpDec: 32540, pcDec: 32580 },
+  { bdInc: 4480354, bdSw: 28000000, sdInc: 15583800, pcCar: 12661100, pcMod: 29800000, bdDec: 32700, sdDec: 32550, chDec: 31980, ohDec: 32722, cpDec: 32580, pcDec: 32630 },
+];
+const SYN_INC_C9 = [
+  815363807, 863847862, 915214929, 969636441,
+  1027294024, 1088380105, 1153098554, 1221665363,
+  1294309365, 1371273005, 1452813141, 1539201906,
+];
+function synNoteInc(note) {
+  const n = clamp(note | 0, 24, 108), oct = Math.floor(n / 12);
+  return (SYN_INC_C9[n % 12] >>> (10 - oct)) >>> 0;
+}
+function synPolySawQ15(ph, inc) {
+  const p = ph >>> 0, i = inc >>> 0;
+  const naive = (p >>> 16) - 32768;
+  const d = (i >>> 8) || 1;
+  if (p < i) {
+    const t = Math.floor(p / d);
+    const corr = (t + t - ((t * t) >> 8) - 256) << 7;
+    return clamp(naive - corr, -32767, 32767);
+  }
+  const wrap = 4294967296 - p;
+  if (wrap < i) {
+    const t = Math.floor(wrap / d);
+    const corr = (t + t - ((t * t) >> 8) - 256) << 7;
+    return clamp(naive + corr, -32767, 32767);
+  }
+  return naive;
+}
+function synScaleStep(note, scaleId, deg) {
+  if (!scaleId || scaleId > 6) return note + (deg === 2 ? 3 : (deg === 4 ? 7 : deg));
+  if (scaleId === 6) return note + (deg === 2 ? 7 : (deg === 4 ? 12 : deg * 5));
+  const mask = SCALE_MASKS[scaleId];
+  let cur = note | 0, rem = deg;
+  while (rem > 0 && cur < 108) {
+    cur++;
+    const oct = Math.floor(cur / 12), semi = cur - oct * 12;
+    if ((mask >> semi) & 1) rem--;
+  }
+  return cur;
+}
+function drmSatQ15(x) {
+  const neg = x < 0, ax = neg ? -x : x;
+  if (ax <= 24576) return x | 0;
+  if (ax >= 49152) return neg ? -32767 : 32767;
+  const e = ax - 24576;
+  const y = Math.min(32767, 24576 + (e >> 1) - ((e * e) >> 17));
+  return neg ? -y : y;
+}
+
+const SCALE_MASKS = [0x0fff, 0x0ab5, 0x0ad5, 0x0ab3, 0x05a9, 0x0555, 0x0081];
+const EUCLID_GATE_MASK = 0x9249;
+const SPEC_COEF_Q15 = [210, 340, 540, 860, 1360, 2150, 3400, 5300, 8200, 12600, 19000, 28000];
+
+export const SKR_PRESETS = [
+  {
+    name: 'STAGNUM', topo: TOPO_LOOP, pitchM: 512, cutM: 540, delM: 680, flow: 220,
+    bars: [[360, 382, 405, 420], [260, 520, 780, 40], [820, 760, 790, 720], [510, 760, 40, 260], [210, 240, 190, 270], [680, 620, 740, 600], [860, 910, 820, 950], [940, 920, 960, 910]]
+  },
+  {
+    name: 'GRANDO', topo: TOPO_LOOP, pitchM: 560, cutM: 512, delM: 310, flow: 860,
+    bars: [[280, 540, 720, 910], [750, 120, 960, 410], [900, 820, 880, 760], [340, 880, 160, 620], [320, 450, 280, 520], [780, 650, 860, 700], [180, 290, 140, 360], [840, 780, 890, 810]]
+  },
+  {
+    name: 'UNUM', topo: TOPO_PRE, pitchM: 512, cutM: 560, delM: 480, flow: 640,
+    bars: [[210, 430, 640, 840], [340, 340, 340, 340], [880, 740, 820, 680], [340, 340, 340, 340], [420, 560, 680, 760], [240, 480, 640, 880], [420, 550, 630, 380], [890, 860, 920, 840]]
+  },
+  {
+    name: 'VITRUM', topo: TOPO_PRE, pitchM: 640, cutM: 740, delM: 390, flow: 520,
+    bars: [[580, 690, 760, 850], [512, 820, 200, 640], [720, 660, 740, 620], [820, 200, 640, 512], [720, 810, 770, 860], [880, 920, 800, 960], [260, 330, 220, 410], [760, 720, 800, 740]]
+  },
+  {
+    name: 'LIMUS', topo: TOPO_LOOP, pitchM: 360, cutM: 440, delM: 740, flow: 360,
+    bars: [[140, 185, 230, 270], [256, 512, 768, 128], [940, 880, 910, 840], [768, 256, 512, 40], [140, 180, 160, 210], [460, 520, 440, 550], [780, 850, 910, 720], [950, 930, 940, 900]]
+  },
+  {
+    name: 'CHORDA', topo: TOPO_BARE, pitchM: 512, cutM: 512, delM: 512, flow: 260,
+    bars: [[360, 445, 505, 595], [256, 512, 768, 100], [860, 720, 640, 560], [512, 768, 256, 880], [500, 500, 500, 500], [500, 500, 500, 500], [340, 410, 470, 530], [910, 890, 920, 880]]
+  },
+  {
+    name: 'AETHER', topo: TOPO_PRE, pitchM: 580, cutM: 620, delM: 610, flow: 310,
+    bars: [[420, 495, 565, 680], [340, 680, 20, 980], [780, 700, 740, 650], [680, 340, 980, 20], [520, 610, 580, 690], [320, 440, 380, 510], [720, 790, 850, 690], [930, 900, 950, 890]]
+  },
+  {
+    name: 'FERRUM', topo: TOPO_LOOP, pitchM: 540, cutM: 590, delM: 260, flow: 740,
+    bars: [[480, 615, 730, 890], [680, 320, 910, 120], [880, 840, 860, 790], [900, 100, 650, 380], [440, 530, 480, 620], [720, 790, 680, 840], [120, 165, 210, 145], [920, 880, 940, 870]]
+  },
+  {
+    name: 'FRACTURA', topo: TOPO_LOOP, pitchM: 450, cutM: 480, delM: 420, flow: 940,
+    bars: [[110, 760, 290, 940], [980, 40, 620, 310], [960, 310, 880, 450], [140, 920, 480, 770], [190, 580, 310, 740], [610, 840, 540, 910], [240, 680, 130, 890], [960, 780, 920, 690]]
+  },
+  {
+    name: 'NEBULA', topo: TOPO_BARE, pitchM: 480, cutM: 512, delM: 660, flow: 430,
+    bars: [[310, 385, 455, 530], [512, 820, 190, 640], [840, 780, 820, 760], [180, 440, 720, 960], [500, 500, 500, 500], [500, 500, 500, 500], [690, 740, 810, 870], [880, 910, 860, 920]]
+  },
+  {
+    name: 'VORTEX', topo: TOPO_LOOP, pitchM: 512, cutM: 520, delM: 500, flow: 780,
+    bars: [[330, 470, 610, 750], [341, 682, 1023, 0], [860, 860, 860, 860], [341, 682, 1023, 0], [290, 390, 490, 590], [660, 720, 780, 840], [380, 460, 540, 620], [910, 910, 910, 910]]
+  },
+  {
+    name: 'CRYSTAL', topo: TOPO_PRE, pitchM: 720, cutM: 780, delM: 320, flow: 480,
+    bars: [[640, 720, 810, 910], [80, 940, 380, 640], [790, 740, 820, 710], [640, 380, 940, 80], [640, 710, 790, 850], [490, 620, 750, 880], [160, 210, 270, 320], [880, 850, 910, 830]]
+  },
+  {
+    name: 'FOLDRA', topo: TOPO_FOLD, pitchM: 500, cutM: 560, delM: 460, flow: 540,
+    bars: [[320, 440, 560, 680], [420, 840, 180, 620], [860, 820, 780, 740], [210, 640, 480, 900], [310, 420, 380, 490], [610, 690, 580, 740], [320, 410, 360, 470], [900, 880, 920, 860]]
+  },
+  {
+    name: 'ABYSS', topo: TOPO_LOOP, pitchM: 310, cutM: 380, delM: 840, flow: 320,
+    bars: [[110, 145, 195, 240], [256, 512, 768, 128], [960, 900, 920, 860], [512, 256, 768, 128], [130, 160, 140, 190], [420, 480, 400, 510], [880, 940, 980, 840], [960, 940, 970, 920]]
+  },
+  {
+    name: 'SOLIS', topo: TOPO_PRE, pitchM: 540, cutM: 660, delM: 520, flow: 240,
+    bars: [[390, 460, 530, 600], [120, 380, 640, 900], [840, 790, 810, 760], [340, 680, 40, 512], [520, 590, 560, 630], [260, 340, 300, 420], [460, 530, 490, 580], [920, 900, 940, 880]]
+  },
+  {
+    name: 'KINETIC', topo: TOPO_LOOP, pitchM: 620, cutM: 640, delM: 180, flow: 890,
+    bars: [[440, 690, 310, 880], [920, 180, 740, 460], [910, 860, 890, 830], [680, 120, 840, 380], [380, 520, 440, 610], [790, 710, 860, 650], [90, 130, 110, 160], [860, 820, 890, 840]]
+  },
+  {
+    name: 'PLASMA', topo: TOPO_FOLD, pitchM: 560, cutM: 610, delM: 380, flow: 720,
+    bars: [[280, 510, 640, 790], [620, 240, 880, 410], [880, 840, 810, 770], [410, 820, 290, 680], [440, 560, 490, 640], [680, 760, 640, 810], [220, 310, 260, 380], [930, 900, 950, 890]]
+  },
+  {
+    name: 'MONOLITH', topo: TOPO_LOOP, pitchM: 400, cutM: 490, delM: 240, flow: 810,
+    bars: [[190, 260, 390, 520], [780, 340, 960, 160], [980, 940, 960, 910], [840, 420, 920, 210], [280, 360, 420, 510], [740, 810, 690, 860], [140, 180, 120, 210], [950, 930, 960, 920]]
+  },
+  {
+    name: 'SPECTRA', topo: TOPO_PRE, pitchM: 680, cutM: 710, delM: 290, flow: 410,
+    bars: [[520, 650, 740, 870], [320, 680, 940, 180], [780, 720, 760, 690], [640, 240, 860, 420], [610, 690, 740, 810], [420, 510, 460, 580], [190, 240, 290, 340], [890, 860, 910, 840]]
+  },
+  {
+    name: 'PULSAR', topo: TOPO_FOLD, pitchM: 480, cutM: 520, delM: 210, flow: 910,
+    bars: [[240, 480, 720, 960], [840, 420, 140, 680], [920, 870, 900, 840], [310, 760, 520, 940], [340, 480, 410, 580], [720, 800, 680, 850], [160, 220, 140, 280], [910, 880, 930, 860]]
+  },
+  {
+    name: 'VELVET', topo: TOPO_BARE, pitchM: 460, cutM: 512, delM: 580, flow: 190,
+    bars: [[300, 365, 435, 505], [180, 440, 700, 920], [820, 780, 800, 740], [240, 520, 780, 120], [500, 500, 500, 500], [500, 500, 500, 500], [480, 540, 600, 660], [890, 870, 900, 860]]
+  },
+  {
+    name: 'ACIDIC', topo: TOPO_LOOP, pitchM: 440, cutM: 620, delM: 340, flow: 670,
+    bars: [[220, 340, 460, 580], [512, 820, 240, 690], [900, 850, 880, 820], [340, 680, 180, 840], [480, 620, 540, 690], [680, 740, 620, 790], [260, 320, 380, 440], [940, 910, 950, 890]]
+  },
+  {
+    name: 'CYBERIA', topo: TOPO_FOLD, pitchM: 530, cutM: 600, delM: 430, flow: 760,
+    bars: [[370, 510, 660, 810], [740, 210, 920, 480], [890, 840, 870, 810], [480, 910, 220, 690], [390, 510, 450, 590], [660, 740, 620, 790], [290, 370, 330, 420], [930, 900, 940, 880]]
+  },
+  {
+    name: 'OMEGA', topo: TOPO_FOLD, pitchM: 410, cutM: 470, delM: 760, flow: 610,
+    bars: [[160, 310, 540, 820], [340, 680, 1020, 60], [940, 900, 920, 880], [680, 1020, 60, 340], [210, 320, 430, 540], [590, 680, 640, 740], [640, 760, 840, 920], [970, 950, 980, 940]]
+  },
+];
+
+const REV_COMB_LEN = [887, 997, 1117, 1231, 911, 1021, 1141, 1259];
+const REV_COMB_OFS = [0, 887, 1884, 3001, 4232, 5143, 6164, 7305];
+const REV_AP_LEN = [241, 347, 263, 367];
+const REV_AP_OFS = [8564, 8805, 9152, 9415];
+
+function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+function mulSr(a, b, shift) { return Math.floor((a * b) / (1 << shift)); }
+
+export function quantizeSt(st, scaleId) {
+  if (!scaleId || scaleId > 6) return st | 0;
+  const mask = SCALE_MASKS[scaleId];
+  const oct = st >= 0 ? Math.floor(st / 12) : -Math.floor(((-st) + 11) / 12);
+  const semi = st - oct * 12;
+  let best = 0, bestD = 99;
+  for (let d = 0; d < 12; d++) {
+    if ((mask >> d) & 1) {
+      const dist = Math.abs(d - semi);
+      if (dist < bestD) { bestD = dist; best = d; }
+    }
+  }
+  return oct * 12 + best;
+}
+
+function lut256(tbl, pos) {
+  const p = clamp(pos | 0, 0, 1023);
+  const q8 = (p * 255) >> 2, idx = q8 >> 8, frac = q8 & 255;
+  const a = tbl[idx], b = tbl[idx + 1];
+  return a + Math.floor(((b - a) * frac) / 256);
+}
+
+function shapeBar(v, pos) {
+  v = clamp(v | 0, 0, 1023); pos = clamp(pos | 0, 0, 1023);
+  if (v === 0) return 0; if (v >= 1023) return 1023;
+  const vQ15 = ((v << 15) / 1023) | 0;
+  let outQ15;
+  if (pos <= 512) {
+    const v2 = mulSr(vQ15, vQ15, 15), v4 = mulSr(v2, v2, 15);
+    outQ15 = v4 + mulSr(vQ15 - v4, pos, 9);
+  } else {
+    const p2 = pos - 512, q8 = (vQ15 * 256) >> 15, qidx = q8 > 255 ? 255 : q8, qsub = vQ15 - (qidx << 7);
+    const vqQ15 = SKR_QRT_Q15[qidx] + (((SKR_QRT_Q15[qidx + 1] - SKR_QRT_Q15[qidx]) * qsub) >> 7);
+    outQ15 = vQ15 + (((vqQ15 - vQ15) * p2) >> 9);
+  }
+  return ((outQ15 * 1023) >> 15) | 0;
+}
+
+function skrExp2Q15(xQ12) {
+  xQ12 = clamp(xQ12 | 0, -24576, 24576);
+  const ipart = xQ12 >= 0 ? (xQ12 >> 12) : -(((-xQ12) + 4095) >> 12);
+  const fQ12 = xQ12 - ipart * 4096, idx = fQ12 >> 4, sub = fQ12 & 15;
+  const fracQ15 = SKR_EXP2_FRAC_Q15[idx] + (((SKR_EXP2_FRAC_Q15[idx + 1] - SKR_EXP2_FRAC_Q15[idx]) * sub) >> 4);
+  if (ipart >= 0) return fracQ15 * (1 << ipart);
+  return Math.floor(fracQ15 / (1 << -ipart));
+}
+
+function skrTanhQ15(xQ14) {
+  const neg = xQ14 < 0, ax = neg ? -xQ14 : xQ14;
+  if (ax >= 65536) return neg ? -32767 : 32767;
+  const idx = ax >> 8, frac = ax & 255;
+  const y = SKR_TANH_Q15[idx] + (((SKR_TANH_Q15[idx + 1] - SKR_TANH_Q15[idx]) * frac) >> 8);
+  return neg ? -y : y;
+}
+function skrTanhQ14(xQ14) { return skrTanhQ15(xQ14) >> 1; }
+
+function skrFoldQ14(x) {
+  let v = x + (x >> 1);
+  for (let pass = 0; pass < 4; pass++) {
+    if (v > 16384) v = 32768 - v;
+    else if (v < -16384) v = -32768 - v;
+    else break;
+  }
+  return clamp(v, -16384, 16384);
+}
+
+function fastSatQ14(x) {
+  const neg = x < 0, ax = neg ? -x : x;
+  if (ax <= 12288) return x | 0;
+  if (ax >= 20480) return neg ? -16384 : 16384;
+  const e = ax - 12288;
+  const y = 12288 + e - ((e * e) >> 14);
+  return neg ? -y : y;
+}
+
+export class SkrewellEngine {
+  constructor(seed = 0x534b5257) {
+    this.rng = seed >>> 0;
+    this.patch = {
+      bars: Array.from({ length: SKR_NUM_BARS }, () => new Uint16Array(SKR_NV)),
+      macroPitch: 512, macroCutoff: 512, macroDelay: 512, flow: 220,
+      topology: TOPO_LOOP, transposeSt: 0, masterQ15: 24576,
+    };
+    this.modPitch = 0; this.modCutoff = 0; this.modDelay = 0; this.modFlow = 0;
+    this.modTranspose = 0; this.modAmpQ15 = 32767;
+    this.voiceMuteMask = 0;
+    this.stereoWidth = 640;
+    this.combFreeze = false;
+
+    this.morphActive = false; this.morphSpeed = 240;
+    this.morphTarget = Array.from({ length: SKR_NUM_BARS }, () => new Uint16Array(SKR_NV));
+    this.morphQ16 = Array.from({ length: SKR_NUM_BARS }, () => new Uint32Array(SKR_NV));
+
+    this.baseInc = new Uint32Array(SKR_NV); this.delSmpQ8 = new Uint32Array(SKR_NV);
+    this.ampQ14 = new Int32Array(SKR_NV); this.fbkQ14 = new Int32Array(SKR_NV);
+    this.typQ12 = new Int32Array(SKR_NV); this.fmPosQ12 = new Int32Array(SKR_NV);
+    this.amPosQ12 = new Int32Array(SKR_NV); this.cutGQ14 = new Uint16Array(SKR_NV);
+    this.lpGQ14 = new Uint16Array(SKR_NV);
+    this.cutC = Array.from({ length: SKR_NV }, () => ({ a1: 0, a2: 0, a3: 0, kQ14: 16384 }));
+    this.lpC = Array.from({ length: SKR_NV }, () => ({ a1: 0, a2: 0, a3: 0, kQ14: 16384 }));
+
+    this.fmLogQ12 = 0; this.amDepthQ12 = 0; this.filtKQ14 = 16384; this.nrmFloorQ14 = 16384;
+    this.relCoefQ15 = 32700; this.smCoefQ15 = 128;
+
+    this.phase = new Uint32Array(SKR_NLEV);
+    this.y = new Int32Array(SKR_NLEV); this.yPrev = new Int32Array(SKR_NLEV);
+    this.svfA = Array.from({ length: SKR_NLEV }, () => ({ ic1: 0, ic2: 0, lp: 0, bp: 0, hp: 0 }));
+    this.svfB = Array.from({ length: SKR_NLEV }, () => ({ ic1: 0, ic2: 0, lp: 0, bp: 0, hp: 0 }));
+    this.normEnv = new Int32Array(SKR_NLEV); this.normSm = new Int32Array(SKR_NLEV);
+    this.normInvQ15 = new Int32Array(SKR_NLEV);
+    this.delW = new Uint16Array(SKR_NLEV);
+    this.delayBuf = Array.from({ length: SKR_NLEV }, () => new Int16Array(SKR_DELAY_LEN));
+    this.dcxL = 0; this.dcyL = 0; this.dcxR = 0; this.dcyR = 0;
+
+    this.scopeLpX = new Int32Array(SKR_NV);
+    this.scopeLpY = new Int32Array(SKR_NV);
+    this.scopeX = new Int16Array(SKR_NV); this.scopeY = new Int16Array(SKR_NV);
+    this.scopeRingX = Array.from({ length: SKR_SCOPE_PTS }, () => new Int16Array(SKR_NV));
+    this.scopeRingY = Array.from({ length: SKR_SCOPE_PTS }, () => new Int16Array(SKR_NV));
+    this.scopeIdx = 0; this.voiceLvl = new Uint16Array(SKR_NV); this.ctrlRem = 0;
+
+    this.fx = {
+      drive: 0, fold: 0, crush: 0, shimmer: 0, modDrive: 0,
+      tilt: 512, tiltRes: 280, modTilt: 0,
+      chorusRate: 260, chorusDepth: 480, chorusMix: 0, chorusFbk: 0,
+      gateMode: 0, autopan: 0,
+      liveMode: FX_LIVE_OFF, livePrevMode: FX_LIVE_OFF, perfFlags: 0,
+      delaySync: 0, delayTime: 360, delayFbk: 380, delayDamp: 450, delayMix: 0,
+      revSize: 680, revDamp: 420, revMix: 0,
+      masterGlue: 320, fxRng: 0x7713beef,
+      crushCnt: 0, crushHoldL: 0, crushHoldR: 0,
+      shimHpL: 0, shimHpR: 0, shimPrevL: 0, shimPrevR: 0,
+      tiltIc1L: 0, tiltIc2L: 0, tiltIc1R: 0, tiltIc2R: 0,
+      chorusW: 0, chorusPh: 0, gateAcc: 0, gateStep: 0, gateEnvQ15: 32767, panPh: 0,
+      stutW: 0, stutFreezeAnchor: 0, stutPlayPos: 0, stutSliceLen: 5512,
+      tapePosQ16: 0, tapeSpdQ16: 65536,
+      delW: 0, delCurLQ8: 5000 << 8, delCurRQ8: 3750 << 8, delLpL: 0, delLpR: 0,
+      revCombPos: new Uint16Array(8), revCombLp: new Int32Array(8), revApPos: new Uint16Array(4),
+      stutBuf: [new Int16Array(SKR_FX_STUT_LEN), new Int16Array(SKR_FX_STUT_LEN)],
+      delBuf: [new Int16Array(SKR_FX_DEL_LEN), new Int16Array(SKR_FX_DEL_LEN)],
+      revBuf: new Int16Array(SKR_FX_REV_LEN),
+      chorusBuf: [new Int16Array(SKR_FX_CHORUS_LEN), new Int16Array(SKR_FX_CHORUS_LEN)],
+      specLp: new Int32Array(SKR_SPEC_BANDS), specBand: new Uint16Array(SKR_SPEC_BANDS),
+      updateSpec: null,
+    };
+    this.fx.updateSpec = (waveL, waveR) => {
+      const fx = this.fx;
+      const len = Math.min(waveL.length, waveR.length);
+      for (let n = 0; n < len; n++) {
+        const xM = (waveL[n] + waveR[n]) >> 1;
+        for (let b = 0; b < SKR_SPEC_BANDS; b++) {
+          const diff = clamp(xM - fx.specLp[b], -65534, 65534);
+          fx.specLp[b] += mulSr(diff, SPEC_COEF_Q15[b], 15);
+          const bs = b === 0 ? fx.specLp[0] : (b === SKR_SPEC_BANDS - 1 ? xM - fx.specLp[b - 1] : fx.specLp[b] - fx.specLp[b - 1]);
+          let mag = bs < 0 ? -bs : bs; if (b > 0) mag <<= 1;
+          const tgt = mag > 32767 ? 32767 : mag;
+          fx.specBand[b] = tgt > fx.specBand[b] ? tgt : ((fx.specBand[b] * 31) >> 5);
+        }
+      }
+    };
+
+    const patSk = [0, 0, 7, 0, 3, 0, 12, -5, 0, 5, 7, 10, 0, -2, 3, 7];
+    const patBass = [0, 0, 12, 0, 3, 0, 7, 5, 0, 0, 10, 7, -2, 0, 3, 5];
+    const bAct = [1, 0, 1, 1, 1, 0, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1];
+
+    this.skrwMixLvl = 720;
+    this.drums = {
+      kitId: 0, muteMask: 0, toFx: 1,
+      liveFxMask: 0, ratchetLane: 0, crushCnt: 0, ratchetAcc: 0,
+      bdPunch: 560, bdDecay: 520, sdSnap: 580, hatTone: 540,
+      bdLvl: 940, sdLvl: 900, hatLvl: 820, percLvl: 880,
+      drive: 220, sidechain: 0, masterLvl: 880,
+      rng: 0xb00b5723, bdPh: 0, bdSweepQ15: 0, bdEnv: 0, bdClick: 0,
+      sdPh: 0, sdSweepQ15: 0, sdEnv: 0, sdNEnv: 0, sdHpPrev: 0, sdHpY: 0,
+      hatP1: 0, hatP2: 0, hatP3: 0, chEnv: 0, ohEnv: 0, hatHpPrev: 0, hatHpY: 0,
+      cpTick: 0, cpEnv: 0, cpBpLp: 0, cpHpPrev: 0, cpBpHp: 0,
+      pcPh: 0, pcModPh: 0, pcEnv: 0,
+      hpPrevL: 0, hpPrevR: 0, hpYL: 0, hpYR: 0, crushHoldL: 0, crushHoldR: 0,
+    };
+    this.synth = {
+      bassWave: 1, bassCut: 420, bassRes: 540, bassDec: 480, bassSub: 240, bassLvl: 840, modBassCut: 0, toFx: 1, liveFxMask: 0,
+      leadWave: 2, leadCut: 620, leadRes: 280, leadDet: 340, leadRel: 520, leadLvl: 780, modLeadCut: 0,
+      bassPh: 0, bassPh2: 0, bassModPh: 0, bassInc: synNoteInc(41), bassTgtInc: synNoteInc(41),
+      bassEnv: 0, bassFEnv: 0, bassIc1: 0, bassIc2: 0,
+      leadPh: [0, 0, 0], leadInc: [synNoteInc(65), synNoteInc(68), synNoteInc(72)],
+      leadModPh: 0, leadEnv: 0, leadFEnv: 0,
+      leadIc1L: 0, leadIc2L: 0, leadIc1R: 0, leadIc2R: 0,
+    };
+
+    const steps = [];
+    const drumSteps = new Uint8Array(SKR_SEQ_STEPS);
+    const bassSteps = [];
+    const leadSteps = [];
+    for (let i = 0; i < SKR_SEQ_STEPS; i++) {
+      const s = i & 15;
+      let note = patSk[s];
+      if ((i >> 4) === 1 && s >= 12) note += 5;
+      if ((i >> 4) === 3 && s >= 12) note += 7;
+      steps.push({
+        active: (s % 2 === 0 || s === 7 || s === 11 || s === 15) ? 1 : 0,
+        noteOffset: note, flowLock: -1, stutterLock: 0, accent: (s % 4 === 0) ? 1 : 0,
+      });
+      let dm = 0;
+      if ((s & 3) === 0) dm |= DRM_BIT_BD;
+      if (s === 4 || s === 12) dm |= DRM_BIT_SD | DRM_BIT_CP;
+      if ((s & 1) === 1 || (s & 3) === 2) dm |= DRM_BIT_CH;
+      if (s === 10) dm |= DRM_BIT_OH;
+      if (s === 14) dm |= DRM_BIT_PC;
+      if (i === 30 || i === 31 || i >= 61) dm |= DRM_BIT_SD | DRM_BIT_PC | DRM_BIT_ACC;
+      if (s === 0 || s === 12) dm |= DRM_BIT_ACC;
+      drumSteps[i] = dm;
+
+      let bf = bAct[s] ? STEP_BASS_ACT : 0;
+      if (s === 6 || s === 14) bf |= STEP_BASS_SLIDE;
+      if (s === 0 || s === 10) bf |= STEP_BASS_ACC;
+      bassSteps.push({ flags: bf, note: patBass[s] });
+
+      const lf = (s === 0 || s === 6 || s === 12) ? (STEP_LEAD_ACT | STEP_LEAD_CHORD) : 0;
+      leadSteps.push({ flags: lf, note: s === 6 ? 7 : (s === 12 ? 3 : 0) });
+    }
+
+    this.mod = {
+      lfo: [
+        { wave: 0, dst: 1, rate: 180, depth: 0, phase: 0, shVal: 0, outQ15: 0 },
+        { wave: 1, dst: 3, rate: 320, depth: 0, phase: 0, shVal: 0, outQ15: 0 },
+      ],
+      env: { mode: 0, stage: 3, attack: 80, decay: 350, sustain: 760, release: 420, envToFlow: 180, levelQ15: 32767, gateHeld: 0 },
+      arp: { mode: 0, divIdx: 2, octaves: 1, curPos: 0, dir: 1, curOct: 0, outSt: 0 },
+      scaleId: 0,
+      seqPlaying: false, seqEnabled: true, bpm: 120, seqStep: 0,
+      patLen: 32, swing: 0, stepProb: 100, bankFollow: false, chaosDrift: 0,
+      trackMuteMask: 0, fillActive: false, liveRec: false,
+      stepAcc: 0, arpAcc: 0, driftAcc: 0, fillAcc: 0,
+      steps, drumSteps, bassSteps, leadSteps,
+      heldMask: 0, prevHeldMask: 0, flowSurge: false, manualLiveFx: FX_LIVE_OFF,
+    };
+
+    this.resetAudio();
+    this.loadPreset(0);
+    for (let i = 0; i < 16; i++) this.controlTick();
+  }
+
+  xorshift32() {
+    let x = this.rng >>> 0;
+    if (!x) x = 0x13579bdf;
+    x ^= (x << 13) >>> 0; x ^= x >>> 17; x ^= (x << 5) >>> 0;
+    this.rng = x >>> 0;
+    return this.rng;
+  }
+
+  resetAudio() {
+    for (let i = 0; i < SKR_NLEV; i++) {
+      this.svfA[i] = { ic1: 0, ic2: 0, lp: 0, bp: 0, hp: 0 };
+      this.svfB[i] = { ic1: 0, ic2: 0, lp: 0, bp: 0, hp: 0 };
+      this.delW[i] = 0; this.delayBuf[i].fill(0);
+      this.phase[i] = (i * (0x80000000 / (SKR_NLEV >> 1))) >>> 0;
+      this.y[i] = 0; this.yPrev[i] = 0; this.normEnv[i] = 0; this.normSm[i] = 16384;
+      this.normInvQ15[i] = 32768;
+    }
+    this.scopeLpX.fill(0); this.scopeLpY.fill(0);
+    this.dcxL = this.dcyL = this.dcxR = this.dcyR = 0;
+    this.ctrlRem = 0; this.scopeIdx = 0;
+    const fx = this.fx;
+    fx.crushCnt = 0; fx.crushHoldL = fx.crushHoldR = 0;
+    fx.shimHpL = fx.shimHpR = fx.shimPrevL = fx.shimPrevR = 0;
+    fx.tiltIc1L = fx.tiltIc2L = fx.tiltIc1R = fx.tiltIc2R = 0;
+    fx.chorusW = 0; fx.chorusPh = 0; fx.gateAcc = 0; fx.gateStep = 0; fx.gateEnvQ15 = 32767; fx.panPh = 0;
+    fx.stutW = 0; fx.stutPlayPos = 0; fx.tapeSpdQ16 = 65536;
+    fx.delW = 0; fx.delCurLQ8 = 5000 << 8; fx.delCurRQ8 = 3750 << 8; fx.delLpL = fx.delLpR = 0;
+    fx.stutBuf[0].fill(0); fx.stutBuf[1].fill(0);
+    fx.delBuf[0].fill(0); fx.delBuf[1].fill(0);
+    fx.chorusBuf[0].fill(0); fx.chorusBuf[1].fill(0);
+    fx.revBuf.fill(0); fx.revCombPos.fill(0); fx.revCombLp.fill(0); fx.revApPos.fill(0);
+    fx.specLp.fill(0); fx.specBand.fill(0);
+    if (this.drums) {
+      const d = this.drums;
+      d.bdPh = d.sdPh = d.hatP1 = d.hatP2 = d.hatP3 = d.pcPh = d.pcModPh = d.cpTick = 0;
+      d.bdEnv = d.bdClick = d.sdEnv = d.sdNEnv = d.chEnv = d.ohEnv = d.cpEnv = d.pcEnv = 0;
+      d.sdHpPrev = d.sdHpY = d.hatHpPrev = d.hatHpY = d.cpBpLp = d.cpHpPrev = d.cpBpHp = 0;
+      d.hpPrevL = d.hpPrevR = d.hpYL = d.hpYR = d.crushHoldL = d.crushHoldR = 0;
+      d.crushCnt = 0; d.ratchetAcc = 0;
+      d.bdSweepQ15 = d.sdSweepQ15 = 0;
+    }
+    if (this.synth) {
+      const s = this.synth;
+      s.bassPh = s.bassPh2 = s.bassModPh = s.bassEnv = s.bassFEnv = s.bassIc1 = s.bassIc2 = 0;
+      s.leadPh = [0, 0, 0]; s.leadModPh = s.leadEnv = s.leadFEnv = 0;
+      s.leadIc1L = s.leadIc2L = s.leadIc1R = s.leadIc2R = 0;
+    }
+  }
+
+  loadPreset(idx) {
+    const p = SKR_PRESETS[idx % SKR_PRESETS.length];
+    this.patch.topology = p.topo;
+    this.patch.macroPitch = p.pitchM; this.patch.macroCutoff = p.cutM;
+    this.patch.macroDelay = p.delM; this.patch.flow = p.flow;
+    this.morphActive = false;
+    for (let fn = 0; fn < SKR_NUM_BARS; fn++) {
+      for (let c = 0; c < SKR_NV; c++) {
+        const v = p.bars[fn][c];
+        this.patch.bars[fn][c] = v; this.morphTarget[fn][c] = v;
+        this.morphQ16[fn][c] = (v << 16) >>> 0;
+      }
+    }
+    this.controlTick();
+  }
+
+  randomize(funcOnly = -1) {
+    const starMode = (this.xorshift32() & 3) === 0;
+    const starSrc = (this.xorshift32() % SKR_NV) * Math.floor(1023 / (SKR_NV - 1));
+    for (let fn = 0; fn < SKR_NUM_BARS; fn++) {
+      if (funcOnly >= 0 && fn !== funcOnly) continue;
+      for (let c = 0; c < SKR_NV; c++) {
+        let r = this.xorshift32() & 1023;
+        if (fn === 7) r = 560 + ((r * 440) >> 10);
+        else if (fn === 2) r = 420 + ((r * 580) >> 10);
+        else if (fn === 1 && starMode) r = starSrc;
+        this.patch.bars[fn][c] = r;
+        this.morphQ16[fn][c] = (r << 16) >>> 0;
+      }
+    }
+  }
+
+  morphTrigger() {
+    for (let fn = 0; fn < SKR_NUM_BARS; fn++) {
+      for (let c = 0; c < SKR_NV; c++) {
+        let r = this.xorshift32() & 1023;
+        if (fn === 7) r = 620 + ((r * 380) >> 10);
+        else if (fn === 2) r = 450 + ((r * 550) >> 10);
+        this.morphTarget[fn][c] = r;
+        this.morphQ16[fn][c] = (this.patch.bars[fn][c] << 16) >>> 0;
+      }
+    }
+  }
+
+  genTrack(trackId = 0) {
+    const m = this.mod, sc = m.scaleId || 1;
+    if (trackId === 0 || trackId >= 4) {
+      const pulses = 6 + (this.xorshift32() % 6), rot = this.xorshift32() & 15;
+      let bucket = 0;
+      for (let i = 0; i < SKR_SEQ_STEPS; i++) {
+        const idx = (i + rot) & 63, r = this.xorshift32();
+        bucket += pulses;
+        if (bucket >= 16) { bucket -= 16; m.steps[idx].active = 1; } else { m.steps[idx].active = 0; }
+        m.steps[idx].noteOffset = quantizeSt((r % 25) - 12, sc);
+        m.steps[idx].accent = ((r >>> 8) & 3) === 0 ? 1 : 0;
+        m.steps[idx].flowLock = ((r >>> 12) & 7) === 0 ? ((r >>> 16) & 1023) : -1;
+        m.steps[idx].stutterLock = ((r >>> 26) & 15) === 0 ? (1 + (r & 3)) : 0;
+      }
+    }
+    if (trackId === 1 || trackId >= 4) {
+      const bdStyle = this.xorshift32() & 3;
+      for (let i = 0; i < SKR_SEQ_STEPS; i++) {
+        const s = i & 15, r = this.xorshift32();
+        let dm = 0;
+        if (bdStyle === 0) { if ((s & 3) === 0) dm |= DRM_BIT_BD; }
+        else if (s === 0 || s === 3 || s === 6 || s === 10 || (s === 14 && (r & 1))) dm |= DRM_BIT_BD;
+        if (s === 4 || s === 12) dm |= DRM_BIT_SD | ((r & 1) ? DRM_BIT_CP : 0);
+        if ((s & 1) === 0 || (r & 3) === 0) dm |= DRM_BIT_CH;
+        if ((s === 2 || s === 10) && ((r >>> 4) & 1)) dm = (dm & ~DRM_BIT_CH) | DRM_BIT_OH;
+        if (((r >>> 8) & 7) === 0) dm |= DRM_BIT_PC;
+        if (s === 15) dm |= DRM_BIT_SD | DRM_BIT_PC | DRM_BIT_ACC;
+        if (s === 0 || s === 12) dm |= DRM_BIT_ACC;
+        m.drumSteps[i] = dm;
+      }
+    }
+    if (trackId === 2 || trackId >= 4) {
+      const octPool = [0, 0, 12, 7];
+      for (let i = 0; i < SKR_SEQ_STEPS; i++) {
+        const r = this.xorshift32();
+        let fl = (r & 3) !== 0 ? STEP_BASS_ACT : 0;
+        if ((r & 15) === 2) fl |= STEP_BASS_SLIDE;
+        if ((r & 7) === 0) fl |= STEP_BASS_ACC;
+        m.bassSteps[i].flags = fl;
+        m.bassSteps[i].note = quantizeSt(octPool[(r >>> 4) & 3] + ((r >>> 8) % 7) - 2, sc);
+      }
+    }
+    if (trackId === 3 || trackId >= 4) {
+      for (let i = 0; i < SKR_SEQ_STEPS; i++) {
+        const s = i & 15, r = this.xorshift32();
+        const act = (s === 0 || s === 6 || s === 12 || ((r & 15) === 0));
+        m.leadSteps[i].flags = act ? (STEP_LEAD_ACT | (((r >>> 2) & 1) ? STEP_LEAD_CHORD : 0)) : 0;
+        m.leadSteps[i].note = quantizeSt(((r >>> 6) % 15) - 3, sc);
+      }
+    }
+  }
+
+  genPattern() { this.genTrack(0); }
+
+  copyBank(trackId = 4, srcBank = 0, dstBank = -1) {
+    const m = this.mod, sb = srcBank & 3, srcOfs = sb * 16;
+    for (let b = 0; b < 4; b++) {
+      if (b === sb) continue;
+      if (dstBank >= 0 && dstBank !== b) continue;
+      const dstOfs = b * 16;
+      for (let i = 0; i < 16; i++) {
+        if (trackId === 0 || trackId >= 4) m.steps[dstOfs + i] = { ...m.steps[srcOfs + i] };
+        if (trackId === 1 || trackId >= 4) m.drumSteps[dstOfs + i] = m.drumSteps[srcOfs + i];
+        if (trackId === 2 || trackId >= 4) m.bassSteps[dstOfs + i] = { ...m.bassSteps[srcOfs + i] };
+        if (trackId === 3 || trackId >= 4) m.leadSteps[dstOfs + i] = { ...m.leadSteps[srcOfs + i] };
+      }
+    }
+  }
+
+  clearTrack(trackId = 0) {
+    const m = this.mod;
+    for (let i = 0; i < SKR_SEQ_STEPS; i++) {
+      if (trackId === 0 || trackId >= 4) m.steps[i].active = 0;
+      if (trackId === 1 || trackId >= 4) m.drumSteps[i] = 0;
+      if (trackId === 2 || trackId >= 4) { m.bassSteps[i].flags = 0; m.bassSteps[i].note = 0; }
+      if (trackId === 3 || trackId >= 4) { m.leadSteps[i].flags = 0; m.leadSteps[i].note = 0; }
+    }
+  }
+
+  triggerDrum(mask, accent = 0) {
+    const d = this.drums, k = DRM_KITS_SPEC[d.kitId % DRM_KITS_SPEC.length];
+    const amp = accent ? 32767 : 25200, act = mask & ~d.muteMask;
+    if (act & DRM_BIT_BD) {
+      d.bdPh = 0; d.bdSweepQ15 = 18000 + ((d.bdPunch * 14700) >> 10);
+      d.bdEnv = amp; d.bdClick = accent ? 28000 : 20000;
+    }
+    if (act & DRM_BIT_SD) { d.sdPh = 0; d.sdSweepQ15 = 16000; d.sdEnv = (amp * 3) >> 2; d.sdNEnv = amp; }
+    if (act & DRM_BIT_CH) { d.chEnv = amp; d.ohEnv = 0; }
+    if ((act & DRM_BIT_OH) && !(act & DRM_BIT_CH)) { d.ohEnv = amp; }
+    if (act & DRM_BIT_CP) { d.cpTick = 0; d.cpEnv = amp; }
+    if (act & DRM_BIT_PC) { d.pcPh = 0; d.pcModPh = 0; d.pcEnv = amp; }
+  }
+
+  trigBass(midiNote, accent, slide) {
+    const s = this.synth, inc = synNoteInc(midiNote);
+    s.bassTgtInc = inc;
+    if (!slide || !s.bassInc) s.bassInc = inc;
+    s.bassEnv = accent ? 32767 : 26500;
+    s.bassFEnv = accent ? 32767 : 21000;
+  }
+
+  trigLead(midiNote, chordFlag, scaleId = 0) {
+    const s = this.synth, base = synNoteInc(midiNote), det = 128 + (s.leadDet >> 1);
+    if (s.leadWave === 2 || chordFlag) {
+      s.leadInc = [base, synNoteInc(synScaleStep(midiNote, scaleId, 2)), synNoteInc(synScaleStep(midiNote, scaleId, 4))];
+    } else if (s.leadWave === 3) {
+      s.leadInc = [base, synNoteInc(midiNote + 7), synNoteInc(midiNote + 12)];
+    } else {
+      s.leadInc = [base, Math.floor((base * (32768 + det)) / 32768) >>> 0, Math.floor((base * (32768 - det)) / 32768) >>> 0];
+    }
+    s.leadEnv = 28500;
+    s.leadFEnv = 29000;
+  }
+
+  startSeq() {
+    const m = this.mod;
+    const safeLen = (m.patLen >= 16 && m.patLen <= SKR_SEQ_STEPS) ? m.patLen : 32;
+    m.seqStep = safeLen - 1;
+    m.stepAcc = 100000;
+    m.seqPlaying = true;
+  }
+
+  svfComputeCoefs(coef, gQ14, kQ14) {
+    const g = gQ14 | 0, gk = g + kQ14;
+    const denomQ14 = 16384 + Math.floor((g * gk) / 16384);
+    const a1 = Math.floor((1 << 29) / denomQ14);
+    const a2 = Math.floor((g * a1) / 16384);
+    const a3 = Math.floor((g * a2) / 16384);
+    coef.a1 = a1 > 32768 ? 32768 : a1; coef.a2 = a2 > 32768 ? 32768 : a2; coef.a3 = a3 > 32768 ? 32768 : a3;
+    coef.kQ14 = clamp(kQ14, 800, 32767);
+  }
+
+  controlTick() {
+    const flow = clamp(this.patch.flow + this.modFlow, 0, 1023);
+    const mPitch = clamp(this.patch.macroPitch + this.modPitch, 0, 1023);
+    const mCut = clamp(this.patch.macroCutoff + this.modCutoff, 0, 1023);
+    const mDel = clamp(this.patch.macroDelay + this.modDelay, 0, 1023);
+
+    if (this.morphActive) {
+      const stepQ16 = 64 + (this.morphSpeed << 3);
+      let arrived = true;
+      for (let fn = 0; fn < SKR_NUM_BARS; fn++) {
+        for (let c = 0; c < SKR_NV; c++) {
+          let cur = this.morphQ16[fn][c];
+          const tgt = (this.morphTarget[fn][c] << 16) >>> 0;
+          if (cur < tgt) { cur = (tgt - cur <= stepQ16) ? tgt : cur + stepQ16; arrived = false; }
+          else if (cur > tgt) { cur = (cur - tgt <= stepQ16) ? tgt : cur - stepQ16; arrived = false; }
+          this.morphQ16[fn][c] = cur >>> 0;
+          this.patch.bars[fn][c] = cur >>> 16;
+        }
+      }
+      if (arrived) this.morphTrigger();
+    }
+
+    this.fmLogQ12 = Math.floor((flow * 16384) / 1023);
+    this.amDepthQ12 = Math.floor((flow * 20480) / 1023);
+    const resQ14 = 14745 - Math.floor((flow * 9830) / 1023);
+    this.filtKQ14 = 2 * (16384 - resQ14);
+    this.nrmFloorQ14 = 16384 - Math.floor((flow * 15893) / 1023);
+
+    const totalSt = clamp(this.patch.transposeSt + this.modTranspose, -36, 36);
+    const transQ12 = Math.trunc((totalSt * 4096) / 12);
+    const transRatioQ15 = skrExp2Q15(transQ12);
+    const delTransQ15 = skrExp2Q15(-transQ12);
+
+    const smtIdx = 60 + ((flow * 160) >> 10);
+    const cGlide = Math.min(30000, SKR_ONEPOLE_Q15[smtIdx > 255 ? 255 : smtIdx] * SKR_CTRL_N);
+    const dGlide = Math.min(24000, SKR_ONEPOLE_Q15[(smtIdx >> 1) + 20] * SKR_CTRL_N);
+
+    let meanDelPos = 0;
+    for (let c = 0; c < SKR_NV; c++) {
+      const pBar = shapeBar(this.patch.bars[0][c], mPitch);
+      const cutBar = shapeBar(this.patch.bars[4][c], mCut);
+      const typBar = this.patch.bars[5][c];
+      const delBar = shapeBar(this.patch.bars[6][c], mDel);
+
+      const tgtInc = clamp(Math.floor((lut256(SKR_PITCH_INC, pBar) * transRatioQ15) / 32768), 100, 0x70000000);
+      const tgtDel = clamp(Math.floor((lut256(SKR_DEL_SMP_Q8, delBar) * delTransQ15) / 32768), 256, (SKR_DELAY_LEN - 2) << 8);
+      const tgtAmp = Math.floor((this.patch.bars[2][c] << 14) / 1023);
+      const tgtFbk = Math.floor((this.patch.bars[7][c] << 14) / 1023);
+      const tgtTyp = Math.floor((typBar << 13) / 1023);
+      const tgtFmPos = Math.floor((this.patch.bars[1][c] * ((SKR_NV - 1) * 4096)) / 1023);
+      const tgtAmPos = Math.floor((this.patch.bars[3][c] * ((SKR_NV - 1) * 4096)) / 1023);
+      meanDelPos += delBar;
+
+      let tgtCutG, tgtLpG;
+      if (this.patch.topology === TOPO_LOOP) {
+        const lpNorm = ((cutBar * (1023 - typBar)) >> 11) + typBar;
+        const hpNorm = (lpNorm * typBar) >> 10;
+        tgtCutG = lut256(SKR_TAN_Q14, hpNorm > 1023 ? 1023 : hpNorm);
+        tgtLpG = lut256(SKR_TAN_Q14, lpNorm > 1023 ? 1023 : lpNorm);
+      } else {
+        tgtCutG = lut256(SKR_TAN_Q14, cutBar);
+        tgtLpG = tgtCutG;
+      }
+
+      this.baseInc[c] = (this.baseInc[c] + mulSr(tgtInc - this.baseInc[c], cGlide, 15)) >>> 0;
+      this.delSmpQ8[c] = (this.delSmpQ8[c] + mulSr(tgtDel - this.delSmpQ8[c], dGlide, 15)) >>> 0;
+      this.ampQ14[c] += mulSr(tgtAmp - this.ampQ14[c], dGlide, 15);
+      this.fbkQ14[c] += mulSr(tgtFbk - this.fbkQ14[c], dGlide, 15);
+      this.typQ12[c] += mulSr(tgtTyp - this.typQ12[c], dGlide, 15);
+      this.fmPosQ12[c] += mulSr(tgtFmPos - this.fmPosQ12[c], dGlide, 15);
+      this.amPosQ12[c] += mulSr(tgtAmPos - this.amPosQ12[c], dGlide, 15);
+      this.cutGQ14[c] += mulSr(tgtCutG - this.cutGQ14[c], dGlide, 15);
+      this.lpGQ14[c] += mulSr(tgtLpG - this.lpGQ14[c], dGlide, 15);
+
+      this.svfComputeCoefs(this.cutC[c], this.cutGQ14[c], this.filtKQ14);
+      this.svfComputeCoefs(this.lpC[c], this.lpGQ14[c], this.filtKQ14);
+    }
+
+    const avgDel = Math.floor(meanDelPos / SKR_NV);
+    let nrmSpeed = 60 + ((flow * 140) >> 10) + (((1023 - avgDel) * 40) >> 10);
+    if (nrmSpeed > 255) nrmSpeed = 255;
+    this.smCoefQ15 = SKR_ONEPOLE_Q15[nrmSpeed];
+    this.relCoefQ15 = Math.min(32766, 32768 - (this.smCoefQ15 >> 2));
+  }
+
+  svfProcess(s, v0, coef) {
+    const v3 = clamp(v0 - s.ic2, -32767, 32767);
+    const bp = clamp(Math.floor((coef.a1 * s.ic1 + coef.a2 * v3) / 32768), -32767, 32767);
+    const lp = clamp(s.ic2 + Math.floor((coef.a2 * s.ic1 + coef.a3 * v3) / 32768), -32767, 32767);
+    const hp = clamp(v0 - mulSr(coef.kQ14, bp, 14) - lp, -32767, 32767);
+    s.bp = bp; s.lp = lp; s.hp = hp;
+    s.ic1 = fastSatQ14(bp + bp - s.ic1);
+    s.ic2 = fastSatQ14(lp + lp - s.ic2);
+  }
+
+  svfMorph(s, typQ12) {
+    if (typQ12 <= 4096) return s.lp + mulSr(s.bp - s.lp, typQ12, 12);
+    return s.bp + mulSr(s.hp - s.bp, typQ12 - 4096, 12);
+  }
+
+  readDelay(buf, w, dQ8) {
+    let i = clamp(dQ8 >>> 8, 1, SKR_DELAY_LEN - 2);
+    const frac = dQ8 & 255;
+    const a = buf[(w - i) & SKR_DELAY_MASK], b = buf[(w - i - 1) & SKR_DELAY_MASK];
+    return a + (((b - a) * frac) >> 8);
+  }
+
+  envRateStep(knob, nFrames) {
+    const ms = 3 + ((knob * knob) >> 8), total = ms * 44;
+    return Math.max(1, Math.floor((32767 * nFrames) / (total || 1)));
+  }
+
+  triggerEnv() { this.mod.env.stage = 1; this.mod.env.gateHeld = 1; }
+
+  modTick(nFrames) {
+    const m = this.mod, bpm = clamp(m.bpm | 0, 40, 240);
+    const base16 = Math.floor((44100 * 15) / bpm);
+    const sw = clamp(m.swing | 0, 0, 50);
+    const swOfs = Math.floor((base16 * sw) / 150);
+    const step16Smp = Math.max(256, (m.seqStep & 1) === 0 ? (base16 + swOfs) : (base16 - swOfs));
+    const safeLen = (m.patLen >= 16 && m.patLen <= SKR_SEQ_STEPS) ? (m.patLen | 0) : 32;
+    let arpDivSmp = Math.floor((44100 * 60) / bpm);
+    if (m.arp.divIdx === 1) arpDivSmp >>= 1;
+    else if (m.arp.divIdx === 2) arpDivSmp >>= 2;
+    else if (m.arp.divIdx >= 3) arpDivSmp >>= 3;
+
+    const newKeys = (m.heldMask & ~m.prevHeldMask) >>> 0;
+    let hasGate = m.heldMask !== 0 ? 1 : 0;
+    let modPitch = 0, modCut = 0, modDel = 0, modFlow = 0, modTilt = 0, modDrv = 0;
+    let modBassCut = 0, modLeadCut = 0, arpChaos = 0;
+
+    if (newKeys) {
+      if (m.env.mode === 2) this.triggerEnv();
+      if (m.arp.mode === 0) {
+        for (let k = 0; k < 27; k++) {
+          if ((newKeys >>> k) & 1) { this.patch.transposeSt = k - 12; break; }
+        }
+      }
+    }
+    m.prevHeldMask = m.heldMask;
+
+    if (m.chaosDrift > 0) {
+      m.driftAcc += nFrames;
+      if (m.driftAcc >= 22050) {
+        const r = this.xorshift32(), fn = r & 7, vc = (r >>> 3) & 3;
+        const span = 4 + (m.chaosDrift >> 5);
+        const delta = ((r >>> 8) % (span * 2 + 1)) - span;
+        this.patch.bars[fn][vc] = clamp(this.patch.bars[fn][vc] + delta, 0, 1023);
+        m.driftAcc = 0;
+      }
+    }
+
+    if (m.arp.mode !== 0 && m.heldMask !== 0) {
+      m.arpAcc += nFrames;
+      if (m.arpAcc >= arpDivSmp) {
+        m.arpAcc -= arpDivSmp;
+        const notes = [];
+        for (let k = 0; k < 27; k++) if ((m.heldMask >>> k) & 1) notes.push(k - 12);
+        const a = m.arp, octs = a.octaves || 1;
+        if (a.mode === 1) { a.curPos++; if (a.curPos >= notes.length) { a.curPos = 0; a.curOct = (a.curOct + 1) % octs; } }
+        else if (a.mode === 2) { if (a.curPos <= 0) { a.curPos = notes.length - 1; a.curOct = (a.curOct + 1) % octs; } else a.curPos--; }
+        else if (a.mode === 3) {
+          if (notes.length === 1) { a.curPos = 0; a.curOct = (a.curOct + 1) % octs; }
+          else {
+            let nxt = a.curPos + a.dir;
+            if (nxt >= notes.length) { a.dir = -1; nxt = notes.length - 2; }
+            else if (nxt < 0) { a.dir = 1; nxt = 1; a.curOct = (a.curOct + 1) % octs; }
+            a.curPos = nxt;
+          }
+        } else { a.curPos = this.xorshift32() % notes.length; a.curOct = this.xorshift32() % octs; }
+        a.curPos = clamp(a.curPos, 0, notes.length - 1);
+        a.outSt = notes[a.curPos] + a.curOct * 12;
+        if (m.env.mode === 2) this.triggerEnv();
+      }
+      if (m.arp.mode === 5) arpChaos = (this.xorshift32() & 255) - 64;
+    } else { m.arpAcc = 0; m.arp.outSt = 0; }
+
+    if (this.drums && !(m.trackMuteMask & 2)) {
+      const fdiv = Math.max(128, base16 >> 1);
+      if (m.fillActive || (this.drums.liveFxMask & DRM_FX_FILL)) {
+        m.fillAcc += nFrames;
+        if (m.fillAcc >= fdiv) {
+          m.fillAcc -= fdiv;
+          this.triggerDrum(DRM_BIT_SD | DRM_BIT_CH | DRM_BIT_PC, 1);
+        }
+      } else {
+        m.fillAcc = 0;
+      }
+      if (this.drums.liveFxMask & DRM_FX_RATCHET) {
+        this.drums.ratchetAcc += nFrames;
+        if (this.drums.ratchetAcc >= fdiv) {
+          this.drums.ratchetAcc -= fdiv;
+          this.triggerDrum(1 << (this.drums.ratchetLane % 6), 1);
+        }
+      } else {
+        this.drums.ratchetAcc = 0;
+      }
+    } else {
+      m.fillAcc = 0;
+      if (this.drums) this.drums.ratchetAcc = 0;
+    }
+
+    if (m.seqPlaying) {
+      m.stepAcc += nFrames;
+      if (m.stepAcc >= step16Smp) {
+        m.stepAcc -= step16Smp;
+        if (m.stepAcc >= step16Smp) m.stepAcc = 0;
+        m.seqStep = (m.seqStep + 1) % safeLen;
+        const pass = m.stepProb >= 100 || ((this.xorshift32() % 100) < m.stepProb);
+        if (pass) {
+          const dm = m.drumSteps[m.seqStep];
+          const bs = m.bassSteps[m.seqStep];
+          const ls = m.leadSteps[m.seqStep];
+          if (m.seqEnabled && !(m.trackMuteMask & 1) && m.steps[m.seqStep].active && m.env.mode === 2) this.triggerEnv();
+          if (!(m.trackMuteMask & 2) && (dm & 0x3f)) this.triggerDrum(dm & 0x3f, ((dm >> 6) & 1) | ((this.drums.liveFxMask & DRM_FX_SLAM) ? 1 : 0));
+          if (!(m.trackMuteMask & 4) && (bs.flags & STEP_BASS_ACT)) {
+            const bnote = clamp(41 + this.patch.transposeSt + quantizeSt(bs.note, m.scaleId), 24, 84);
+            this.trigBass(bnote, (bs.flags & STEP_BASS_ACC) ? 1 : 0, (bs.flags & STEP_BASS_SLIDE) ? 1 : 0);
+          }
+          if (!(m.trackMuteMask & 8) && (ls.flags & STEP_LEAD_ACT)) {
+            const lnote = clamp(65 + this.patch.transposeSt + quantizeSt(ls.note, m.scaleId), 36, 100);
+            this.trigLead(lnote, (ls.flags & STEP_LEAD_CHORD) ? 1 : 0, m.scaleId);
+          }
+        }
+      }
+      if (m.seqEnabled) {
+        const st = m.steps[m.seqStep];
+        hasGate |= st.active ? 1 : 0;
+        this.modTranspose = quantizeSt(m.arp.outSt + (st.active ? st.noteOffset : 0), m.scaleId);
+        if (st.active && st.flowLock >= 0) modFlow += st.flowLock - this.patch.flow;
+        if (st.active && st.accent) modFlow += 180;
+        this.fx.liveMode = (m.manualLiveFx === 0 && st.active && st.stutterLock > 0) ? st.stutterLock : m.manualLiveFx;
+      } else {
+        this.modTranspose = quantizeSt(m.arp.outSt, m.scaleId);
+        this.fx.liveMode = m.manualLiveFx;
+      }
+    } else {
+      this.modTranspose = quantizeSt(m.arp.outSt, m.scaleId);
+      this.fx.liveMode = m.manualLiveFx;
+    }
+
+    for (let i = 0; i < 2; i++) {
+      const l = m.lfo[i], r2 = (l.rate * l.rate) >> 6, inc = (4868 + r2 * 119) >>> 0;
+      const prev = l.phase >>> 0, ph = (prev + inc * nFrames) >>> 0;
+      l.phase = ph;
+      if (ph < prev) l.shVal = (this.xorshift32() & 0xffff) - 32768;
+      if (l.wave === 0) l.outQ15 = SKR_SINE_Q15[(ph >>> 24) & 255];
+      else if (l.wave === 1) { const t = ph >>> 16; l.outQ15 = t < 32768 ? (t * 2 - 32767) : (98302 - t * 2); }
+      else if (l.wave === 2) l.outQ15 = (ph >>> 16) - 32768;
+      else if (l.wave === 3) l.outQ15 = ph < 0x80000000 ? 32767 : -32767;
+      else l.outQ15 = l.shVal;
+      const val = (l.outQ15 * l.depth) >> 15;
+      if (l.dst === 1) modFlow += val; else if (l.dst === 2) modPitch += val;
+      else if (l.dst === 3) modCut += val; else if (l.dst === 4) modDel += val;
+      else if (l.dst === 5) modTilt += val; else if (l.dst === 6) modDrv += val;
+      else if (l.dst === 7) modBassCut += val; else if (l.dst === 8) modLeadCut += val;
+    }
+
+    const env = m.env, susQ15 = Math.floor((env.sustain << 15) / 1023);
+    if (env.mode === 0) { env.levelQ15 = 32767; env.stage = 3; }
+    else {
+      if (env.mode === 1) {
+        if (hasGate && !env.gateHeld) { env.gateHeld = 1; env.stage = 1; }
+        else if (!hasGate && (env.gateHeld || (env.stage !== 0 && env.stage !== 4))) { env.gateHeld = 0; env.stage = 4; }
+      }
+      if (env.stage === 1) { env.levelQ15 += this.envRateStep(env.attack, nFrames); if (env.levelQ15 >= 32767) { env.levelQ15 = 32767; env.stage = 2; } }
+      else if (env.stage === 2) { const st = this.envRateStep(env.decay, nFrames); if (env.levelQ15 > susQ15 + st) env.levelQ15 -= st; else { env.levelQ15 = susQ15; env.stage = env.mode === 2 ? 4 : 3; } }
+      else if (env.stage === 3) env.levelQ15 = susQ15;
+      else if (env.stage === 4) { const st = this.envRateStep(env.release, nFrames); if (env.levelQ15 > st) env.levelQ15 -= st; else { env.levelQ15 = 0; env.stage = 0; } }
+      else env.levelQ15 = 0;
+    }
+
+    modFlow += (env.levelQ15 * env.envToFlow) >> 15;
+    if (m.flowSurge) modFlow += 512;
+    modFlow += arpChaos;
+
+    this.modPitch = modPitch | 0; this.modCutoff = modCut | 0; this.modDelay = modDel | 0;
+    this.modFlow = modFlow | 0; this.modAmpQ15 = env.levelQ15 | 0;
+    this.fx.modTilt = modTilt | 0; this.fx.modDrive = modDrv | 0;
+    this.synth.modBassCut = modBassCut | 0; this.synth.modLeadCut = modLeadCut | 0;
+  }
+
+  drumsRender(outLR, nFrames) {
+    const d = this.drums;
+    if (!d.masterLvl) return;
+    if ((d.bdEnv | d.sdEnv | d.sdNEnv | d.chEnv | d.ohEnv | d.cpEnv | d.pcEnv) === 0) return;
+    const k = DRM_KITS_SPEC[d.kitId % DRM_KITS_SPEC.length];
+    const masterQ15 = d.masterLvl << 5, bdG = d.bdLvl << 5, sdG = d.sdLvl << 5, hatG = d.hatLvl << 5, percG = d.percLvl << 5;
+    let effDrv = d.drive | 0;
+    if (d.liveFxMask & DRM_FX_CRUSH) effDrv += 400;
+    if (d.liveFxMask & DRM_FX_SLAM) effDrv += 450;
+    if (effDrv > 1023) effDrv = 1023;
+    const drvGain = 1024 + effDrv * 3;
+    const dynBdDec = clamp(k.bdDec - 120 + (d.bdDecay >> 2), 32200, 32752);
+    const hatInc1 = (198000000 + (d.hatTone << 17)) >>> 0;
+    const hatInc2 = (294000000 + (d.hatTone << 18)) >>> 0;
+    const hatInc3 = (431000000 + (d.hatTone << 18)) >>> 0;
+
+    for (let n = 0; n < nFrames; n++) {
+      let accL = 0, accR = 0;
+      let rx = d.rng >>> 0; if (!rx) rx = 0xd41b9123;
+      rx ^= (rx << 13) >>> 0; rx ^= rx >>> 17; rx ^= (rx << 5) >>> 0; d.rng = rx >>> 0;
+      const noise = (rx >>> 16) - 32768;
+
+      if (d.bdEnv > 16) {
+        const swInc = (k.bdInc + Math.floor((k.bdSw * d.bdSweepQ15) / 32768)) >>> 0;
+        d.bdPh = (d.bdPh + swInc) >>> 0;
+        d.bdSweepQ15 = (d.bdSweepQ15 * 32120) >> 15;
+        const s = SKR_SINE_Q15[(d.bdPh >>> 24) & 255];
+        const body = mulSr(((s * d.bdEnv) >> 15) + d.bdClick, bdG, 15);
+        if (!(d.liveFxMask & DRM_FX_NOKICK)) { accL += body; accR += body; }
+        d.bdClick = (d.bdClick * 24000) >> 15;
+        d.bdEnv = (d.bdEnv * dynBdDec) >> 15;
+      } else { d.bdEnv = 0; d.bdClick = 0; }
+
+      if (d.sdEnv > 16 || d.sdNEnv > 16) {
+        let tone = 0;
+        if (d.sdEnv > 16) {
+          const sdSw = (k.sdInc + Math.floor(((k.sdInc >>> 1) * d.sdSweepQ15) / 32768)) >>> 0;
+          d.sdPh = (d.sdPh + sdSw) >>> 0;
+          d.sdSweepQ15 = (d.sdSweepQ15 * 31200) >> 15;
+          tone = (SKR_SINE_Q15[(d.sdPh >>> 24) & 255] * d.sdEnv) >> 15;
+          d.sdEnv = (d.sdEnv * k.sdDec) >> 15;
+        } else d.sdEnv = 0;
+        const hpN = noise - d.sdHpPrev + ((d.sdHpY * 28000) >> 15);
+        d.sdHpPrev = noise; d.sdHpY = clamp(hpN, -32767, 32767);
+        const snr = mulSr(tone + mulSr((d.sdHpY * (d.sdSnap << 4)) >> 14, d.sdNEnv, 15), sdG, 15);
+        accL += snr; accR += snr;
+        d.sdNEnv = (d.sdNEnv * k.sdDec) >> 15;
+      } else { d.sdEnv = d.sdNEnv = 0; }
+
+      if (d.chEnv > 16 || d.ohEnv > 16) {
+        const envH = d.chEnv > d.ohEnv ? d.chEnv : d.ohEnv;
+        d.hatP1 = (d.hatP1 + hatInc1) >>> 0; d.hatP2 = (d.hatP2 + hatInc2) >>> 0; d.hatP3 = (d.hatP3 + hatInc3) >>> 0;
+        let met = ((d.hatP1 ^ d.hatP2 ^ d.hatP3) & 0x80000000) ? 16384 : -16384;
+        met = (met + (noise >> 1)) >> 1;
+        const hpH = met - d.hatHpPrev + ((d.hatHpY * 24500) >> 15);
+        d.hatHpPrev = met; d.hatHpY = clamp(hpH, -32767, 32767);
+        const hat = mulSr(mulSr(d.hatHpY, envH, 15), hatG, 15);
+        accL += hat; accR += (hat * 29500) >> 15;
+        d.chEnv = d.chEnv > 16 ? ((d.chEnv * k.chDec) >> 15) : 0;
+        d.ohEnv = d.ohEnv > 16 ? ((d.ohEnv * k.ohDec) >> 15) : 0;
+      } else { d.chEnv = d.ohEnv = 0; }
+
+      if (d.cpEnv > 16) {
+        let burst = d.cpEnv;
+        if (d.cpTick < 90 || (d.cpTick >= 440 && d.cpTick < 530) || (d.cpTick >= 880 && d.cpTick < 970)) burst = 29000;
+        d.cpTick++;
+        d.cpBpLp += ((noise - d.cpBpLp) * 9500) >> 15;
+        const hpC = d.cpBpLp - d.cpHpPrev + ((d.cpBpHp * 28500) >> 15);
+        d.cpHpPrev = d.cpBpLp;
+        d.cpBpHp = clamp(hpC, -32767, 32767);
+        let bp = clamp((d.cpBpHp * 3) >> 1, -32767, 32767);
+        bp = mulSr(mulSr(bp, burst, 15), percG, 15);
+        accL += (bp * 27000) >> 15; accR += bp;
+        d.cpEnv = (d.cpEnv * k.cpDec) >> 15;
+      } else d.cpEnv = 0;
+
+      if (d.pcEnv > 16) {
+        d.pcModPh = (d.pcModPh + k.pcMod) >>> 0; d.pcPh = (d.pcPh + k.pcCar) >>> 0;
+        const mod = (SKR_SINE_Q15[(d.pcModPh >>> 24) & 255] * d.pcEnv) >> 15;
+        let car = SKR_SINE_Q15[((d.pcPh >>> 24) + (mod >> 8)) & 255];
+        car = mulSr((car * d.pcEnv) >> 15, percG, 15);
+        accL += car; accR += (car * 26000) >> 15;
+        d.pcEnv = (d.pcEnv * k.pcDec) >> 15;
+      } else d.pcEnv = 0;
+
+      if (d.liveFxMask & DRM_FX_NOKICK) {
+        const hl = accL - d.hpPrevL + ((d.hpYL * 28200) >> 15);
+        const hr = accR - d.hpPrevR + ((d.hpYR * 28200) >> 15);
+        d.hpPrevL = accL; d.hpPrevR = accR;
+        accL = d.hpYL = clamp(hl, -32767, 32767);
+        accR = d.hpYR = clamp(hr, -32767, 32767);
+      } else {
+        d.hpPrevL = accL; d.hpPrevR = accR; d.hpYL = d.hpYR = 0;
+      }
+      if (d.liveFxMask & DRM_FX_CRUSH) {
+        if ((d.crushCnt & 3) === 0) {
+          d.crushHoldL = accL & ~0x03ff;
+          d.crushHoldR = accR & ~0x03ff;
+        }
+        d.crushCnt = (d.crushCnt + 1) & 255;
+        accL = d.crushHoldL; accR = d.crushHoldR;
+      }
+      if (effDrv > 0) { accL = drmSatQ15((accL * drvGain) >> 10); accR = drmSatQ15((accR * drvGain) >> 10); }
+      accL = (clamp(accL, -32767, 32767) * masterQ15) >> 15;
+      accR = (clamp(accR, -32767, 32767) * masterQ15) >> 15;
+      outLR[2 * n] = clamp(outLR[2 * n] + accL, -32767, 32767);
+      outLR[2 * n + 1] = clamp(outLR[2 * n + 1] + accR, -32767, 32767);
+    }
+  }
+
+  synthRender(outLR, nFrames, muteBass = false, muteLead = false) {
+    const s = this.synth;
+    const doBass = !muteBass && s.bassLvl > 0 && s.bassEnv > 16;
+    const doLead = !muteLead && s.leadLvl > 0 && s.leadEnv > 16;
+    if (!doBass && !doLead) return;
+
+    const bLvl = s.bassLvl << 5, bSub = s.bassSub << 4;
+    const bDec = 32550 + (s.bassDec >> 3), bFdec = 32400 + (s.bassDec >> 2);
+    const effBRes = Math.min(1023, s.bassRes + ((s.liveFxMask & SYN_FX_SCREAM) ? 420 : 0));
+    const bDampQ15 = Math.max(5200, 30000 - effBRes * 24);
+    const bBaseCut = clamp(s.bassCut + s.modBassCut + ((s.liveFxMask & SYN_FX_OPEN) ? 420 : 0), 0, 1023);
+    const lLvl = s.leadLvl << 5;
+    const lDec = s.leadWave === 4 ? (32100 + (s.leadRel >> 1)) : (32590 + (s.leadRel >> 3));
+    const lFdec = s.leadWave === 4 ? 32120 : 32480;
+    const lBaseCut = clamp(s.leadCut + s.modLeadCut + ((s.liveFxMask & SYN_FX_OPEN) ? 420 : 0), 0, 1023);
+    const effLRes = Math.min(1023, s.leadRes + ((s.liveFxMask & SYN_FX_SCREAM) ? 420 : 0));
+    const lDampQ15 = Math.max(6500, 30000 - effLRes * 22);
+    const octUp = (s.liveFxMask & SYN_FX_OCT) !== 0;
+
+    for (let n = 0; n < nFrames; n++) {
+      let mixL = 0, mixR = 0;
+      if (doBass && s.bassEnv > 16) {
+        if (s.bassInc !== s.bassTgtInc) {
+          const diff = (s.bassTgtInc | 0) - (s.bassInc | 0);
+          const step = diff >> 8;
+          if (step === 0) s.bassInc = s.bassTgtInc;
+          else s.bassInc = ((s.bassInc | 0) + step) >>> 0;
+        }
+        const bInc = octUp ? ((s.bassInc << 1) >>> 0) : s.bassInc;
+        s.bassPh = (s.bassPh + bInc) >>> 0;
+        let osc;
+        if (s.bassWave === 0) {
+          osc = SKR_SINE_Q15[(s.bassPh >>> 24) & 255];
+          s.bassPh2 = (s.bassPh2 + (bInc >>> 1)) >>> 0;
+        } else if (s.bassWave === 1) {
+          osc = synPolySawQ15(s.bassPh, bInc);
+          s.bassPh2 = (s.bassPh2 + (bInc >>> 1)) >>> 0;
+        } else if (s.bassWave === 2) {
+          osc = SKR_PULSE_Q14[(s.bassPh >>> 24) & 255] << 1;
+          s.bassPh2 = (s.bassPh2 + (bInc >>> 1)) >>> 0;
+        } else if (s.bassWave === 3) {
+          s.bassModPh = (s.bassModPh + (bInc << 1)) >>> 0;
+          s.bassPh2 = (s.bassPh2 + (bInc >>> 1)) >>> 0;
+          const m = (SKR_SINE_Q15[(s.bassModPh >>> 24) & 255] * s.bassFEnv) >> 15;
+          osc = SKR_SINE_Q15[((s.bassPh >>> 24) + (m >> 9)) & 255];
+        } else {
+          const inc2 = (bInc + (bInc >>> 7)) >>> 0;
+          s.bassPh2 = (s.bassPh2 + inc2) >>> 0;
+          osc = (synPolySawQ15(s.bassPh, bInc) + synPolySawQ15(s.bassPh2, inc2)) >> 1;
+        }
+        if (bSub > 0 && s.bassWave !== 4) {
+          const sub = SKR_SINE_Q15[(s.bassPh2 >>> 24) & 255];
+          osc = clamp(osc + ((sub * bSub) >> 15), -32767, 32767);
+        }
+        const cutQ15 = Math.min(20500, 1800 + bBaseCut * 18 + ((s.bassFEnv * 12000) >> 15));
+        let lp = clamp(s.bassIc2 + ((cutQ15 * s.bassIc1) >> 15), -32767, 32767);
+        const fbIn = clamp(osc - lp - ((bDampQ15 * s.bassIc1) >> 15), -32767, 32767);
+        const bp = clamp(s.bassIc1 + ((cutQ15 * fbIn) >> 15), -32767, 32767);
+        s.bassIc1 = bp; s.bassIc2 = lp;
+        lp = (((lp * s.bassEnv) >> 15) * bLvl) >> 15;
+        mixL += lp; mixR += lp;
+        s.bassEnv = (s.bassEnv * bDec) >> 15; s.bassFEnv = (s.bassFEnv * bFdec) >> 15;
+      } else if (doBass) s.bassEnv = 0;
+
+      if (doLead && s.leadEnv > 16) {
+        const li0 = octUp ? ((s.leadInc[0] << 1) >>> 0) : s.leadInc[0];
+        const li1 = octUp ? ((s.leadInc[1] << 1) >>> 0) : s.leadInc[1];
+        const li2 = octUp ? ((s.leadInc[2] << 1) >>> 0) : s.leadInc[2];
+        s.leadPh[0] = (s.leadPh[0] + li0) >>> 0;
+        s.leadPh[1] = (s.leadPh[1] + li1) >>> 0;
+        s.leadPh[2] = (s.leadPh[2] + li2) >>> 0;
+        let o0, o1, o2;
+        if (s.leadWave === 1) {
+          s.leadModPh = (s.leadModPh + li0 * 3) >>> 0;
+          const m = (SKR_SINE_Q15[(s.leadModPh >>> 24) & 255] * s.leadEnv) >> 15;
+          o0 = SKR_SINE_Q15[((s.leadPh[0] >>> 24) + (m >> 9)) & 255];
+          o1 = SKR_SINE_Q15[((s.leadPh[1] >>> 24) + (m >> 10)) & 255];
+          o2 = SKR_SINE_Q15[(s.leadPh[2] >>> 24) & 255];
+        } else {
+          o0 = synPolySawQ15(s.leadPh[0], li0);
+          o1 = synPolySawQ15(s.leadPh[1], li1);
+          o2 = synPolySawQ15(s.leadPh[2], li2);
+        }
+        const ll = clamp((o0 + o1 + (o2 >> 1)) >> 1, -32767, 32767), lr = clamp((o0 + o2 + (o1 >> 1)) >> 1, -32767, 32767);
+        const lCutQ15 = Math.min(20500, 1600 + lBaseCut * 17 + ((s.leadFEnv * 10500) >> 15));
+        const lpl = clamp(s.leadIc2L + ((lCutQ15 * s.leadIc1L) >> 15), -32767, 32767);
+        const bpl = clamp(s.leadIc1L + ((lCutQ15 * clamp(ll - lpl - ((lDampQ15 * s.leadIc1L) >> 15), -32767, 32767)) >> 15), -32767, 32767);
+        s.leadIc1L = bpl; s.leadIc2L = lpl;
+        const lpr = clamp(s.leadIc2R + ((lCutQ15 * s.leadIc1R) >> 15), -32767, 32767);
+        const bpr = clamp(s.leadIc1R + ((lCutQ15 * clamp(lr - lpr - ((lDampQ15 * s.leadIc1R) >> 15), -32767, 32767)) >> 15), -32767, 32767);
+        s.leadIc1R = bpr; s.leadIc2R = lpr;
+        mixL += (((lpl * s.leadEnv) >> 15) * lLvl) >> 15;
+        mixR += (((lpr * s.leadEnv) >> 15) * lLvl) >> 15;
+        s.leadEnv = (s.leadEnv * lDec) >> 15;
+        s.leadFEnv = (s.leadFEnv * lFdec) >> 15;
+      } else if (doLead) s.leadEnv = 0;
+
+      if (s.liveFxMask & SYN_FX_DRIVE) {
+        const dl = clamp((mixL * 7) >> 2, -65535, 65535);
+        const dr = clamp((mixR * 7) >> 2, -65535, 65535);
+        let nl = clamp(dl >> 1, -32767, 32767);
+        let nr = clamp(dr >> 1, -32767, 32767);
+        nl = nl - ((((nl * nl) >> 15) * nl) >> 16);
+        nr = nr - ((((nr * nr) >> 15) * nr) >> 16);
+        mixL = clamp(nl << 1, -32767, 32767);
+        mixR = clamp(nr << 1, -32767, 32767);
+      }
+
+      outLR[2 * n] = clamp(outLR[2 * n] + mixL, -32767, 32767);
+      outLR[2 * n + 1] = clamp(outLR[2 * n + 1] + mixR, -32767, 32767);
+    }
+  }
+
+  fxProcess(outLR, nFrames) {
+    const fx = this.fx, bpm = clamp(this.mod.bpm | 0, 40, 240);
+    const effDrive = clamp(fx.drive + fx.modDrive, 0, 1023);
+    const effCrush = (fx.perfFlags & PERF_CRUSH_BLAST) ? 760 : fx.crush;
+    let effTilt = clamp(fx.tilt + fx.modTilt, 0, 1023), effTres = fx.tiltRes;
+    if (fx.perfFlags & PERF_LP_DIVE) { effTilt = 110; effTres = 760; }
+    else if (fx.perfFlags & PERF_HP_DROP) { effTilt = 910; effTres = 760; }
+
+    const tiltActive = (effTilt < 490 || effTilt > 534), tiltIsHp = effTilt > 534;
+    let a1T = 0, a2T = 0, a3T = 0, kT = 16384;
+    if (tiltActive) {
+      const resQ14 = 3276 + ((effTres * 11500) >> 10), k = 2 * (16384 - resQ14);
+      const cutPos = !tiltIsHp ? (240 + Math.floor((effTilt * 740) / 490)) : (120 + Math.floor(((effTilt - 535) * 760) / 488));
+      const g = lut256(SKR_TAN_Q14, cutPos), denom = 16384 + Math.floor((g * (g + k)) / 16384);
+      a1T = Math.floor((1 << 29) / denom); a2T = Math.floor((g * a1T) / 16384); a3T = Math.floor((g * a2T) / 16384); kT = k;
+    }
+
+    const beatSmp = Math.floor((44100 * 60) / bpm);
+    if (fx.liveMode !== fx.livePrevMode) {
+      let slice = beatSmp;
+      if (fx.liveMode === FX_LIVE_STUT_8) slice = beatSmp >> 1;
+      if (fx.liveMode === FX_LIVE_STUT_16) slice = beatSmp >> 2;
+      if (fx.liveMode === FX_LIVE_STUT_32) slice = beatSmp >> 3;
+      if (fx.liveMode === FX_LIVE_FREEZE) slice = 6000;
+      if (fx.liveMode === FX_LIVE_REVERSE) slice = 16000;
+      slice = clamp(slice, 400, SKR_FX_STUT_LEN - 8);
+      if (fx.livePrevMode === FX_LIVE_OFF && fx.liveMode !== FX_LIVE_OFF) {
+        fx.stutFreezeAnchor = fx.stutW; fx.stutPlayPos = 0;
+        fx.tapePosQ16 = (fx.stutW & SKR_FX_STUT_MASK) << 16; fx.tapeSpdQ16 = 65536;
+      }
+      fx.stutSliceLen = slice; fx.livePrevMode = fx.liveMode;
+    }
+
+    const chInc = (14600 + ((fx.chorusRate * fx.chorusRate) >> 1)) >>> 0;
+    const chDepthSmp = 20 + ((fx.chorusDepth * 180) >> 10), chMixQ15 = fx.chorusMix << 4;
+    const chFbkQ15 = (fx.chorusFbk > 800 ? 800 : fx.chorusFbk) << 5;
+    let gateDivSmp = beatSmp >> 1;
+    if (fx.gateMode === 2 || fx.gateMode === 4 || fx.gateMode === 5) gateDivSmp = beatSmp >> 2;
+    else if (fx.gateMode === 3) gateDivSmp = beatSmp >> 3;
+    if (gateDivSmp < 256) gateDivSmp = 256;
+    const panInc = (20000 + ((fx.autopan * 180000) >> 10)) >>> 0;
+
+    const effDelMix = (fx.perfFlags & PERF_ECHO_THROW) ? 840 : fx.delayMix;
+    const effDelFbk = (fx.perfFlags & PERF_ECHO_THROW) ? 840 : fx.delayFbk;
+    let delSmpL = 1200 + ((fx.delayTime * 14800) >> 10);
+    if (fx.delaySync === 1) delSmpL = beatSmp >> 2;
+    else if (fx.delaySync === 2) delSmpL = beatSmp >> 1;
+    else if (fx.delaySync === 3) delSmpL = (beatSmp * 3) >> 2;
+    else if (fx.delaySync >= 4) delSmpL = beatSmp;
+    delSmpL = clamp(delSmpL, 256, SKR_FX_DEL_LEN - 8);
+    const delSmpR = (delSmpL * 3) >> 2;
+    const delTgtLQ8 = delSmpL << 8, delTgtRQ8 = delSmpR << 8;
+    const delFbkQ15 = effDelFbk << 5, delDampQ15 = 32767 - fx.delayDamp * 28, delMixQ15 = effDelMix << 5;
+    const revFbkQ15 = 24000 + fx.revSize * 7, revDampQ15 = fx.revDamp * 26, revMixQ15 = fx.revMix << 5;
+
+    for (let n = 0; n < nFrames; n++) {
+      let l = clamp(outLR[2 * n], -32767, 32767), r = clamp(outLR[2 * n + 1], -32767, 32767);
+
+      if (effDrive > 0) {
+        const gain = 4096 + effDrive * 16;
+        const dl = skrTanhQ15(mulSr(l, gain, 13)), dr = skrTanhQ15(mulSr(r, gain, 13)), amt = effDrive << 4;
+        l += mulSr(dl - l, amt, 14); r += mulSr(dr - r, amt, 14);
+      }
+      if (fx.fold > 0) {
+        const gainQ10 = 1024 + fx.fold * 3;
+        let fl = mulSr(l, gainQ10, 10), fr = mulSr(r, gainQ10, 10);
+        while (fl > 32767 || fl < -32767) { if (fl > 32767) fl = 65534 - fl; if (fl < -32767) fl = -65534 - fl; }
+        while (fr > 32767 || fr < -32767) { if (fr > 32767) fr = 65534 - fr; if (fr < -32767) fr = -65534 - fr; }
+        const amt = fx.fold << 4; l += mulSr(fl - l, amt, 14); r += mulSr(fr - r, amt, 14);
+      }
+      if (fx.shimmer > 0) {
+        const al = l < 0 ? -l : l, ar = r < 0 ? -r : r;
+        const dAl = al - fx.shimPrevL, dAr = ar - fx.shimPrevR, amt = fx.shimmer << 4;
+        let lkL = fx.shimHpL >> 5, lkR = fx.shimHpR >> 5;
+        if (fx.shimHpL > 0 && !lkL) lkL = 1;
+        if (fx.shimHpR > 0 && !lkR) lkR = 1;
+        fx.shimPrevL = al; fx.shimPrevR = ar;
+        fx.shimHpL = clamp(dAl + fx.shimHpL - lkL, -32767, 32767);
+        fx.shimHpR = clamp(dAr + fx.shimHpR - lkR, -32767, 32767);
+        l = clamp(l + mulSr(fx.shimHpL, amt, 15), -32767, 32767);
+        r = clamp(r + mulSr(fx.shimHpR, amt, 15), -32767, 32767);
+      }
+      if (effCrush > 0) {
+        const holdN = 1 + (effCrush >> 6), shift = effCrush >> 7;
+        if (fx.crushCnt === 0) {
+          if (shift > 0) { const mask = ~((1 << (shift + 4)) - 1); fx.crushHoldL = l & mask; fx.crushHoldR = r & mask; }
+          else { fx.crushHoldL = l; fx.crushHoldR = r; }
+        }
+        fx.crushCnt++; if (fx.crushCnt >= holdN) fx.crushCnt = 0;
+        l = fx.crushHoldL; r = fx.crushHoldR;
+      }
+
+      if (tiltActive) {
+        const v0l = l >> 1, v0r = r >> 1, v3l = v0l - fx.tiltIc2L;
+        const bpl = Math.floor((a1T * fx.tiltIc1L + a2T * v3l) / 32768);
+        const lpl = fx.tiltIc2L + Math.floor((a2T * fx.tiltIc1L + a3T * v3l) / 32768);
+        const hpl = v0l - mulSr(kT, bpl, 14) - lpl;
+        fx.tiltIc1L = clamp(bpl + bpl - fx.tiltIc1L, -32767, 32767); fx.tiltIc2L = clamp(lpl + lpl - fx.tiltIc2L, -32767, 32767);
+        const v3r = v0r - fx.tiltIc2R;
+        const bpr = Math.floor((a1T * fx.tiltIc1R + a2T * v3r) / 32768);
+        const lpr = fx.tiltIc2R + Math.floor((a2T * fx.tiltIc1R + a3T * v3r) / 32768);
+        const hpr = v0r - mulSr(kT, bpr, 14) - lpr;
+        fx.tiltIc1R = clamp(bpr + bpr - fx.tiltIc1R, -32767, 32767); fx.tiltIc2R = clamp(lpr + lpr - fx.tiltIc2R, -32767, 32767);
+        l = clamp((tiltIsHp ? hpl : lpl) << 1, -32767, 32767); r = clamp((tiltIsHp ? hpr : lpr) << 1, -32767, 32767);
+      }
+
+      if (fx.chorusMix > 0) {
+        const cw = (fx.chorusW + 1) & SKR_FX_CHORUS_MASK;
+        const sL = SKR_SINE_Q15[(fx.chorusPh >>> 24) & 255], sR = SKR_SINE_Q15[((fx.chorusPh >>> 24) + 64) & 255];
+        const dLQ8 = ((40 + chDepthSmp) << 8) + (((sL + 32768) * chDepthSmp) >> 8);
+        const dRQ8 = ((40 + chDepthSmp) << 8) + (((sR + 32768) * chDepthSmp) >> 8);
+        const iL = dLQ8 >>> 8, fL = dLQ8 & 255, iR = dRQ8 >>> 8, fR = dRQ8 & 255;
+        const l0 = fx.chorusBuf[0][(cw - iL) & SKR_FX_CHORUS_MASK], l1 = fx.chorusBuf[0][(cw - iL - 1) & SKR_FX_CHORUS_MASK];
+        const r0 = fx.chorusBuf[1][(cw - iR) & SKR_FX_CHORUS_MASK], r1 = fx.chorusBuf[1][(cw - iR - 1) & SKR_FX_CHORUS_MASK];
+        const wetL = l0 + (((l1 - l0) * fL) >> 8), wetR = r0 + (((r1 - r0) * fR) >> 8);
+        fx.chorusBuf[0][cw] = clamp(l + ((wetL * chFbkQ15) >> 15), -32767, 32767);
+        fx.chorusBuf[1][cw] = clamp(r + ((wetR * chFbkQ15) >> 15), -32767, 32767);
+        fx.chorusW = cw; fx.chorusPh = (fx.chorusPh + chInc) >>> 0;
+        l = clamp(l + mulSr(wetL - l, chMixQ15, 15), -32767, 32767);
+        r = clamp(r + mulSr(wetR - r, chMixQ15, 15), -32767, 32767);
+      }
+
+      if (fx.gateMode > 0) {
+        fx.gateAcc++; if (fx.gateAcc >= gateDivSmp) { fx.gateAcc = 0; fx.gateStep = (fx.gateStep + 1) & 15; }
+        let open;
+        if (fx.gateMode === 4) open = (EUCLID_GATE_MASK >> fx.gateStep) & 1;
+        else if (fx.gateMode === 5) { if (fx.gateAcc === 0) fx.gateStep = this.xorshift32() & 1; open = fx.gateStep; }
+        else open = fx.gateAcc < (gateDivSmp >> 1) ? 1 : 0;
+        fx.gateEnvQ15 = open ? Math.min(32767, fx.gateEnvQ15 + 360) : Math.max(0, fx.gateEnvQ15 - 180);
+        l = mulSr(l, fx.gateEnvQ15, 15); r = mulSr(r, fx.gateEnvQ15, 15);
+      }
+      if (fx.autopan > 0) {
+        const sv = SKR_SINE_Q15[(fx.panPh >>> 24) & 255], dsv = mulSr(sv, fx.autopan, 10);
+        const gl = 32767 - (dsv > 0 ? dsv : 0), gr = 32767 + (dsv < 0 ? dsv : 0);
+        fx.panPh = (fx.panPh + panInc) >>> 0;
+        l = mulSr(l, gl, 15); r = mulSr(r, gr, 15);
+      }
+
+      if (fx.liveMode === FX_LIVE_OFF) {
+        const w = (fx.stutW + 1) & SKR_FX_STUT_MASK; fx.stutW = w; fx.stutBuf[0][w] = l; fx.stutBuf[1][w] = r;
+        if (fx.tapeSpdQ16 < 65536) fx.tapeSpdQ16 = Math.min(65536, fx.tapeSpdQ16 + 16);
+      } else if (fx.liveMode === FX_LIVE_TAPE_STOP) {
+        const idx0 = (fx.tapePosQ16 >> 16) & SKR_FX_STUT_MASK, idx1 = (idx0 + 1) & SKR_FX_STUT_MASK, frac = (fx.tapePosQ16 >> 8) & 255;
+        l = mulSr(fx.stutBuf[0][idx0] + (((fx.stutBuf[0][idx1] - fx.stutBuf[0][idx0]) * frac) >> 8), fx.tapeSpdQ16, 16);
+        r = mulSr(fx.stutBuf[1][idx0] + (((fx.stutBuf[1][idx1] - fx.stutBuf[1][idx0]) * frac) >> 8), fx.tapeSpdQ16, 16);
+        fx.tapePosQ16 += fx.tapeSpdQ16; if (fx.tapeSpdQ16 > 0) fx.tapeSpdQ16 = Math.max(0, fx.tapeSpdQ16 - 5);
+      } else if (fx.liveMode === FX_LIVE_REVERSE) {
+        const sl = fx.stutSliceLen, rp = (fx.stutFreezeAnchor - fx.stutPlayPos) & SKR_FX_STUT_MASK;
+        l = fx.stutBuf[0][rp]; r = fx.stutBuf[1][rp];
+        if (fx.stutPlayPos < 64) { l = (l * fx.stutPlayPos) >> 6; r = (r * fx.stutPlayPos) >> 6; }
+        else if (sl - fx.stutPlayPos < 64) { const f = sl - fx.stutPlayPos; l = (l * f) >> 6; r = (r * f) >> 6; }
+        fx.stutPlayPos = (fx.stutPlayPos + 1 >= sl) ? 0 : fx.stutPlayPos + 1;
+      } else {
+        const sl = fx.stutSliceLen, base = (fx.stutFreezeAnchor - sl) & SKR_FX_STUT_MASK, rp = (base + fx.stutPlayPos) & SKR_FX_STUT_MASK;
+        l = fx.stutBuf[0][rp]; r = fx.stutBuf[1][rp];
+        if (fx.stutPlayPos < 48) { const f = fx.stutPlayPos * 682; l = (l * f) >> 15; r = (r * f) >> 15; }
+        else if (sl - fx.stutPlayPos < 48) { const f = (sl - fx.stutPlayPos) * 682; l = (l * f) >> 15; r = (r * f) >> 15; }
+        fx.stutPlayPos = (fx.stutPlayPos + 1 >= sl) ? 0 : fx.stutPlayPos + 1;
+      }
+
+      if (effDelMix > 0) {
+        const dw = (fx.delW + 1) & SKR_FX_DEL_MASK;
+        fx.delCurLQ8 = (fx.delCurLQ8 + ((delTgtLQ8 - fx.delCurLQ8) >> 10)) >>> 0;
+        fx.delCurRQ8 = (fx.delCurRQ8 + ((delTgtRQ8 - fx.delCurRQ8) >> 10)) >>> 0;
+        const il = fx.delCurLQ8 >>> 8, fl = fx.delCurLQ8 & 255;
+        const ir = fx.delCurRQ8 >>> 8, fr = fx.delCurRQ8 & 255;
+        const l0 = fx.delBuf[0][(dw - il) & SKR_FX_DEL_MASK], l1 = fx.delBuf[0][(dw - il - 1) & SKR_FX_DEL_MASK];
+        const r0 = fx.delBuf[1][(dw - ir) & SKR_FX_DEL_MASK], r1 = fx.delBuf[1][(dw - ir - 1) & SKR_FX_DEL_MASK];
+        const tapL = l0 + (((l1 - l0) * fl) >> 8), tapR = r0 + (((r1 - r0) * fr) >> 8);
+        fx.delLpL += mulSr(tapL - fx.delLpL, delDampQ15, 15); fx.delLpR += mulSr(tapR - fx.delLpR, delDampQ15, 15);
+        fx.delW = dw; fx.delBuf[0][dw] = clamp(l + mulSr(fx.delLpR, delFbkQ15, 15), -32767, 32767);
+        fx.delBuf[1][dw] = clamp((r >> 1) + mulSr(fx.delLpL, delFbkQ15, 15), -32767, 32767);
+        l = clamp(l + mulSr(tapL, delMixQ15, 15), -32767, 32767); r = clamp(r + mulSr(tapR, delMixQ15, 15), -32767, 32767);
+      }
+
+      if (fx.revMix > 0) {
+        const inM = (l + r) >> 2; let accL = 0, accR = 0;
+        for (let i = 0; i < 8; i++) {
+          const ofs = REV_COMB_OFS[i], len = REV_COMB_LEN[i]; let pos = fx.revCombPos[i];
+          const outC = fx.revBuf[ofs + pos];
+          fx.revCombLp[i] = outC + mulSr(fx.revCombLp[i] - outC, revDampQ15, 15);
+          fx.revBuf[ofs + pos] = clamp(inM + mulSr(fx.revCombLp[i], revFbkQ15, 15), -32767, 32767);
+          pos++; if (pos >= len) pos = 0; fx.revCombPos[i] = pos;
+          if (i < 4) accL += outC; else accR += outC;
+        }
+        accL >>= 1; accR >>= 1;
+        for (let i = 0; i < 4; i++) {
+          const ofs = REV_AP_OFS[i], len = REV_AP_LEN[i]; let pos = fx.revApPos[i];
+          const bufV = fx.revBuf[ofs + pos], x = i < 2 ? accL : accR, y = bufV - x;
+          fx.revBuf[ofs + pos] = clamp(x + (bufV >> 1), -32767, 32767);
+          pos++; if (pos >= len) pos = 0; fx.revApPos[i] = pos;
+          if (i < 2) accL = clamp(y, -32767, 32767); else accR = clamp(y, -32767, 32767);
+        }
+        l = clamp(l + mulSr(accL, revMixQ15, 15), -32767, 32767); r = clamp(r + mulSr(accR, revMixQ15, 15), -32767, 32767);
+      }
+
+      outLR[2 * n] = l; outLR[2 * n + 1] = r;
+    }
+  }
+
+  renderInt32(outLR, nFrames) {
+    this.modTick(nFrames);
+    const vca = mulSr(this.patch.masterQ15, this.modAmpQ15, 15), topo = this.patch.topology;
+
+    for (let n = 0; n < nFrames; n++) {
+      let sumL = 0, sumR = 0;
+      const updInv = (n & 15) === 0;
+      if (this.ctrlRem === 0) { this.controlTick(); this.ctrlRem = SKR_CTRL_N; }
+      this.ctrlRem--;
+
+      for (let k = 0; k < SKR_NLEV; k++) this.yPrev[k] = this.y[k];
+      if ((n & 7) === 0) {
+        const sidx = this.scopeIdx & (SKR_SCOPE_PTS - 1);
+        for (let c = 0; c < SKR_NV; c++) {
+          this.scopeLpX[c] += (this.y[c * 2] - this.scopeLpX[c]) >> 1;
+          this.scopeLpY[c] += (this.y[c * 2 + 1] - this.scopeLpY[c]) >> 1;
+          this.scopeRingX[sidx][c] = clamp(this.scopeLpX[c], -24576, 24576);
+          this.scopeRingY[sidx][c] = clamp(this.scopeLpY[c], -24576, 24576);
+        }
+        this.scopeIdx = (sidx + 1) & (SKR_SCOPE_PTS - 1);
+      }
+
+      for (let c = 0; c < SKR_NV; c++) {
+        const pf = this.fmPosQ12[c], pa = this.amPosQ12[c];
+        const f0 = pf >> 12, f1 = f0 + 1 < SKR_NV ? f0 + 1 : f0, ff = pf & 4095;
+        const a0 = pa >> 12, a1 = a0 + 1 < SKR_NV ? a0 + 1 : a0, af = pa & 4095;
+
+        for (let k = 0; k < 2; k++) {
+          const lev = c * 2 + k, slot = 1 - k;
+          const mf = this.yPrev[f0 * 2 + slot] + mulSr(this.yPrev[f1 * 2 + slot] - this.yPrev[f0 * 2 + slot], ff, 12);
+          const ma = this.yPrev[a0 * 2 + slot] + mulSr(this.yPrev[a1 * 2 + slot] - this.yPrev[a0 * 2 + slot], af, 12);
+          const ratioQ15 = skrExp2Q15(mulSr(this.fmLogQ12, mf, 14));
+          let inc = Math.floor((this.baseInc[c] * ratioQ15) / 32768) >>> 0;
+          if (inc > 0x70000000) inc = 0x70000000;
+          const ph = (this.phase[lev] + inc) >>> 0; this.phase[lev] = ph;
+
+          let osc;
+          if (topo === TOPO_BARE) {
+            const x = (ph >>> 17) - 16384, ax = x < 0 ? -x : x;
+            osc = Math.floor((x * (16384 - ax)) / 4096);
+          } else {
+            osc = SKR_PULSE_Q14[ph >>> 24];
+          }
+
+          const amMod = clamp(16384 + mulSr(this.amDepthQ12, ma, 12), -49152, 49152);
+          osc = clamp(mulSr(mulSr(osc, this.ampQ14[c], 14), amMod, 14), -65536, 65536);
+
+          const d = this.readDelay(this.delayBuf[lev], this.delW[lev], this.delSmpQ8[c]);
+          const aAbs = Math.min(32768, d < 0 ? -d : d), envDec = mulSr(this.normEnv[lev], this.relCoefQ15, 15);
+          this.normEnv[lev] = aAbs > envDec ? aAbs : envDec;
+          const envE = clamp(this.normEnv[lev], this.nrmFloorQ14, 32768);
+          this.normSm[lev] += mulSr(envE - this.normSm[lev], this.smCoefQ15, 15);
+          if (this.normSm[lev] < 164) this.normSm[lev] = 164;
+          if (updInv) {
+            this.normInvQ15[lev] = Math.trunc((16384 * 32768) / this.normSm[lev]);
+          }
+
+          const r = clamp(Math.trunc((d * this.normInvQ15[lev]) / 32768), -24576, 24576);
+          this.y[lev] = r;
+
+          const fbSig = mulSr(r, this.fbkQ14[c], 14);
+          let loopSum;
+          if (topo === TOPO_PRE) { this.svfProcess(this.svfA[lev], osc, this.cutC[c]); loopSum = this.svfMorph(this.svfA[lev], this.typQ12[c]) + fbSig; }
+          else if (topo === TOPO_BARE) { loopSum = osc + fbSig; }
+          else if (topo === TOPO_FOLD) { this.svfProcess(this.svfA[lev], skrFoldQ14(osc + fbSig), this.cutC[c]); this.svfProcess(this.svfB[lev], this.svfA[lev].hp, this.lpC[c]); loopSum = this.svfB[lev].lp; }
+          else { this.svfProcess(this.svfA[lev], osc + fbSig, this.cutC[c]); this.svfProcess(this.svfB[lev], this.svfA[lev].hp, this.lpC[c]); loopSum = this.svfB[lev].lp; }
+
+          const w = (this.delW[lev] + 1) & SKR_DELAY_MASK;
+          this.delW[lev] = w;
+          if (!this.combFreeze) this.delayBuf[lev][w] = clamp(loopSum, -32767, 32767);
+
+          if (!((this.voiceMuteMask >> c) & 1)) {
+            if (k === 0) sumL += r; else sumR += r;
+          }
+        }
+      }
+
+      if (this.stereoWidth !== 512) {
+        const mid = (sumL + sumR) >> 1;
+        const side = ((sumL - sumR) * this.stereoWidth) >> 10;
+        sumL = mid + side; sumR = mid - side;
+      }
+
+      let leakL = this.dcyL >> 11, leakR = this.dcyR >> 11;
+      if (this.dcyL > 0 && !leakL) leakL = 1;
+      if (this.dcyR > 0 && !leakR) leakR = 1;
+      this.dcyL = sumL - this.dcxL + this.dcyL - leakL; this.dcxL = sumL;
+      this.dcyR = sumR - this.dcxR + this.dcyR - leakR; this.dcxR = sumR;
+
+      const outL = mulSr(skrTanhQ14(this.dcyL >> 2), vca, 14), outR = mulSr(skrTanhQ14(this.dcyR >> 2), vca, 14);
+      outLR[2 * n] += clamp(outL, -32767, 32767); outLR[2 * n + 1] += clamp(outR, -32767, 32767);
+    }
+
+    if (this.mod.trackMuteMask & 1) {
+      outLR.fill(0);
+    } else if (this.skrwMixLvl < 1020) {
+      const sm = this.skrwMixLvl << 5;
+      for (let i = 0; i < nFrames * 2; i++) outLR[i] = (outLR[i] * sm) >> 15;
+    }
+
+    const muteDrm = (this.mod.trackMuteMask & 2) !== 0;
+    const muteBass = (this.mod.trackMuteMask & 4) !== 0;
+    const muteLead = (this.mod.trackMuteMask & 8) !== 0;
+
+    const scAmt = (this.drums.liveFxMask & DRM_FX_SLAM) ? Math.max(this.drums.sidechain, 760) : this.drums.sidechain;
+    if (this.synth.toFx) this.synthRender(outLR, nFrames, muteBass, muteLead);
+    if (this.drums.toFx && scAmt > 0 && this.drums.bdEnv > 64) {
+      let sc = 32767 - (((this.drums.bdEnv >> 4) * scAmt) >> 6);
+      if (sc < 4096) sc = 4096;
+      for (let i = 0; i < nFrames * 2; i++) outLR[i] = (outLR[i] * sc) >> 15;
+    }
+    if (this.drums.toFx && !muteDrm) this.drumsRender(outLR, nFrames);
+
+    const savedPerf = this.fx.perfFlags;
+    if (this.synth.liveFxMask & SYN_FX_ECHO) this.fx.perfFlags |= PERF_ECHO_THROW;
+    this.fxProcess(outLR, nFrames);
+    this.fx.perfFlags = savedPerf;
+
+    if (!this.synth.toFx) this.synthRender(outLR, nFrames, muteBass, muteLead);
+    if (!this.drums.toFx && scAmt > 0 && this.drums.bdEnv > 64) {
+      let sc = 32767 - (((this.drums.bdEnv >> 4) * scAmt) >> 6);
+      if (sc < 4096) sc = 4096;
+      for (let i = 0; i < nFrames * 2; i++) outLR[i] = (outLR[i] * sc) >> 15;
+    }
+    if (!this.drums.toFx && !muteDrm) this.drumsRender(outLR, nFrames);
+
+    this.masterGlueProcess(outLR, nFrames, this.fx.masterGlue);
+
+    for (let c = 0; c < SKR_NV; c++) {
+      const vx = this.scopeLpX[c], vy = this.scopeLpY[c];
+      this.scopeX[c] = clamp(vx, -24576, 24576); this.scopeY[c] = clamp(vy, -24576, 24576);
+      this.voiceLvl[c] = ((this.voiceMuteMask >> c) & 1) ? 0 : (((vx < 0 ? -vx : vx) + (vy < 0 ? -vy : vy)) >> 1);
+    }
+  }
+
+  masterGlueProcess(outLR, nFrames, glue = this.fx.masterGlue) {
+    if (!glue) return;
+    const driveQ14 = 16384 + (clamp(glue | 0, 0, 1023) * 5);
+    for (let n = 0; n < nFrames * 2; n++) {
+      const x = (clamp(outLR[n], -32767, 32767) * driveQ14) >> 14;
+      const neg = x < 0;
+      let ax = neg ? -x : x;
+      if (ax > 24576) {
+        if (ax >= 40960) {
+          ax = 32767;
+        } else {
+          const e = ax - 24576;
+          ax = Math.min(32767, 24576 + e - ((e * e) >> 15));
+        }
+      }
+      outLR[n] = neg ? -ax : ax;
+    }
+  }
+}
