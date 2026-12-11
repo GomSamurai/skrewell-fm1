@@ -28,10 +28,10 @@ Inspired by the chaotic coupled-comb architecture of Native Instruments' *Skrewe
   - **4 Topologies (`ALGORITHM`):** `LOOP`, `PRE`, `BARE`, `FOLD` (West-Coast wavefolder inside the loop).
   - **4 Live Macros:** `PTCH`, `CUT`, `DEL`, and master chaos **`FLOW`** (interpolates 5 coupled global parameter pairs simultaneously), plus **Comb Freeze** and **Patch Morph / Randomize**.
   - **24 Factory Presets:** `STAGNUM` through `OMEGA`.
-- **3 Companion Algorithmic Engines (Zero Extra `.pool` RAM):**
-  - **Track 2 — 6-Voice Drum Kit:** `BD`, `SD`, `CH`, `OH`, `CP`, `PC` with multiple synthesized kits, sidechain ducking, and 5 momentary Live Drum FX (`FILL32`, `RATCHET`, `GRIT`, `NOKICK`, `SLAM!`).
-  - **Track 3 — Acid / Sub / Reese Bass:** PolyBLEP + resonant SVF with per-step `Slide` & `Accent`.
-  - **Track 4 — 3-Osc Chord / Bell / Pluck Lead:** PolyBLEP + chord lock (`CHRD`).
+- **3 Companion Algorithmic Engines (Zero Extra `.pool` RAM, Q24 ADSR & Cytomic ZDF SVF):**
+  - **Track 2 — 6-Voice Drum Machine (`ARP 2–4`):** `BD`, `SD`, `CH`, `OH` (6-osc TR-808 metallic matrix + choke), `CP` (4-slap handclap + resonant bandpass), `PC` (analog tom / 808 cowbell / FM clang) across 6 kits (`909CLB`, `808SUB`, `TECHNO`, `INDUS`, `BREAK`, `ACIDUB`), sidechain ducking, and 5 momentary Live Drum FX (`FILL32`, `RATCHET`, `GRIT`, `NOKICK`, `SLAM!`).
+  - **Track 3 — Gate-Held ADSR Bass (`ENV 3–4`):** `ACID`, `303SQ` (PWM), `SUB808`, `REESE`, `FMBAS` with Cytomic resonant ZDF filter, filter envelope depth, full ADSR, and legato 303 Slide.
+  - **Track 4 — 3-Voice Polyphonic Synth (`ENV 5–6`):** `SUPRSW`, `PAD`, `EPKEYS` (FM Rhodes), `BELL`, `PLUCK`, `ORGAN` with 3 independent polyphonic voices, stereo Cytomic ZDF filter, Chord Lock (`SEL`), and optional Arpeggiator driving.
 - **64-Step 4-Track Sequencer & Piano Rolls (`SEQ 1–5`):**
   - Banks **A / B / C / D** (`OCT- / OCT+` in `SEQ`, or auto-follow), 6×16 Drum Piano Roll, Euclidean/Chaos pattern generator (`REC`), live overdub, copy bank across `A..D`, probability & swing.
 - **5-Stage Stereo FX Rack (`FX 1–6`) & Live Performance (`FX + K1..12`):**
@@ -55,9 +55,9 @@ Inspired by the chaotic coupled-comb architecture of Native Instruments' *Skrewe
 | **`HOME + W1..W4`** | Quick-Mute tracks 1–4 (`SKRW`, `DRUM`, `BASS`, `LEAD`) from **any screen** |
 | **`HOME + W5` / `W6`** | Unmute all tracks / Toggle Comb Freeze |
 | **`HOME + W7`** *(or `SEL` on `HOME 1/4`)* | **Fullscreen 240×240 Visualizer** (exits cleanly with `HOME` or `SEL`) |
-| **Section buttons (`HOME..GLO`)** | Cycle **33 sub-pages** (re-press button or turn `SELECT`) |
+| **Section buttons (`HOME..GLO`)** | Cycle **34 sub-pages** (re-press button or turn `SELECT`) |
 | **`SEQ 2/5` & `ARP 2-4` (Drums)** | `B1–B6` select/audition `BD..PC`; `B7–B11` trigger Live Drum FX; `W1–W16` toggle steps or play pads |
-| **`SEQ 1/3/4` & `ENV 3-4` (Synths)** | `W1–W16` edit steps or play 16 quantized scale notes; `B1–B6` edit pitch/wave/lock; `B7–B11` trigger Live Synth FX (`OPEN`, `ACID!`, `OCT+1`, `DRIVE`, `ECHO!`) |
+| **`SEQ 1/3/4` & `ENV 3-6` (Synths)** | `W1–W16` edit steps or play Gate-Held Bass (`ENV 3–4`) / 3-Voice Poly Lead (`ENV 5–6`); `B1–B6` wave/patch; `B7–B11` Live Synth FX (`OPEN`, `ACID!`, `OCT+1`, `DRIVE`, `ECHO!`) |
 | **`FX + Keys 1..12`** | Momentary Live Stutter, Flow Surge, DJ Drops, Crush & Echo Throw |
 | **`SAVE` / `SAVE + K1..8`** | Tap `SAVE` to write Flash Slot · Hold `SAVE`/`SEL` + `K1..8` for RAM Scenes |
 

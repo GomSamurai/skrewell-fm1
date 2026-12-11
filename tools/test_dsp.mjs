@@ -235,14 +235,16 @@ for (let idx = 0; idx < SKR_PRESETS.length; idx++) {
   for (let i = 0; i < 40; i++) { if (i === 10) eng.trigBass(48, 1, 1); buf.fill(0); eng.renderInt32(buf, frames); }
   assert.equal(eng.synth.bassInc, eng.synth.bassTgtInc, 'Bass slide must converge exactly to target increment');
   eng.synth.bassDec = 180;
-  for (let i = 0; i < 60; i++) { buf.fill(0); eng.renderInt32(buf, frames); }
+  eng.relBass();
+  for (let i = 0; i < 80; i++) { buf.fill(0); eng.renderInt32(buf, frames); }
   const bassTail = statsFor(buf);
-  assert(bassTail.rmsL < 15, `Bass did not decay to silence: ${bassTail.rmsL}`);
+  assert(bassTail.rmsL < 15, `Bass did not decay to silence after relBass(): ${bassTail.rmsL}`);
 
-  // Test Poly/Chord/Pluck Lead (all 5 waveforms + leadRes) & clean silence decay
-  for (let lw = 0; lw < 5; lw++) {
+  // Test 3-Voice Poly Synth (all 6 patches + leadRes) & clean release decay
+  for (let lw = 0; lw < 6; lw++) {
     eng.synth.leadWave = lw;
     eng.synth.leadRes = 520;
+    eng.synth.leadAtk = 20;
     eng.synth.leadRel = 160;
     eng.trigLead(60 + lw * 2, lw >= 2 ? 1 : 0, 1);
     buf.fill(0);
@@ -251,9 +253,10 @@ for (let idx = 0; idx < SKR_PRESETS.length; idx++) {
     console.log(`Lead wave=${lw} RMS L=${lst.rmsL.toFixed(0)}, R=${lst.rmsR.toFixed(0)}`);
     assert(lst.rmsL > 80 && lst.rmsR > 80, `Lead wave=${lw} silent`);
   }
-  for (let i = 0; i < 70; i++) { buf.fill(0); eng.renderInt32(buf, frames); }
+  eng.relLead(0xff);
+  for (let i = 0; i < 120; i++) { buf.fill(0); eng.renderInt32(buf, frames); }
   const leadTail = statsFor(buf);
-  assert(leadTail.rmsL < 20 && leadTail.rmsR < 20, `Lead did not decay to silence: ${leadTail.rmsL}`);
+  assert(leadTail.rmsL < 20 && leadTail.rmsR < 20, `Lead did not decay to silence after relLead(): ${leadTail.rmsL}`);
 
   // Test full 4-track Groovebox + 64-step Bank cycling (patLen 16, 32, 48, 64) + Swing + Chaos Drift
   eng.voiceMuteMask = 0;
@@ -371,7 +374,7 @@ for (let idx = 0; idx < SKR_PRESETS.length; idx++) {
     e.voiceMuteMask = 0x0f;
     e.fx.delayMix = 0; e.fx.revMix = 0; e.fx.chorusMix = 0; e.fx.masterGlue = 0;
     e.drums.masterLvl = 0;
-    e.synth.bassLvl = 840; e.synth.bassWave = 1; e.synth.bassCut = 60;
+    e.synth.bassLvl = 640; e.synth.bassWave = 0; e.synth.bassCut = 320; e.synth.bassFEAmt = 0;
     e.synth.bassDec = 820; e.synth.bassSub = 0; e.synth.bassRes = res;
     e.trigBass(60, 0, 0);
     const b = new Int32Array(2048 * 2);
@@ -388,7 +391,7 @@ for (let idx = 0; idx < SKR_PRESETS.length; idx++) {
     e.voiceMuteMask = 0x0f;
     e.fx.delayMix = 0; e.fx.revMix = 0; e.fx.chorusMix = 0; e.fx.masterGlue = 0;
     e.drums.masterLvl = 0; e.synth.bassLvl = 0;
-    e.synth.leadLvl = 780; e.synth.leadWave = 0; e.synth.leadCut = 80;
+    e.synth.leadLvl = 640; e.synth.leadWave = 0; e.synth.leadCut = 340; e.synth.leadFEAmt = 0;
     e.synth.leadRel = 820; e.synth.leadRes = res;
     e.trigLead(72, 0, 1);
     const b = new Int32Array(2048 * 2);
@@ -477,7 +480,7 @@ for (let idx = 0; idx < SKR_PRESETS.length; idx++) {
   // 8d. SYN_FX_OPEN, SYN_FX_SCREAM, SYN_FX_OCT, SYN_FX_DRIVE on Bass & Lead
   const baseSyn = makeClean();
   baseSyn.drums.masterLvl = 0;
-  baseSyn.synth.bassCut = 100; baseSyn.synth.bassRes = 100;
+  baseSyn.synth.bassCut = 100; baseSyn.synth.bassRes = 100; baseSyn.synth.bassFEAmt = 0;
   baseSyn.trigBass(36, 0, 0);
   const bBase = new Int32Array(1024 * 2);
   baseSyn.renderInt32(bBase, 1024);
@@ -485,7 +488,7 @@ for (let idx = 0; idx < SKR_PRESETS.length; idx++) {
 
   const openSyn = makeClean();
   openSyn.drums.masterLvl = 0;
-  openSyn.synth.bassCut = 100; openSyn.synth.bassRes = 100;
+  openSyn.synth.bassCut = 100; openSyn.synth.bassRes = 100; openSyn.synth.bassFEAmt = 0;
   openSyn.synth.liveFxMask = SYN_FX_OPEN | SYN_FX_DRIVE;
   openSyn.trigBass(36, 0, 0);
   const bOpen = new Int32Array(1024 * 2);
@@ -528,6 +531,77 @@ for (let idx = 0; idx < SKR_PRESETS.length; idx++) {
   screamLead.renderInt32(bScr, 2048);
   assert(statsFor(bScr).rmsL > 400, 'SYN_FX_SCREAM+ECHO Lead output collapsed');
   console.log(`Live Drum & Synth FX verified: NoKick/Crush/Slam/Ratchet + Open(${stOpen.zcr.toFixed(0)}Hz)/Oct(${stOct.zcr.toFixed(0)}Hz)/Scream OK`);
+}
+
+// 9. Pro Drum Tails, Gate-Held Synth Sustain & 3-Voice Polyphony Suite
+{
+  const mkDry = () => {
+    const e = new SkrewellEngine();
+    e.voiceMuteMask = 0x0f;
+    e.fx.delayMix = 0; e.fx.revMix = 0; e.fx.chorusMix = 0; e.fx.masterGlue = 0;
+    return e;
+  };
+
+  // 9a. Kick, Snare, Open Hat & Clap sustain past realistic club tails
+  const dk = mkDry();
+  dk.triggerDrum(DRM_BIT_BD, 1);
+  const bdBuf = new Int32Array(8820 * 2); // 200 ms
+  dk.renderInt32(bdBuf, 8820);
+  const bdTailRms = statsFor(bdBuf.subarray(6600 * 2, 8800 * 2)).rmsL;
+  assert(bdTailRms > 1200, `Kick tail at 150-200ms too short/weak: ${bdTailRms.toFixed(1)}`);
+
+  const ds = mkDry();
+  ds.triggerDrum(DRM_BIT_SD, 1);
+  const sdBuf = new Int32Array(6615 * 2); // 150 ms
+  ds.renderInt32(sdBuf, 6615);
+  const sdTail = statsFor(sdBuf.subarray(3300 * 2, 6600 * 2));
+  assert(sdTail.rmsL > 450 && sdTail.zcr > 1200, `Snare wires must ring with bright ZCR at 75-150ms (rms=${sdTail.rmsL.toFixed(1)}, zcr=${sdTail.zcr.toFixed(0)})`);
+
+  const doh = mkDry();
+  doh.triggerDrum(DRM_BIT_OH, 1);
+  const ohBuf = new Int32Array(11025 * 2); // 250 ms
+  doh.renderInt32(ohBuf, 11025);
+  const ohTail = statsFor(ohBuf.subarray(8800 * 2, 11000 * 2));
+  assert(ohTail.rmsL > 300 && ohTail.zcr > 2500, `Open Hat must shimmer past 200ms (rms=${ohTail.rmsL.toFixed(1)}, zcr=${ohTail.zcr.toFixed(0)})`);
+
+  const dcp = mkDry();
+  dcp.triggerDrum(DRM_BIT_CP, 1);
+  const cpBuf = new Int32Array(8820 * 2); // 200 ms
+  dcp.renderInt32(cpBuf, 8820);
+  const cpTail = statsFor(cpBuf.subarray(5500 * 2, 8800 * 2)).rmsL;
+  assert(cpTail > 250, `Handclap tail at 125-200ms too short: ${cpTail.toFixed(1)}`);
+
+  // 9b. Bass sustains across 400 ms while key held, then decays cleanly on relBass()
+  const bs = mkDry();
+  bs.drums.masterLvl = 0;
+  bs.synth.bassWave = 0; bs.synth.bassCut = 620; bs.synth.bassSus = 780; bs.synth.bassDec = 400;
+  bs.trigBass(36, 0, 0);
+  const bSus = new Int32Array(17640 * 2); // 400 ms
+  bs.renderInt32(bSus, 17640);
+  const bSusRms = statsFor(bSus.subarray(13230 * 2, 17640 * 2)).rmsL;
+  assert(bSusRms > 3000, `Bass must sustain strongly while held at 300-400ms (rms=${bSusRms.toFixed(1)})`);
+  bs.relBass();
+  const bRel = new Int32Array(17640 * 2);
+  bs.renderInt32(bRel, 17640);
+  const bRelEnd = statsFor(bRel.subarray(15000 * 2, 17640 * 2)).rmsL;
+  assert(bRelEnd < 50, `Bass must decay after relBass() (end rms=${bRelEnd.toFixed(1)})`);
+
+  // 9c. 3-Voice Polyphonic Lead: hold C4+E4+G4 simultaneously, verify 3 voices active + sustain + individual release
+  const ls = mkDry();
+  ls.drums.masterLvl = 0; ls.synth.bassLvl = 0;
+  ls.synth.leadWave = 0; ls.synth.leadCut = 700; ls.synth.leadRel = 240;
+  ls.trigLead(60, 0, 1);
+  ls.trigLead(64, 0, 1);
+  ls.trigLead(67, 0, 1);
+  assert(ls.synth.lv.every((v) => v.stage !== 0), 'All 3 poly Lead voices must be active for triad');
+  const lSus = new Int32Array(17640 * 2); // 400 ms
+  ls.renderInt32(lSus, 17640);
+  const lSusRms = statsFor(lSus.subarray(13230 * 2, 17640 * 2)).rmsL;
+  assert(lSusRms > 2500, `Poly Lead must sustain strongly at 300-400ms (rms=${lSusRms.toFixed(1)})`);
+  ls.relLead(64);
+  assert.equal(ls.synth.lv.filter((v) => v.gate === 1).length, 2, 'Releasing one poly note must leave 2 notes gated');
+
+  console.log(`Suite 9 OK: BD_tail=${bdTailRms.toFixed(0)} SD_tail=${sdTail.rmsL.toFixed(0)}(${sdTail.zcr.toFixed(0)}Hz) OH_tail=${ohTail.rmsL.toFixed(0)} Bass_sus=${bSusRms.toFixed(0)} PolyLead_sus=${lSusRms.toFixed(0)}`);
 }
 
 console.log('ALL GoM EDITION MASTERPIECE WORKSTATION DSP CHECKS PASSED');

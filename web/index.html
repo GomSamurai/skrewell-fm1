@@ -484,24 +484,29 @@
           <div class="subpanel">
             <div class="section-title" style="color:var(--amber);">Track 3: Acid / Sub / Reese Bass Synth</div>
             <div class="param-row"><label>Onda</label>
-              <select id="synBassWave"><option value="0">SUB</option><option value="1" selected>SAW</option><option value="2">SQR</option><option value="3">FM-ACD</option><option value="4">REESE</option></select>
+              <select id="synBassWave"><option value="0" selected>ACID</option><option value="1">303SQ</option><option value="2">SUB808</option><option value="3">REESE</option><option value="4">FMBAS</option></select>
             </div>
-            <div class="param-row"><label>Cutoff</label><input type="range" id="synBassCut" min="0" max="1023" value="420"><span id="vSynBassCut">420</span></div>
-            <div class="param-row"><label>Resonance</label><input type="range" id="synBassRes" min="0" max="1023" value="540"><span id="vSynBassRes">540</span></div>
-            <div class="param-row"><label>Sub -1 Oct</label><input type="range" id="synBassSub" min="0" max="1023" value="240"><span id="vSynBassSub">240</span></div>
+            <div class="param-row"><label>Cutoff</label><input type="range" id="synBassCut" min="0" max="1023" value="320"><span id="vSynBassCut">320</span></div>
+            <div class="param-row"><label>Resonance</label><input type="range" id="synBassRes" min="0" max="1023" value="560"><span id="vSynBassRes">560</span></div>
+            <div class="param-row"><label>F.Env Amt</label><input type="range" id="synBassFEAmt" min="0" max="1023" value="680"><span id="vSynBassFEAmt">680</span></div>
+            <div class="param-row"><label>Attack</label><input type="range" id="synBassAtk" min="0" max="1023" value="15"><span id="vSynBassAtk">15</span></div>
             <div class="param-row"><label>Decay</label><input type="range" id="synBassDec" min="0" max="1023" value="480"><span id="vSynBassDec">480</span></div>
+            <div class="param-row"><label>Sustain</label><input type="range" id="synBassSus" min="0" max="1023" value="420"><span id="vSynBassSus">420</span></div>
+            <div class="param-row"><label>Sub -1 Oct</label><input type="range" id="synBassSub" min="0" max="1023" value="360"><span id="vSynBassSub">360</span></div>
           </div>
         </div>
         <div class="subpanel">
-          <div class="section-title" style="color:var(--pink);">Track 4: 3-Osc Poly / Chord / Bell / Pluck Lead Synth</div>
+          <div class="section-title" style="color:var(--pink);">Track 4: 3-Voice Poly Synth (Supersaw / Pad / EP Keys / Bell / Pluck / Organ)</div>
           <div class="grid-3">
-            <div class="param-row"><label>Modo</label>
-              <select id="synLeadWave"><option value="0">DETUNE</option><option value="1">FM-BEL</option><option value="2" selected>MIN-CH</option><option value="3">5TH-PD</option><option value="4">PLUCK</option></select>
+            <div class="param-row"><label>Patch</label>
+              <select id="synLeadWave"><option value="0" selected>SUPRSW</option><option value="1">PAD</option><option value="2">EPKEYS</option><option value="3">BELL</option><option value="4">PLUCK</option><option value="5">ORGAN</option></select>
             </div>
-            <div class="param-row"><label>Cutoff</label><input type="range" id="synLeadCut" min="0" max="1023" value="620"><span id="vSynLeadCut">620</span></div>
-            <div class="param-row"><label>Resonance</label><input type="range" id="synLeadRes" min="0" max="1023" value="280"><span id="vSynLeadRes">280</span></div>
-            <div class="param-row"><label>Detune</label><input type="range" id="synLeadDet" min="0" max="1023" value="340"><span id="vSynLeadDet">340</span></div>
+            <div class="param-row"><label>Cutoff</label><input type="range" id="synLeadCut" min="0" max="1023" value="540"><span id="vSynLeadCut">540</span></div>
+            <div class="param-row"><label>Resonance</label><input type="range" id="synLeadRes" min="0" max="1023" value="260"><span id="vSynLeadRes">260</span></div>
+            <div class="param-row"><label>Detune</label><input type="range" id="synLeadDet" min="0" max="1023" value="380"><span id="vSynLeadDet">380</span></div>
+            <div class="param-row"><label>Attack</label><input type="range" id="synLeadAtk" min="0" max="1023" value="40"><span id="vSynLeadAtk">40</span></div>
             <div class="param-row"><label>Release</label><input type="range" id="synLeadRel" min="0" max="1023" value="520"><span id="vSynLeadRel">520</span></div>
+            <div class="param-row"><label>F.Env Amt</label><input type="range" id="synLeadFEAmt" min="0" max="1023" value="520"><span id="vSynLeadFEAmt">520</span></div>
           </div>
           <div class="flex-row" id="synLiveFxBtns" style="margin-top:8px;">
             <span style="font-size:10px;color:var(--pink);">SYNTH LIVE FX (B7-B11):</span>
@@ -550,7 +555,7 @@
           <div class="subpanel">
             <div class="section-title" style="color:var(--cyan);">Drum Kit & Tono</div>
             <div class="param-row"><label>Kit</label>
-              <select id="drmKit"><option value="0">TECHNO</option><option value="1">808 SUB</option><option value="2">INDUS</option><option value="3">GLITCH</option><option value="4">909 CLUB</option><option value="5">ACID DUB</option></select>
+              <select id="drmKit"><option value="0" selected>909 CLUB</option><option value="1">808 SUB</option><option value="2">TECHNO</option><option value="3">INDUS</option><option value="4">BREAK</option><option value="5">ACID DUB</option></select>
             </div>
             <div class="param-row"><label>Kick Punch</label><input type="range" id="drmPunch" min="0" max="1023" value="560"><span id="vDrmPunch">560</span></div>
             <div class="param-row"><label>Kick Decay</label><input type="range" id="drmBdDecay" min="0" max="1023" value="520"><span id="vDrmBdDecay">520</span></div>
@@ -731,7 +736,7 @@ let patch = {
     delaySync: 0, delayTime: 360, delayFbk: 380, delayDamp: 450, delayMix: 0, revSize: 680, revDamp: 420, revMix: 0, masterGlue: 320,
   },
   drums: { kitId: 0, toFx: 1, bdPunch: 560, bdDecay: 520, sdSnap: 580, hatTone: 540, bdLvl: 940, sdLvl: 900, hatLvl: 820, percLvl: 880, drive: 220, sidechain: 0, masterLvl: 880 },
-  synth: { bassWave: 1, bassCut: 420, bassRes: 540, bassDec: 480, bassSub: 240, bassLvl: 840, toFx: 1, leadWave: 2, leadCut: 620, leadRes: 280, leadDet: 340, leadRel: 520, leadLvl: 780 },
+  synth: { bassWave: 0, bassCut: 320, bassRes: 560, bassAtk: 15, bassDec: 480, bassSus: 420, bassFEAmt: 680, bassSub: 360, bassLvl: 840, toFx: 1, leadWave: 0, leadCut: 540, leadRes: 260, leadDet: 380, leadAtk: 40, leadRel: 520, leadFEAmt: 520, leadLvl: 780 },
 };
 const lfos = [{ wave: 0, dst: 1, rate: 180, depth: 0 }, { wave: 1, dst: 3, rate: 320, depth: 0 }];
 let seqSteps = Array.from({ length: 64 }, () => ({ active: 0, noteOffset: 0, flowLock: -1, stutterLock: 0, accent: 0 }));
@@ -1041,8 +1046,8 @@ document.getElementById('btnTrigEnv').onclick = () => post({ type: 'trigEnv' });
 });
 document.getElementById('synBassWave').onchange = (e) => { patch.synth.bassWave = e.target.value | 0; post({ type:'setSynthParam', key:'bassWave', value: patch.synth.bassWave }); };
 document.getElementById('synLeadWave').onchange = (e) => { patch.synth.leadWave = e.target.value | 0; post({ type:'setSynthParam', key:'leadWave', value: patch.synth.leadWave }); };
-[['synBassCut','vSynBassCut','bassCut'],['synBassRes','vSynBassRes','bassRes'],['synBassSub','vSynBassSub','bassSub'],['synBassDec','vSynBassDec','bassDec'],
- ['synLeadCut','vSynLeadCut','leadCut'],['synLeadRes','vSynLeadRes','leadRes'],['synLeadDet','vSynLeadDet','leadDet'],['synLeadRel','vSynLeadRel','leadRel']].forEach(([id,vid,key]) => {
+[['synBassCut','vSynBassCut','bassCut'],['synBassRes','vSynBassRes','bassRes'],['synBassFEAmt','vSynBassFEAmt','bassFEAmt'],['synBassAtk','vSynBassAtk','bassAtk'],['synBassDec','vSynBassDec','bassDec'],['synBassSus','vSynBassSus','bassSus'],['synBassSub','vSynBassSub','bassSub'],
+ ['synLeadCut','vSynLeadCut','leadCut'],['synLeadRes','vSynLeadRes','leadRes'],['synLeadDet','vSynLeadDet','leadDet'],['synLeadAtk','vSynLeadAtk','leadAtk'],['synLeadRel','vSynLeadRel','leadRel'],['synLeadFEAmt','vSynLeadFEAmt','leadFEAmt']].forEach(([id,vid,key]) => {
   document.getElementById(id).oninput = (e) => { const v = e.target.value | 0; patch.synth[key] = v; document.getElementById(vid).textContent = v; post({ type:'setSynthParam', key, value: v }); };
 });
 
@@ -1320,15 +1325,25 @@ function updateKeyUI() {
   document.getElementById('valTrans').textContent = (st >= 0 ? '+' : '') + st + ' st';
   post({ type: 'setHeldMask', mask: heldMask });
 }
-document.getElementById('kbdTarget').onchange = (e) => { kbdTarget = e.target.value | 0; };
+const heldSynNotes = new Map();
+document.getElementById('kbdTarget').onchange = (e) => {
+  kbdTarget = e.target.value | 0;
+  post({ type: 'setKbdTarget', target: kbdTarget });
+  post({ type: 'relBass' });
+  post({ type: 'relLead', midiNote: 0xff });
+  heldSynNotes.clear();
+};
 function pressKey(k) {
   if (kbdTarget === 1) {
     const q = quantizeSt(k - 12, scaleId), bn = Math.max(24, Math.min(84, 41 + patch.transposeSt + q));
-    post({ type: 'trigBass', midiNote: bn, accent: k >= 12, slide: false, noteOfs: q });
+    const slide = heldSynNotes.size > 0;
+    heldSynNotes.set(k, bn);
+    post({ type: 'trigBass', midiNote: bn, accent: k >= 12, slide, noteOfs: q });
     if (liveRec && seqPlaying) post({ type: 'getPatch' });
     return;
   } else if (kbdTarget === 2) {
     const q = quantizeSt(k - 12, scaleId), ln = Math.max(36, Math.min(100, 65 + patch.transposeSt + q));
+    heldSynNotes.set(k, ln);
     post({ type: 'trigLead', midiNote: ln, chord: k >= 12, noteOfs: q });
     if (liveRec && seqPlaying) post({ type: 'getPatch' });
     return;
@@ -1340,6 +1355,19 @@ function pressKey(k) {
   updateKeyUI();
 }
 function releaseKey(k) {
+  if (kbdTarget === 1) {
+    heldSynNotes.delete(k);
+    if (heldSynNotes.size === 0) post({ type: 'relBass' });
+    return;
+  }
+  if (kbdTarget === 2) {
+    const ln = heldSynNotes.get(k);
+    if (ln !== undefined) {
+      heldSynNotes.delete(k);
+      post({ type: 'relLead', midiNote: k >= 12 ? 0xff : ln });
+    }
+    return;
+  }
   if (kbdTarget !== 0) return;
   if (!document.getElementById('chkChordLatch').checked && document.getElementById('arpMode').value !== '0') { heldMask &= ~(1 << k); updateKeyUI(); }
 }
@@ -1367,6 +1395,8 @@ window.addEventListener('keydown', (e) => {
 window.addEventListener('keyup', (e) => {
   if (e.key >= '1' && e.key <= '7' && !latchChk.checked) setLiveMode(0);
   if (e.key === '8' && !latchChk.checked) setSurge(false);
+  const k = qwertyMap[e.key.toLowerCase()];
+  if (k !== undefined) releaseKey(k);
 });
 
 // ---- AudioWorklet + WAV Export ----

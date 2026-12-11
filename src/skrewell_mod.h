@@ -160,6 +160,9 @@ typedef struct {
     uint8_t  live_rec;      /* 1 = real-time overdub into active track */
     uint8_t  ext_clk_active;/* 1 = external MIDI clock advances seq steps */
     volatile uint8_t ext_step_pulse; /* set every 6 MIDI clock ticks (1/16th) */
+    uint8_t  arp_target;    /* 0 = SKRW, 1 = BASS, 2 = LEAD */
+    uint32_t bass_gate_rem;
+    uint32_t lead_gate_rem;
     uint32_t fill_acc;
     uint32_t rng;
 } skr_mod_t;

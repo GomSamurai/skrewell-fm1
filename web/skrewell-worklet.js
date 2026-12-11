@@ -59,18 +59,31 @@ class SkrewellWorklet extends AudioWorkletProcessor {
         case 'setFillActive': m.fillActive = !!msg.active; break;
         case 'setLiveRec': m.liveRec = !!msg.active; break;
         case 'trigBass':
+          m.bassGateRem = 0;
           e.trigBass(msg.midiNote | 0, msg.accent ? 1 : 0, msg.slide ? 1 : 0);
           if (m.liveRec && m.seqPlaying && msg.noteOfs !== undefined) {
             m.bassSteps[m.seqStep].note = msg.noteOfs | 0;
             m.bassSteps[m.seqStep].flags = 1 | (msg.accent ? 4 : 0) | (msg.slide ? 2 : 0);
           }
           break;
+        case 'relBass':
+          m.bassGateRem = 0;
+          e.relBass();
+          break;
         case 'trigLead':
+          m.leadGateRem = 0;
           e.trigLead(msg.midiNote | 0, msg.chord ? 1 : 0, m.scaleId);
           if (m.liveRec && m.seqPlaying && msg.noteOfs !== undefined) {
             m.leadSteps[m.seqStep].note = msg.noteOfs | 0;
             m.leadSteps[m.seqStep].flags = 1 | (msg.chord ? 2 : 0);
           }
+          break;
+        case 'relLead':
+          m.leadGateRem = 0;
+          e.relLead(msg.midiNote ?? 0xff);
+          break;
+        case 'setKbdTarget':
+          m.arpTarget = (msg.target === 1 || msg.target === 2) ? msg.target : 0;
           break;
         case 'setMixer':
           if (msg.skrw !== undefined) e.skrwMixLvl = msg.skrw | 0;

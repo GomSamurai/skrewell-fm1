@@ -55,11 +55,21 @@ static volatile uint8_t  saving_mute = 0u;
 static volatile int16_t  wave_snap_l[64], wave_snap_r[64];
 
 static volatile uint8_t  trig_drm_mask = 0u, trig_drm_acc = 0u;
-static volatile uint8_t  trig_bass_req = 0u, trig_bass_note = 41u, trig_bass_acc = 0u, trig_bass_slide = 0u;
-static volatile uint8_t  trig_lead_req = 0u, trig_lead_note = 65u, trig_lead_chord = 0u;
-static volatile uint8_t  trig_env_req = 0u;
-static volatile int8_t   pend_preset = -1;
+enum {
+    SYN_EVT_BASS_ON  = 1,
+    SYN_EVT_BASS_OFF = 2,
+    SYN_EVT_LEAD_ON  = 3,
+    SYN_EVT_LEAD_OFF = 4,
+    SYN_EVT_BASS_AUD = 5,
+    SYN_EVT_LEAD_AUD = 6
+};
+typedef struct { uint8_t kind, note, f1, f2; } syn_evt_t;
+static volatile syn_evt_t syn_q[8];
+static volatile uint8_t   syn_q_r = 0u, syn_q_w = 0u;
+static volatile uint8_t   trig_env_req = 0u;
+static volatile int8_t    pend_preset = -1;
 static uint8_t last_syn_note = 41u;
+static uint8_t lead_key_note[27];
 static uint8_t seq_tool_trk = 4u; /* 0..3 single track, 4 = ALL */
 static uint8_t viz_fullscreen = 0u;
 static uint32_t viz_hud_ms = 0u;
@@ -146,24 +156,45 @@ static void req_drum(uint8_t mask, uint8_t acc)
     trig_drm_mask = (uint8_t)(trig_drm_mask | mask);
     RING_PUBLISH();
 }
+static void syn_q_push(uint8_t kind, uint8_t note, uint8_t f1, uint8_t f2)
+{
+    uint8_t nw = (uint8_t)((syn_q_w + 1u) & 7u);
+    if (nw == syn_q_r) return;
+    syn_q[syn_q_w].kind = kind;
+    syn_q[syn_q_w].note = note;
+    syn_q[syn_q_w].f1   = f1;
+    syn_q[syn_q_w].f2   = f2;
+    RING_PUBLISH();
+    syn_q_w = nw;
+    RING_PUBLISH();
+}
 static void req_bass(uint8_t note, uint8_t acc, uint8_t slide)
 {
     last_syn_note = note;
-    trig_bass_note = note;
-    trig_bass_acc = acc ? 1u : 0u;
-    trig_bass_slide = slide ? 1u : 0u;
-    RING_PUBLISH();
-    trig_bass_req = 1u;
-    RING_PUBLISH();
+    syn_q_push(SYN_EVT_BASS_ON, note, acc ? 1u : 0u, slide ? 1u : 0u);
+}
+static void req_bass_aud(uint8_t note, uint8_t acc, uint8_t slide)
+{
+    last_syn_note = note;
+    syn_q_push(SYN_EVT_BASS_AUD, note, acc ? 1u : 0u, slide ? 1u : 0u);
+}
+static void req_bass_rel(void)
+{
+    syn_q_push(SYN_EVT_BASS_OFF, 0u, 0u, 0u);
 }
 static void req_lead(uint8_t note, uint8_t chord)
 {
     last_syn_note = note;
-    trig_lead_note = note;
-    trig_lead_chord = chord ? 1u : 0u;
-    RING_PUBLISH();
-    trig_lead_req = 1u;
-    RING_PUBLISH();
+    syn_q_push(SYN_EVT_LEAD_ON, note, chord ? 1u : 0u, 0u);
+}
+static void req_lead_aud(uint8_t note, uint8_t chord)
+{
+    last_syn_note = note;
+    syn_q_push(SYN_EVT_LEAD_AUD, note, chord ? 1u : 0u, 0u);
+}
+static void req_lead_rel(uint8_t note)
+{
+    syn_q_push(SYN_EVT_LEAD_OFF, note, 0u, 0u);
 }
 
 static uint32_t midi_held_mask;
@@ -178,17 +209,19 @@ static void sync_held_mask(void)
 static void on_midi_note(uint32_t on, uint32_t note, uint32_t vel)
 {
     int32_t k = (int32_t)note - 53;
-    (void)vel;
-    if (on && page == PAGE_ARP && sub[PAGE_ARP] >= 1u) {
-        req_drum((uint8_t)(1u << (note % DRM_NUM_VOICES)), (uint8_t)(vel >= 100u));
+    if (page == PAGE_ARP && sub[PAGE_ARP] >= 1u) {
+        if (on) req_drum((uint8_t)(1u << (note % DRM_NUM_VOICES)), (uint8_t)(vel >= 100u));
         return;
     }
-    if (on && page == PAGE_ENV && sub[PAGE_ENV] == 2u) {
-        req_bass((uint8_t)(note < 24u ? 24u : (note > 84u ? 84u : note)), (uint8_t)(vel >= 100u), 0u);
+    if (page == PAGE_ENV && (sub[PAGE_ENV] == 2u || sub[PAGE_ENV] == 3u)) {
+        if (on) req_bass((uint8_t)(note < 24u ? 24u : (note > 84u ? 84u : note)), (uint8_t)(vel >= 100u), 0u);
+        else    req_bass_rel();
         return;
     }
-    if (on && page == PAGE_ENV && sub[PAGE_ENV] == 3u) {
-        req_lead((uint8_t)(note < 36u ? 36u : (note > 100u ? 100u : note)), (uint8_t)(vel >= 100u));
+    if (page == PAGE_ENV && sub[PAGE_ENV] >= 4u) {
+        uint8_t ln = (uint8_t)(note < 36u ? 36u : (note > 100u ? 100u : note));
+        if (on) req_lead(ln, (uint8_t)(vel >= 100u || syn_acc_lock));
+        else    req_lead_rel(syn_acc_lock ? 0xFFu : ln);
         return;
     }
     if (k < 0) k = ((k % 12) + 12) % 12;
@@ -262,15 +295,29 @@ static void app_audio(int32_t *out, uint32_t n)
         trig_drm_acc = 0u;
         skr_drums_trigger(&g_drums, dm, da);
     }
-    if (trig_bass_req) {
-        uint8_t bn = trig_bass_note, ba = trig_bass_acc, bs = trig_bass_slide;
-        trig_bass_req = 0u;
-        skr_synth_trig_bass(&g_syn, bn, ba, bs);
-    }
-    if (trig_lead_req) {
-        uint8_t ln = trig_lead_note, lc = trig_lead_chord;
-        trig_lead_req = 0u;
-        skr_synth_trig_lead(&g_syn, ln, lc, g_mod.scale_id);
+    while (syn_q_r != syn_q_w) {
+        syn_evt_t ev = syn_q[syn_q_r];
+        syn_q_r = (uint8_t)((syn_q_r + 1u) & 7u);
+        RING_PUBLISH();
+        if (ev.kind == SYN_EVT_BASS_ON) {
+            g_mod.bass_gate_rem = 0u;
+            skr_synth_trig_bass(&g_syn, ev.note, ev.f1, ev.f2);
+        } else if (ev.kind == SYN_EVT_BASS_AUD) {
+            g_mod.bass_gate_rem = 11025u;
+            skr_synth_trig_bass(&g_syn, ev.note, ev.f1, ev.f2);
+        } else if (ev.kind == SYN_EVT_BASS_OFF) {
+            g_mod.bass_gate_rem = 0u;
+            skr_synth_rel_bass(&g_syn);
+        } else if (ev.kind == SYN_EVT_LEAD_ON) {
+            g_mod.lead_gate_rem = 0u;
+            skr_synth_trig_lead(&g_syn, ev.note, ev.f1, g_mod.scale_id);
+        } else if (ev.kind == SYN_EVT_LEAD_AUD) {
+            g_mod.lead_gate_rem = 13230u;
+            skr_synth_trig_lead(&g_syn, ev.note, ev.f1, g_mod.scale_id);
+        } else if (ev.kind == SYN_EVT_LEAD_OFF) {
+            g_mod.lead_gate_rem = 0u;
+            skr_synth_rel_lead(&g_syn, ev.note);
+        }
     }
     skr_mod_tick(&g_mod, &g_eng, &g_fx, &g_drums, &g_syn, n);
 
@@ -440,7 +487,7 @@ static void apply_scene(const skr_scene_t *sc)
     g_mod.track_mute_mask = sc->track_mute_mask & 15u;
 }
 
-#define SKR_SAVE_VER 4u
+#define SKR_SAVE_VER 5u
 typedef struct {
     uint8_t ver, preset_idx, ch, oct, user_slot, viz_mode, scale_id, ui_theme;
     uint8_t perf_keys_mode, pat_len, swing, step_prob, bank_follow, drums_to_fx, synths_to_fx, sync_int;
@@ -450,9 +497,10 @@ typedef struct {
     uint8_t env_mode, arp_mode, arp_div, arp_oct;
     uint16_t env_atk, env_dec, env_sus, env_rel;
     int16_t env_flow;
-    /* Pro Drum & Synth tone parameters */
-    uint16_t bd_punch, bd_decay, sd_snap, hat_tone, bd_lvl, sd_lvl, hat_lvl, perc_lvl, drum_drv, sidechain;
-    uint16_t bass_cut, bass_res, bass_dec, bass_sub, lead_cut, lead_res, lead_det, lead_rel;
+    /* Pro Drum & Synth tone + ADSR parameters */
+    uint16_t bd_punch, bd_decay, sd_snap, hat_tone, drum_tune, bd_lvl, sd_lvl, hat_lvl, perc_lvl, drum_drv, sidechain;
+    uint16_t bass_cut, bass_res, bass_atk, bass_dec, bass_sus, bass_fenv, bass_sub;
+    uint16_t lead_cut, lead_res, lead_det, lead_atk, lead_rel, lead_fenv;
     /* Full 64-step 4-track pattern data */
     skr_seq_step_t  steps[SKR_SEQ_STEPS];
     uint8_t         drum_steps[SKR_SEQ_STEPS];
@@ -491,11 +539,13 @@ static void safe_save_user(uint32_t slot)
     blob.arp_mode = g_mod.arp.mode; blob.arp_div = g_mod.arp.div_idx; blob.arp_oct = g_mod.arp.octaves;
 
     blob.bd_punch = g_drums.bd_punch; blob.bd_decay = g_drums.bd_decay;
-    blob.sd_snap = g_drums.sd_snap; blob.hat_tone = g_drums.hat_tone;
+    blob.sd_snap = g_drums.sd_snap; blob.hat_tone = g_drums.hat_tone; blob.drum_tune = g_drums.tune;
     blob.bd_lvl = g_drums.bd_lvl; blob.sd_lvl = g_drums.sd_lvl; blob.hat_lvl = g_drums.hat_lvl;
     blob.perc_lvl = g_drums.perc_lvl; blob.drum_drv = g_drums.drive; blob.sidechain = g_drums.sidechain;
-    blob.bass_cut = g_syn.bass_cut; blob.bass_res = g_syn.bass_res; blob.bass_dec = g_syn.bass_dec; blob.bass_sub = g_syn.bass_sub;
-    blob.lead_cut = g_syn.lead_cut; blob.lead_res = g_syn.lead_res; blob.lead_det = g_syn.lead_det; blob.lead_rel = g_syn.lead_rel;
+    blob.bass_cut = g_syn.bass_cut; blob.bass_res = g_syn.bass_res; blob.bass_atk = g_syn.bass_atk;
+    blob.bass_dec = g_syn.bass_dec; blob.bass_sus = g_syn.bass_sus; blob.bass_fenv = g_syn.bass_fenv_amt; blob.bass_sub = g_syn.bass_sub;
+    blob.lead_cut = g_syn.lead_cut; blob.lead_res = g_syn.lead_res; blob.lead_det = g_syn.lead_det;
+    blob.lead_atk = g_syn.lead_atk; blob.lead_rel = g_syn.lead_rel; blob.lead_fenv = g_syn.lead_fenv_amt;
 
     for (i = 0; i < SKR_SEQ_STEPS; i++) {
         blob.steps[i] = g_mod.steps[i];
@@ -524,6 +574,7 @@ static void safe_load_user(uint32_t slot)
         RING_PUBLISH();
         fm1_delay_ms(10);
         apply_scene(&blob.scene);
+        g_syn.lead_wave = blob.scene.lead_wave % SYN_NUM_LWAVES;
         for (i = 0; i < SKR_NUM_LFOS; i++) g_mod.lfo[i] = blob.lfo[i];
         g_mod.env.mode = blob.env_mode; g_mod.env.attack = blob.env_atk; g_mod.env.decay = blob.env_dec;
         g_mod.env.sustain = blob.env_sus; g_mod.env.release = blob.env_rel; g_mod.env.env_to_flow = blob.env_flow;
@@ -544,11 +595,13 @@ static void safe_load_user(uint32_t slot)
         clock_set_sync(blob.sync_int);
 
         g_drums.bd_punch = blob.bd_punch; g_drums.bd_decay = blob.bd_decay;
-        g_drums.sd_snap = blob.sd_snap; g_drums.hat_tone = blob.hat_tone;
+        g_drums.sd_snap = blob.sd_snap; g_drums.hat_tone = blob.hat_tone; g_drums.tune = blob.drum_tune;
         g_drums.bd_lvl = blob.bd_lvl; g_drums.sd_lvl = blob.sd_lvl; g_drums.hat_lvl = blob.hat_lvl;
         g_drums.perc_lvl = blob.perc_lvl; g_drums.drive = blob.drum_drv; g_drums.sidechain = blob.sidechain;
-        g_syn.bass_cut = blob.bass_cut; g_syn.bass_res = blob.bass_res; g_syn.bass_dec = blob.bass_dec; g_syn.bass_sub = blob.bass_sub;
-        g_syn.lead_cut = blob.lead_cut; g_syn.lead_res = blob.lead_res; g_syn.lead_det = blob.lead_det; g_syn.lead_rel = blob.lead_rel;
+        g_syn.bass_cut = blob.bass_cut; g_syn.bass_res = blob.bass_res; g_syn.bass_atk = blob.bass_atk;
+        g_syn.bass_dec = blob.bass_dec; g_syn.bass_sus = blob.bass_sus; g_syn.bass_fenv_amt = blob.bass_fenv; g_syn.bass_sub = blob.bass_sub;
+        g_syn.lead_cut = blob.lead_cut; g_syn.lead_res = blob.lead_res; g_syn.lead_det = blob.lead_det;
+        g_syn.lead_atk = blob.lead_atk; g_syn.lead_rel = blob.lead_rel; g_syn.lead_fenv_amt = blob.lead_fenv;
 
         for (i = 0; i < SKR_SEQ_STEPS; i++) {
             g_mod.steps[i] = blob.steps[i];
@@ -567,7 +620,7 @@ static void safe_load_user(uint32_t slot)
 /* ---- Colours, Themes, Pages & String Helpers */
 enum { VIZ_XY = 0, VIZ_VECTOR = 1, VIZ_SCOPE = 2, VIZ_SPEC = 3, VIZ_RADAR = 4, VIZ_COUNT = 5 };
 
-static const uint8_t SUB_COUNT[8] = {4u, 3u, 6u, 3u, 5u, 4u, 5u, 3u};
+static const uint8_t SUB_COUNT[8] = {4u, 3u, 6u, 3u, 6u, 4u, 5u, 3u};
 
 static const char *const PAGE_TAG[8]   = {"HM", "ED", "FX", "LF", "EN", "AR", "SQ", "GL"};
 static const char *const TOPO_NAME[4]  = {"LOOP", "PRE ", "BARE", "FOLD"};
@@ -580,9 +633,9 @@ static const char *const ARP_DNAME[4]  = {"1/4", "1/8", "1/16", "1/32"};
 static const char *const SCALE_NAME[7] = {"CHROM", "MINOR", "DORIAN", "PHRYG", "PENT", "WHOLE", "5THS"};
 static const char *const GATE_NAME[6]  = {"OFF", "1/8", "1/16", "1/32", "EUCL", "CHS"};
 static const char *const LIVE_NAME[8]  = {"OFF", "ST1/4", "ST1/8", "ST1/16", "ST1/32", "FREEZ", "REV", "TAPE"};
-static const char *const KIT_NAME[6]   = {"TECHNO", "808", "INDUS", "GLITCH", "909", "ACID"};
-static const char *const BWAVE_NAME[5] = {"SUB", "SAW", "SQR", "FMACD", "REESE"};
-static const char *const LWAVE_NAME[5] = {"DETUN", "FMBEL", "MINCH", "5THPD", "PLUCK"};
+static const char *const KIT_NAME[6]   = {"909CLB", "808SUB", "TECHNO", "INDUS", "BREAK", "ACIDUB"};
+static const char *const BWAVE_NAME[5] = {"ACID", "303SQ", "SUB808", "REESE", "FMBAS"};
+static const char *const LWAVE_NAME[6] = {"SUPRSW", "PAD", "EPKEYS", "BELL", "PLUCK", "ORGAN"};
 static const char *const DSYNC_NAME[5] = {"FREE", "1/16", "1/8", "3/16", "1/4"};
 static const char *const TRK_NAME[5]   = {"SKRW", "DRUM", "BASS", "LEAD", "ALL"};
 static const char *const LANE_NAME[6]  = {"BD", "SD", "CH", "OH", "CP", "PC"};
@@ -1592,7 +1645,7 @@ static void draw_synth_stage(uint8_t is_lead)
     const char *sfx = syn_fx_label(g_syn.live_fx_mask);
     int32_t env_w, cut_w, res_w;
     uint16_t col = is_lead ? SK_PNK : SK_AMB;
-    const char *wname = is_lead ? LWAVE_NAME[g_syn.lead_wave % 5u] : BWAVE_NAME[g_syn.bass_wave % 5u];
+    const char *wname = is_lead ? LWAVE_NAME[g_syn.lead_wave % SYN_NUM_LWAVES] : BWAVE_NAME[g_syn.bass_wave % SYN_NUM_BWAVES];
     int32_t env_v = is_lead ? g_syn.lead_env : g_syn.bass_env;
     int32_t cut_v = is_lead ? g_syn.lead_cut : g_syn.bass_cut;
     int32_t res_v = is_lead ? g_syn.lead_res : g_syn.bass_res;
@@ -1621,6 +1674,13 @@ static void draw_synth_stage(uint8_t is_lead)
     cv_text_over(14, 30, &FONT_S, "ENV", SK_DIM);
     cv_rect(64, 34, 140, 8, SK_CARD);
     if (env_w > 0) cv_rect(64, 34, env_w, 8, col);
+    if (is_lead) {
+        uint32_t vi;
+        for (vi = 0u; vi < SYN_LEAD_VOICES; vi++) {
+            uint16_t vc = (g_syn.lv[vi].stage != SYN_ST_IDLE) ? col : SK_CARD;
+            cv_rect(210 + (int32_t)vi * 7, 34, 5, 8, vc);
+        }
+    }
 
     cv_text_over(14, 47, &FONT_S, "CUT", SK_DIM);
     cv_rect(64, 51, 140, 8, SK_CARD);
@@ -1630,7 +1690,7 @@ static void draw_synth_stage(uint8_t is_lead)
     cv_rect(64, 68, 140, 8, SK_CARD);
     if (res_w > 0) cv_rect(64, 68, res_w, 8, SK_CYA);
 
-    cv_text_cx(120, 89, &FONT_S, "W:SCL B1-5:WAV B6:LK B7-11:SFX", SK_DIM);
+    cv_text_cx(120, 89, &FONT_S, is_lead ? "W:PLAY B1-6:PAT B7-11:SFX" : "W:PLAY B1-5:WV B6:ACC B7-11:FX", SK_DIM);
     cv_blit(0u, 32u);
 }
 
@@ -1879,7 +1939,7 @@ static void draw_help_overlay(void)
         cv_blit(0u, 28u);
 
         cv_begin(240u, 96u, SK_BG);
-        draw_help_row(4,  "ENV 3/4",  "W:SCALE B:WAV/SFX", SK_TXT);
+        draw_help_row(4,  "ENV 3-6",  "BASS+POLY LEAD", SK_TXT);
         draw_help_row(26, "EDIT 1-3", "BARS/MUTE/TOPO(4)", SK_TXT);
         draw_help_row(48, "GLO 1-3",  "BPM+SYN/THM/FLASH", SK_AMB);
         draw_help_row(70, "HOLD HM",  "RELEASE TO EXIT", SK_DIM);
@@ -2090,7 +2150,7 @@ static void draw_page_dock(void)
         }
     } else if (page == PAGE_ENV) {
         if (sp == 0u) {
-            p = put_str(st, "ENV 1/5 "); put_str(p, ENV_MNAME[g_mod.env.mode % 3u]);
+            p = put_str(st, "ENV 1/6 "); put_str(p, ENV_MNAME[g_mod.env.mode % 3u]);
             dock_card_t c[4] = {
                 {"MODE", g_mod.env.mode,    0, 2, ENV_MNAME[g_mod.env.mode % 3u], 1u},
                 {"ATK",  g_mod.env.attack,  0, 1023, 0, 0u},
@@ -2105,26 +2165,29 @@ static void draw_page_dock(void)
                 {"TRIG", (int32_t)(g_mod.env.level_q15 >> 5), 0, 1023, "HIT", 0u},
                 {"SURG", g_mod.flow_surge,      0, 1, g_mod.flow_surge ? "ON" : "OFF", g_mod.flow_surge},
             };
-            draw_dock_cards("ENV 2/5 SUS, TRIG & FLOW", c);
+            draw_dock_cards("ENV 2/6 SUS, TRIG & FLOW", c);
         } else if (sp == 2u) {
             dock_card_t c[4] = {
-                {"WAVE", g_syn.bass_wave, 0, 4, BWAVE_NAME[g_syn.bass_wave % 5u], 1u},
-                {"CUT",  g_syn.bass_cut,  0, 1023, 0, 0u},
-                {"RES",  g_syn.bass_res,  0, 1023, 0, 0u},
-                {"SUB",  g_syn.bass_sub,  0, 1023, 0, 0u},
+                {"WAVE", g_syn.bass_wave,     0, 4, BWAVE_NAME[g_syn.bass_wave % SYN_NUM_BWAVES], 1u},
+                {"CUT",  g_syn.bass_cut,      0, 1023, 0, 0u},
+                {"RES",  g_syn.bass_res,      0, 1023, 0, 0u},
+                {"FENV", g_syn.bass_fenv_amt, 0, 1023, 0, 0u},
             };
-            draw_dock_cards("ENV 3/5 BASS (W:SCL B:WV/FX)", c);
+            draw_dock_cards("ENV 3/6 BASS TONE (W:PLAY)", c);
         } else if (sp == 3u) {
+            draw_dock("ENV 4/6 BASS ADSR & SUB", "B.AT", g_syn.bass_atk, "B.DC", g_syn.bass_dec,
+                      "B.SU", g_syn.bass_sus, "SUB", g_syn.bass_sub, 1023);
+        } else if (sp == 4u) {
             dock_card_t c[4] = {
-                {"WAVE", g_syn.lead_wave, 0, 4, LWAVE_NAME[g_syn.lead_wave % 5u], 1u},
-                {"CUT",  g_syn.lead_cut,  0, 1023, 0, 0u},
-                {"RES",  g_syn.lead_res,  0, 1023, 0, 0u},
-                {"DET",  g_syn.lead_det,  0, 1023, 0, 0u},
+                {"PTCH", g_syn.lead_wave,     0, 5, LWAVE_NAME[g_syn.lead_wave % SYN_NUM_LWAVES], 1u},
+                {"CUT",  g_syn.lead_cut,      0, 1023, 0, 0u},
+                {"RES",  g_syn.lead_res,      0, 1023, 0, 0u},
+                {"DET",  g_syn.lead_det,      0, 1023, 0, 0u},
             };
-            draw_dock_cards("ENV 4/5 LEAD (W:SCL B:WV/FX)", c);
+            draw_dock_cards("ENV 5/6 LEAD TONE (SEL:CHD)", c);
         } else {
-            draw_dock("ENV 5/5 SYNTH MIX & DECAY", "B.LV", g_syn.bass_lvl, "L.LV", g_syn.lead_lvl,
-                      "B.DEC", g_syn.bass_dec, "L.REL", g_syn.lead_rel, 1023);
+            draw_dock("ENV 6/6 LEAD ENV & MIX", "L.AT", g_syn.lead_atk, "L.RL", g_syn.lead_rel,
+                      "L.FE", g_syn.lead_fenv_amt, "L.LV", g_syn.lead_lvl, 1023);
         }
     } else if (page == PAGE_ARP) {
         if (sp == 0u) {
@@ -2191,7 +2254,7 @@ static void draw_active_stage(void)
     else if (page == PAGE_SEQ) draw_seq_stage();
     else if (page == PAGE_HOME && sub[PAGE_HOME] == 1u) draw_mixer_stage();
     else if (page == PAGE_ARP && sub[PAGE_ARP] >= 1u) draw_drum_stage();
-    else if (page == PAGE_ENV && (sub[PAGE_ENV] == 2u || sub[PAGE_ENV] == 3u)) draw_synth_stage(sub[PAGE_ENV] == 3u);
+    else if (page == PAGE_ENV && sub[PAGE_ENV] >= 2u) draw_synth_stage(sub[PAGE_ENV] >= 4u);
     else draw_visualizer_stage();
 }
 
@@ -2242,15 +2305,15 @@ static void audition_seq_step(uint32_t trk, uint32_t abs_s)
         if (bs->flags & STEP_BASS_ACT) {
             int32_t bn = 41 + (int32_t)g_eng.patch.transpose_st + (int32_t)bs->note;
             if (bn < 24) bn = 24; else if (bn > 84) bn = 84;
-            req_bass((uint8_t)bn, (uint8_t)((bs->flags & STEP_BASS_ACC) ? 1u : 0u),
-                     (uint8_t)((bs->flags & STEP_BASS_SLIDE) ? 1u : 0u));
+            req_bass_aud((uint8_t)bn, (uint8_t)((bs->flags & STEP_BASS_ACC) ? 1u : 0u),
+                         (uint8_t)((bs->flags & STEP_BASS_SLIDE) ? 1u : 0u));
         }
     } else {
         const skr_lead_step_t *ls = &g_mod.lead_steps[abs_s];
         if (ls->flags & STEP_LEAD_ACT) {
             int32_t ln = 65 + (int32_t)g_eng.patch.transpose_st + (int32_t)ls->note;
             if (ln < 36) ln = 36; else if (ln > 100) ln = 100;
-            req_lead((uint8_t)ln, (uint8_t)((ls->flags & STEP_LEAD_CHORD) ? 1u : 0u));
+            req_lead_aud((uint8_t)ln, (uint8_t)((ls->flags & STEP_LEAD_CHORD) ? 1u : 0u));
         }
     }
 }
@@ -2394,6 +2457,8 @@ static void app_main(void)
         if (b & (1u << BTN_SEL))  sel_combo_used = 0u;
         if (b & (1u << BTN_FX))   fx_combo_used = 0u;
         if (b & (1u << BTN_EDIT)) edit_combo_used = 0u;
+        g_mod.arp_target = (page == PAGE_ENV && (sub[PAGE_ENV] == 2u || sub[PAGE_ENV] == 3u)) ? 1u
+                         : ((page == PAGE_ENV && sub[PAGE_ENV] >= 4u) ? 2u : 0u);
         syn_held_mask &= keys;
 
         /* Momentary Black-Key FX (auto-cleared cleanly when keys released or changing mode/combo) */
@@ -2408,7 +2473,7 @@ static void app_main(void)
         }
 
         if (!viz_fullscreen && !fx_held && !save_held && !sel_held && !edit_held && !home_held &&
-            ((page == PAGE_ENV && (sub[PAGE_ENV] == 2u || sub[PAGE_ENV] == 3u)) ||
+            ((page == PAGE_ENV && sub[PAGE_ENV] >= 2u) ||
              (page == PAGE_SEQ && (sub[PAGE_SEQ] == 0u || sub[PAGE_SEQ] == 2u || sub[PAGE_SEQ] == 3u)))) {
             uint8_t sfx = 0u;
             for (k = 0u; k < 5u; k++) if ((keys >> BLACK_KEYS[6u + k]) & 1u) sfx |= (uint8_t)(1u << k);
@@ -2572,51 +2637,77 @@ static void app_main(void)
                     dirty_stage = dirty_dock = 1u;
                 }
             }
-        } else if (!viz_fullscreen && page == PAGE_ENV && (sub[PAGE_ENV] == 2u || sub[PAGE_ENV] == 3u) && !fx_held && (down || up)) {
-            /* Companion Synths: B1-5=Wave, B6=Acc/Chord Lock, B7-11=Live Synth FX, W1-16=Scale Play + Overdub */
-            uint8_t is_bass = (sub[PAGE_ENV] == 2u) ? 1u : 0u;
+        } else if (!viz_fullscreen && page == PAGE_ENV && sub[PAGE_ENV] >= 2u && !fx_held && (down || up)) {
+            /* Companion Synths (ENV 3..4 = Bass, ENV 5..6 = 3-Voice Poly Lead):
+             *   Bass: B1-5=Wave, B6=Acc Lock, B7-11=Live FX, W1-16=Gate/Slide Play
+             *   Lead: B1-6=Patch (SUPRSW..ORGAN), SEL=Chord Lock, B7-11=Live FX, W1-16=Poly Play */
+            uint8_t is_lead = (sub[PAGE_ENV] >= 4u) ? 1u : 0u;
+            uint8_t max_blk = is_lead ? 6 : 5;
             if (down) {
                 for (k = 0u; k < 27u; k++) {
                     if ((down >> k) & 1u) {
                         int32_t wi = key_to_white(k), bi = key_to_black(k);
-                        if (bi >= 0 && bi < 5) {
-                            if (is_bass) {
+                        if (bi >= 0 && bi < max_blk) {
+                            if (!is_lead) {
                                 int32_t bn = 41 + (int32_t)g_eng.patch.transpose_st;
                                 if (bn < 24) bn = 24; else if (bn > 84) bn = 84;
                                 g_syn.bass_wave = (uint8_t)bi;
-                                req_bass((uint8_t)bn, syn_acc_lock, 0u);
+                                req_bass_aud((uint8_t)bn, syn_acc_lock, 0u);
                             } else {
                                 int32_t ln = 65 + (int32_t)g_eng.patch.transpose_st;
                                 if (ln < 36) ln = 36; else if (ln > 100) ln = 100;
                                 g_syn.lead_wave = (uint8_t)bi;
-                                req_lead((uint8_t)ln, syn_acc_lock);
+                                req_lead_aud((uint8_t)ln, syn_acc_lock);
                             }
                             dirty_stage = dirty_dock = 1u;
-                        } else if (bi == 5) {
+                        } else if (!is_lead && bi == 5) {
                             syn_acc_lock ^= 1u;
-                            set_banner(is_bass ? (syn_acc_lock ? "BASS ACCENT ON" : "BASS ACCENT OFF")
-                                               : (syn_acc_lock ? "LEAD CHORD ON"  : "LEAD CHORD OFF"));
+                            set_banner(syn_acc_lock ? "BASS ACCENT ON" : "BASS ACCENT OFF");
                             dirty_stage = 1u;
                         } else if (wi >= 0) {
                             int8_t q = scale_degree_semitone(wi - 7, g_mod.scale_id);
+                            uint8_t had_prev = (syn_held_mask != 0u) ? 1u : 0u;
                             syn_held_mask |= (1u << k);
-                            if (is_bass) {
+                            if (g_mod.arp.mode != ARP_OFF) {
+                                panel_held_mask |= (1u << k);
+                                sync_held_mask();
+                            } else if (!is_lead) {
                                 int32_t bn = 41 + (int32_t)g_eng.patch.transpose_st + (int32_t)q;
                                 if (bn < 24) bn = 24; else if (bn > 84) bn = 84;
-                                req_bass((uint8_t)bn, syn_acc_lock, 0u);
+                                req_bass((uint8_t)bn, syn_acc_lock, had_prev);
                                 if (g_mod.live_rec && g_mod.seq_playing) {
                                     g_mod.bass_steps[g_mod.seq_step].note = q;
-                                    g_mod.bass_steps[g_mod.seq_step].flags = (uint8_t)(STEP_BASS_ACT | (syn_acc_lock ? STEP_BASS_ACC : 0u));
+                                    g_mod.bass_steps[g_mod.seq_step].flags = (uint8_t)(STEP_BASS_ACT | (syn_acc_lock ? STEP_BASS_ACC : 0u) | (had_prev ? STEP_BASS_SLIDE : 0u));
                                 }
                             } else {
                                 int32_t ln = 65 + (int32_t)g_eng.patch.transpose_st + (int32_t)q;
                                 if (ln < 36) ln = 36; else if (ln > 100) ln = 100;
+                                lead_key_note[k] = (uint8_t)ln;
                                 req_lead((uint8_t)ln, syn_acc_lock);
                                 if (g_mod.live_rec && g_mod.seq_playing) {
                                     g_mod.lead_steps[g_mod.seq_step].note = q;
                                     g_mod.lead_steps[g_mod.seq_step].flags = (uint8_t)(STEP_LEAD_ACT | (syn_acc_lock ? STEP_LEAD_CHORD : 0u));
                                 }
                             }
+                            dirty_stage = 1u;
+                        }
+                    }
+                }
+            }
+            if (up) {
+                if (g_mod.arp.mode != ARP_OFF) {
+                    for (k = 0u; k < 27u; k++) if ((up >> k) & 1u) panel_held_mask &= ~(1u << k);
+                    sync_held_mask();
+                } else if (!is_lead) {
+                    if (syn_held_mask == 0u) {
+                        req_bass_rel();
+                        dirty_stage = 1u;
+                    }
+                } else {
+                    for (k = 0u; k < 27u; k++) {
+                        if (((up >> k) & 1u) && lead_key_note[k]) {
+                            req_lead_rel(syn_acc_lock ? 0xFFu : lead_key_note[k]);
+                            lead_key_note[k] = 0u;
                             dirty_stage = 1u;
                         }
                     }
@@ -2670,7 +2761,7 @@ static void app_main(void)
                             } else {
                                 if (trk == 0u)      g_mod.steps[abs_s].stutter_lock = (uint8_t)((g_mod.steps[abs_s].stutter_lock + 1u) % 5u);
                                 else if (trk == 2u) g_mod.bass_steps[abs_s].flags ^= STEP_BASS_ACC;
-                                else                g_syn.lead_wave = (uint8_t)((g_syn.lead_wave + 1u) % 5u);
+                                else                g_syn.lead_wave = (uint8_t)((g_syn.lead_wave + 1u) % SYN_NUM_LWAVES);
                                 audition_seq_step(trk, abs_s);
                             }
                             dirty_stage = dirty_dock = 1u;
@@ -2791,7 +2882,7 @@ static void app_main(void)
                 set_banner("RANDOMIZED ALL!");
                 dirty_stage = dirty_dock = 1u;
             } else if ((page == PAGE_ARP && sub[PAGE_ARP] >= 1u) ||
-                       (page == PAGE_ENV && (sub[PAGE_ENV] == 2u || sub[PAGE_ENV] == 3u)) ||
+                       (page == PAGE_ENV && sub[PAGE_ENV] >= 2u) ||
                        (page == PAGE_SEQ && sub[PAGE_SEQ] == 4u)) {
                 g_mod.live_rec ^= 1u;
                 set_banner(g_mod.live_rec ? "LIVE OVERDUB ON" : "LIVE OVERDUB OFF");
@@ -2839,14 +2930,12 @@ static void app_main(void)
             } else if (page == PAGE_LFO) {
                 sub[PAGE_LFO] = (uint8_t)((sub[PAGE_LFO] + 1u) % SUB_COUNT[PAGE_LFO]);
             } else if (page == PAGE_ENV) {
-                if (sub[PAGE_ENV] == 2u) {
-                    int32_t bn = 41 + (int32_t)g_eng.patch.transpose_st;
-                    if (bn < 24) bn = 24; else if (bn > 84) bn = 84;
-                    req_bass((uint8_t)bn, 1u, 0u);
-                } else if (sub[PAGE_ENV] == 3u) {
-                    int32_t ln = 65 + (int32_t)g_eng.patch.transpose_st;
-                    if (ln < 36) ln = 36; else if (ln > 100) ln = 100;
-                    req_lead((uint8_t)ln, 0u);
+                if (sub[PAGE_ENV] == 2u || sub[PAGE_ENV] == 3u) {
+                    syn_acc_lock ^= 1u;
+                    set_banner(syn_acc_lock ? "BASS ACCENT ON" : "BASS ACCENT OFF");
+                } else if (sub[PAGE_ENV] >= 4u) {
+                    syn_acc_lock ^= 1u;
+                    set_banner(syn_acc_lock ? "LEAD CHORD ON" : "LEAD CHORD OFF");
                 } else {
                     sub[PAGE_ENV] = (uint8_t)((sub[PAGE_ENV] + 1u) % SUB_COUNT[PAGE_ENV]);
                 }
@@ -2934,7 +3023,7 @@ static void app_main(void)
                 if (page == PAGE_EDIT || page == PAGE_SEQ ||
                     (page == PAGE_HOME && sp == 1u) ||
                     (page == PAGE_ARP && sp >= 1u) ||
-                    (page == PAGE_ENV && (sp == 2u || sp == 3u))) {
+                    (page == PAGE_ENV && sp >= 2u)) {
                     dirty_stage = 1u;
                 }
 
@@ -3040,27 +3129,32 @@ static void app_main(void)
                         if (k1) {
                             int32_t bn = 41 + (int32_t)g_eng.patch.transpose_st;
                             if (bn < 24) bn = 24; else if (bn > 84) bn = 84;
-                            g_syn.bass_wave = (uint8_t)enc_step(g_syn.bass_wave, k1, 1, 0, 4);
-                            req_bass((uint8_t)bn, 0u, 0u);
+                            g_syn.bass_wave = (uint8_t)enc_step(g_syn.bass_wave, k1, 1, 0, (int32_t)SYN_NUM_BWAVES - 1);
+                            req_bass_aud((uint8_t)bn, 0u, 0u);
                         }
-                        g_syn.bass_cut  = (uint16_t)enc_step(g_syn.bass_cut, k2, 20, 0, 1023);
-                        g_syn.bass_res  = (uint16_t)enc_step(g_syn.bass_res, k3, 20, 0, 1023);
-                        g_syn.bass_sub  = (uint16_t)enc_step(g_syn.bass_sub, k4, 24, 0, 1023);
+                        g_syn.bass_cut      = (uint16_t)enc_step(g_syn.bass_cut,      k2, 20, 0, 1023);
+                        g_syn.bass_res      = (uint16_t)enc_step(g_syn.bass_res,      k3, 20, 0, 1023);
+                        g_syn.bass_fenv_amt = (uint16_t)enc_step(g_syn.bass_fenv_amt, k4, 24, 0, 1023);
                     } else if (sp == 3u) {
+                        g_syn.bass_atk = (uint16_t)enc_step(g_syn.bass_atk, k1, 20, 0, 1023);
+                        g_syn.bass_dec = (uint16_t)enc_step(g_syn.bass_dec, k2, 20, 0, 1023);
+                        g_syn.bass_sus = (uint16_t)enc_step(g_syn.bass_sus, k3, 20, 0, 1023);
+                        g_syn.bass_sub = (uint16_t)enc_step(g_syn.bass_sub, k4, 24, 0, 1023);
+                    } else if (sp == 4u) {
                         if (k1) {
                             int32_t ln = 65 + (int32_t)g_eng.patch.transpose_st;
                             if (ln < 36) ln = 36; else if (ln > 100) ln = 100;
-                            g_syn.lead_wave = (uint8_t)enc_step(g_syn.lead_wave, k1, 1, 0, 4);
-                            req_lead((uint8_t)ln, 0u);
+                            g_syn.lead_wave = (uint8_t)enc_step(g_syn.lead_wave, k1, 1, 0, (int32_t)SYN_NUM_LWAVES - 1);
+                            req_lead_aud((uint8_t)ln, syn_acc_lock);
                         }
-                        g_syn.lead_cut  = (uint16_t)enc_step(g_syn.lead_cut, k2, 20, 0, 1023);
-                        g_syn.lead_res  = (uint16_t)enc_step(g_syn.lead_res, k3, 20, 0, 1023);
-                        g_syn.lead_det  = (uint16_t)enc_step(g_syn.lead_det, k4, 20, 0, 1023);
+                        g_syn.lead_cut = (uint16_t)enc_step(g_syn.lead_cut, k2, 20, 0, 1023);
+                        g_syn.lead_res = (uint16_t)enc_step(g_syn.lead_res, k3, 20, 0, 1023);
+                        g_syn.lead_det = (uint16_t)enc_step(g_syn.lead_det, k4, 20, 0, 1023);
                     } else {
-                        g_syn.bass_lvl = (uint16_t)enc_step(g_syn.bass_lvl, k1, 24, 0, 1023);
-                        g_syn.lead_lvl = (uint16_t)enc_step(g_syn.lead_lvl, k2, 24, 0, 1023);
-                        g_syn.bass_dec = (uint16_t)enc_step(g_syn.bass_dec, k3, 20, 0, 1023);
-                        g_syn.lead_rel = (uint16_t)enc_step(g_syn.lead_rel, k4, 20, 0, 1023);
+                        g_syn.lead_atk      = (uint16_t)enc_step(g_syn.lead_atk,      k1, 20, 0, 1023);
+                        g_syn.lead_rel      = (uint16_t)enc_step(g_syn.lead_rel,      k2, 20, 0, 1023);
+                        g_syn.lead_fenv_amt = (uint16_t)enc_step(g_syn.lead_fenv_amt, k3, 24, 0, 1023);
+                        g_syn.lead_lvl      = (uint16_t)enc_step(g_syn.lead_lvl,      k4, 24, 0, 1023);
                     }
                 } else if (page == PAGE_ARP) {
                     if (sp == 0u) {
@@ -3191,7 +3285,7 @@ static void app_main(void)
         fm1_led_key(BTN_GLO,  page == PAGE_GLO && !viz_fullscreen);
         fm1_led_key(BTN_PLAY, g_mod.seq_playing && ((g_mod.seq_step & 3u) != 0u));
         fm1_led_key(BTN_REC,  (page == PAGE_ARP && sub[PAGE_ARP] >= 1u) ||
-                              (page == PAGE_ENV && (sub[PAGE_ENV] == 2u || sub[PAGE_ENV] == 3u)) ||
+                              (page == PAGE_ENV && sub[PAGE_ENV] >= 2u) ||
                               (page == PAGE_SEQ && sub[PAGE_SEQ] == 4u)
                               ? g_mod.live_rec : g_eng.morph_active);
         for (k = 0u; k < 27u; k++) set_key_led(KEY_LED(k), 0u);
@@ -3249,16 +3343,21 @@ static void app_main(void)
             set_key_led(KEY_LED(WHITE_KEYS[12]), ((g_drums.mute_mask >> seq_drum_lane) & 1u) ? 2u : 1u);
             for (k = 13u; k < 16u; k++) set_key_led(KEY_LED(WHITE_KEYS[k]), 1u);
             for (k = 0u; k < 5u; k++) set_key_led(KEY_LED(BLACK_KEYS[6u + k]), ((g_drums.live_fx_mask >> k) & 1u) ? 2u : 1u);
-        } else if (!viz_fullscreen && page == PAGE_ENV && (sub[PAGE_ENV] == 2u || sub[PAGE_ENV] == 3u)) {
-            uint8_t cur_w = (sub[PAGE_ENV] == 2u) ? (g_syn.bass_wave % 5u) : (g_syn.lead_wave % 5u);
+        } else if (!viz_fullscreen && page == PAGE_ENV && sub[PAGE_ENV] >= 2u) {
+            uint8_t is_lead = (sub[PAGE_ENV] >= 4u) ? 1u : 0u;
+            uint8_t cur_w = is_lead ? (g_syn.lead_wave % SYN_NUM_LWAVES) : (g_syn.bass_wave % SYN_NUM_BWAVES);
             fm1_led_key(BTN_OCT_DOWN, (int8_t)g_set.oct < 0);
             fm1_led_key(BTN_OCT_UP,   (int8_t)g_set.oct > 0);
             for (k = 0u; k < 16u; k++) {
                 uint8_t held = (uint8_t)((syn_held_mask >> WHITE_KEYS[k]) & 1u);
                 set_key_led(KEY_LED(WHITE_KEYS[k]), held ? 2u : (k == 7u ? 2u : 1u));
             }
-            for (k = 0u; k < 5u; k++) set_key_led(KEY_LED(BLACK_KEYS[k]), (k == cur_w) ? 2u : 1u);
-            set_key_led(KEY_LED(BLACK_KEYS[5]), syn_acc_lock ? 2u : 1u);
+            if (is_lead) {
+                for (k = 0u; k < 6u; k++) set_key_led(KEY_LED(BLACK_KEYS[k]), (k == cur_w) ? 2u : 1u);
+            } else {
+                for (k = 0u; k < 5u; k++) set_key_led(KEY_LED(BLACK_KEYS[k]), (k == cur_w) ? 2u : 1u);
+                set_key_led(KEY_LED(BLACK_KEYS[5]), syn_acc_lock ? 2u : 1u);
+            }
             for (k = 0u; k < 5u; k++) set_key_led(KEY_LED(BLACK_KEYS[6u + k]), ((g_syn.live_fx_mask >> k) & 1u) ? 2u : 1u);
         } else {
             fm1_led_key(BTN_OCT_DOWN, (int8_t)g_set.oct < 0);
@@ -3270,6 +3369,12 @@ static void app_main(void)
 
         /* Dirty-Region Split-HUD Refresh (or Fullscreen 240x240 strips) */
         if (page != prev_page || sub[page & 7u] != prev_sub) {
+            if (prev_page == PAGE_ENV && (page != PAGE_ENV || sub[PAGE_ENV] < 2u)) {
+                req_bass_rel();
+                req_lead_rel(0xFFu);
+                for (k = 0u; k < 27u; k++) lead_key_note[k] = 0u;
+                syn_held_mask = 0u;
+            }
             prev_sub = sub[page & 7u];
             dirty_hdr = dirty_stage = dirty_dock = 1u;
         }

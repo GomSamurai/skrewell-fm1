@@ -343,7 +343,7 @@ static void step_env(skr_env_t *env, uint32_t has_gate, uint32_t n_frames)
     }
 }
 
-static void step_arp(skr_mod_t *m)
+static void step_arp(skr_mod_t *m, const skr_engine_t *e, skr_synth_t *syn, uint32_t arp_div_smp)
 {
     int8_t notes[27];
     uint32_t count = 0u, k;
@@ -397,6 +397,17 @@ static void step_arp(skr_mod_t *m)
     if (m->env.mode == ENV_MODE_TRIG) {
         skr_mod_trigger_env(m);
     }
+    if (syn && m->arp_target == 1u && !(m->track_mute_mask & 4u)) {
+        int32_t bnote = 41 + (int32_t)e->patch.transpose_st + (int32_t)a->out_st;
+        if (bnote < 24) bnote = 24; else if (bnote > 84) bnote = 84;
+        skr_synth_trig_bass(syn, (uint8_t)bnote, 0u, 0u);
+        m->bass_gate_rem = (arp_div_smp * 5u) >> 3;
+    } else if (syn && m->arp_target == 2u && !(m->track_mute_mask & 8u)) {
+        int32_t lnote = 65 + (int32_t)e->patch.transpose_st + (int32_t)a->out_st;
+        if (lnote < 36) lnote = 36; else if (lnote > 100) lnote = 100;
+        skr_synth_trig_lead(syn, (uint8_t)lnote, 0u, m->scale_id);
+        m->lead_gate_rem = (arp_div_smp * 3u) >> 2;
+    }
 }
 
 void skr_mod_tick(skr_mod_t *m, skr_engine_t *e, skr_fx_t *fx,
@@ -425,7 +436,7 @@ void skr_mod_tick(skr_mod_t *m, skr_engine_t *e, skr_fx_t *fx,
     /* Key edge triggers for TRIG mode and transpose */
     if (new_keys) {
         if (m->env.mode == ENV_MODE_TRIG) skr_mod_trigger_env(m);
-        if (m->arp.mode == ARP_OFF) {
+        if (m->arp.mode == ARP_OFF && m->arp_target == 0u) {
             uint32_t k;
             for (k = 0u; k < 27u; k++) {
                 if ((new_keys >> k) & 1u) {
@@ -436,6 +447,26 @@ void skr_mod_tick(skr_mod_t *m, skr_engine_t *e, skr_fx_t *fx,
         }
     }
     m->prev_held_mask = m->held_mask;
+
+    /* Synth gate-release timers (Bass + Poly Lead step/arp Note-Offs) */
+    if (syn) {
+        if (m->bass_gate_rem > 0u) {
+            if (m->bass_gate_rem <= n_frames) {
+                m->bass_gate_rem = 0u;
+                skr_synth_rel_bass(syn);
+            } else {
+                m->bass_gate_rem -= n_frames;
+            }
+        }
+        if (m->lead_gate_rem > 0u) {
+            if (m->lead_gate_rem <= n_frames) {
+                m->lead_gate_rem = 0u;
+                skr_synth_rel_lead(syn, 0xFFu);
+            } else {
+                m->lead_gate_rem -= n_frames;
+            }
+        }
+    }
 
     /* Chaos Drift: slow organic parameter walk every ~0.5s */
     if (m->chaos_drift > 0u) {
@@ -458,7 +489,7 @@ void skr_mod_tick(skr_mod_t *m, skr_engine_t *e, skr_fx_t *fx,
         m->arp_acc += n_frames;
         if (m->arp_acc >= arp_div_smp) {
             m->arp_acc -= arp_div_smp;
-            step_arp(m);
+            step_arp(m, e, syn, arp_div_smp);
         }
         if (m->arp.mode == ARP_CHAOS) {
             arp_chaos_flow = (int32_t)(mod_rng(&m->rng) & 255u) - 64;
@@ -527,12 +558,15 @@ void skr_mod_tick(skr_mod_t *m, skr_engine_t *e, skr_fx_t *fx,
                     skr_drums_trigger(drums, (uint8_t)(dm & 0x3Fu), dacc);
                 }
                 if (syn && !(m->track_mute_mask & 4u) && (bs->flags & STEP_BASS_ACT)) {
+                    uint8_t nxt = (uint8_t)((m->seq_step + 1u) % safe_len);
+                    uint8_t leg = (m->bass_steps[nxt].flags & (STEP_BASS_ACT | STEP_BASS_SLIDE)) == (STEP_BASS_ACT | STEP_BASS_SLIDE);
                     int32_t bnote = 41 + (int32_t)e->patch.transpose_st +
                                     (int32_t)skr_quantize_st(bs->note, m->scale_id);
                     if (bnote < 24) bnote = 24; else if (bnote > 84) bnote = 84;
                     skr_synth_trig_bass(syn, (uint8_t)bnote,
                                         (uint8_t)((bs->flags & STEP_BASS_ACC) ? 1u : 0u),
                                         (uint8_t)((bs->flags & STEP_BASS_SLIDE) ? 1u : 0u));
+                    m->bass_gate_rem = leg ? ((step_16_smp * 10u) >> 3) : ((step_16_smp * 5u) >> 3);
                 }
                 if (syn && !(m->track_mute_mask & 8u) && (ls->flags & STEP_LEAD_ACT)) {
                     int32_t lnote = 65 + (int32_t)e->patch.transpose_st +
@@ -540,6 +574,8 @@ void skr_mod_tick(skr_mod_t *m, skr_engine_t *e, skr_fx_t *fx,
                     if (lnote < 36) lnote = 36; else if (lnote > 100) lnote = 100;
                     skr_synth_trig_lead(syn, (uint8_t)lnote,
                                         (uint8_t)((ls->flags & STEP_LEAD_CHORD) ? 1u : 0u), m->scale_id);
+                    m->lead_gate_rem = (syn->lead_wave == LEAD_WAVE_FMBEL)
+                                       ? step_16_smp : ((step_16_smp * 3u) >> 2);
                 }
             }
         }
