@@ -9,7 +9,6 @@ Inspired by the chaotic coupled-comb architecture of Native Instruments' *Skrewe
 - **Try in Browser (WebAudio Simulator):** [gomsamurai.github.io/skrewell-fm1/web/](https://gomsamurai.github.io/skrewell-fm1/web/)
 - **Quick Reference Cheat Sheet:** [gomsamurai.github.io/skrewell-fm1/docs/cheatsheet.html](https://gomsamurai.github.io/skrewell-fm1/docs/cheatsheet.html)
 - **Download `.fwsc` Firmware:** [GitHub Releases](https://github.com/GomSamurai/skrewell-fm1/releases)
-- **Documentación en Español:** [Arquitectura DSP](docs/01-arquitectura-skrewell-fm1.md) · [Backup y Entorno Windows](docs/00-backup-y-entorno-windows.md) · [Guía de Publicación](docs/PUBLICACION_GUIA.md)
 
 ---
 
@@ -90,7 +89,7 @@ See [docs/cheatsheet.html](docs/cheatsheet.html) for the complete reference tabl
 
 ## Building from Source (Windows x64)
 
-Requirements: Python 3, Node.js (for DSP test suite), JieLi Windows Toolchain 2.5.3 (`clang.exe`, `pi32v2-ld.exe`), and verified JieLi `AC79NN_SDK` boot blobs (not included in the repo; see [docs/00-backup-y-entorno-windows.md](docs/00-backup-y-entorno-windows.md)).
+Requirements: Python 3, Node.js (for DSP test suite), JieLi Windows Toolchain 2.5.3 (`clang.exe`, `pi32v2-ld.exe`), and verified JieLi `AC79NN_SDK` boot blobs (not included in the repo).
 
 ```powershell
 # 1. Verify freestanding fixed-point C rules (zero float/double, zero 64-bit div/mod, .pool budget)
