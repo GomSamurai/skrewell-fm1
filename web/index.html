@@ -482,9 +482,15 @@
             <div class="param-row"><label>Env→Flow</label><input type="range" id="envFlow" min="-512" max="511" value="180"><span id="vEnvFlow">180</span></div>
           </div>
           <div class="subpanel">
-            <div class="section-title" style="color:var(--amber);">Track 3: Acid / Sub / Reese Bass Synth</div>
+            <div class="section-title" style="color:var(--amber);display:flex;justify-content:space-between;align-items:center;">
+              <span>Track 3: Acid / Sub / Reese Bass Synth</span>
+              <button class="btn amber" id="btnRandBassSound" style="padding:2px 6px;font-size:10px;">✦ RND BASS</button>
+            </div>
+            <div class="param-row"><label>Preset</label>
+              <select id="synBassPreset"></select>
+            </div>
             <div class="param-row"><label>Onda</label>
-              <select id="synBassWave"><option value="0" selected>ACID</option><option value="1">303SQ</option><option value="2">SUB808</option><option value="3">REESE</option><option value="4">FMBAS</option></select>
+              <select id="synBassWave"><option value="0" selected>ACID</option><option value="1">303SQ</option><option value="2">SUB808</option><option value="3">REESE</option><option value="4">FMBAS</option><option value="5">GRITBS</option></select>
             </div>
             <div class="param-row"><label>Cutoff</label><input type="range" id="synBassCut" min="0" max="1023" value="320"><span id="vSynBassCut">320</span></div>
             <div class="param-row"><label>Resonance</label><input type="range" id="synBassRes" min="0" max="1023" value="560"><span id="vSynBassRes">560</span></div>
@@ -496,10 +502,16 @@
           </div>
         </div>
         <div class="subpanel">
-          <div class="section-title" style="color:var(--pink);">Track 4: 3-Voice Poly Synth (Supersaw / Pad / EP Keys / Bell / Pluck / Organ)</div>
+          <div class="section-title" style="color:var(--pink);display:flex;justify-content:space-between;align-items:center;">
+            <span>Track 4: 3-Voice Poly Synth (Supersaw / DarkPad / DubChord / EP / Bell / Pluck / Organ / Stab)</span>
+            <button class="btn pink" id="btnRandLeadSound" style="padding:2px 6px;font-size:10px;">✦ RND LEAD</button>
+          </div>
           <div class="grid-3">
-            <div class="param-row"><label>Patch</label>
-              <select id="synLeadWave"><option value="0" selected>SUPRSW</option><option value="1">PAD</option><option value="2">EPKEYS</option><option value="3">BELL</option><option value="4">PLUCK</option><option value="5">ORGAN</option></select>
+            <div class="param-row"><label>Preset</label>
+              <select id="synLeadPreset"></select>
+            </div>
+            <div class="param-row"><label>Onda</label>
+              <select id="synLeadWave"><option value="0" selected>SUPRSW</option><option value="1">DRKPAD</option><option value="2">DUBCHD</option><option value="3">EPKEYS</option><option value="4">FMBELL</option><option value="5">PLUCK</option><option value="6">ORGAN</option><option value="7">METSTB</option></select>
             </div>
             <div class="param-row"><label>Cutoff</label><input type="range" id="synLeadCut" min="0" max="1023" value="540"><span id="vSynLeadCut">540</span></div>
             <div class="param-row"><label>Resonance</label><input type="range" id="synLeadRes" min="0" max="1023" value="260"><span id="vSynLeadRes">260</span></div>
@@ -544,7 +556,7 @@
           <div class="subpanel">
             <div class="param-row"><label>Escala</label>
               <select id="scaleSel">
-                <option value="0">CHROM</option><option value="1">MINOR</option><option value="2">DORIAN</option>
+                <option value="0">CHROM</option><option value="1" selected>MINOR</option><option value="2">DORIAN</option>
                 <option value="3">PHRYG</option><option value="4">PENT</option><option value="5">WHOLE</option><option value="6">5THS</option>
               </select>
             </div>
@@ -553,22 +565,28 @@
 
         <div class="grid-2">
           <div class="subpanel">
-            <div class="section-title" style="color:var(--cyan);">Drum Kit & Tono</div>
+            <div class="section-title" style="color:var(--cyan);">Drum Kit (12 Kits) &amp; Edición por Voz (6 Voces)</div>
             <div class="param-row"><label>Kit</label>
-              <select id="drmKit"><option value="0" selected>909 CLUB</option><option value="1">808 SUB</option><option value="2">TECHNO</option><option value="3">INDUS</option><option value="4">BREAK</option><option value="5">ACID DUB</option></select>
+              <select id="drmKit"></select>
             </div>
-            <div class="param-row"><label>Kick Punch</label><input type="range" id="drmPunch" min="0" max="1023" value="560"><span id="vDrmPunch">560</span></div>
-            <div class="param-row"><label>Kick Decay</label><input type="range" id="drmBdDecay" min="0" max="1023" value="520"><span id="vDrmBdDecay">520</span></div>
-            <div class="param-row"><label>Snare Snap</label><input type="range" id="drmSnap" min="0" max="1023" value="580"><span id="vDrmSnap">580</span></div>
-            <div class="param-row"><label>Hat Tone</label><input type="range" id="drmHatTone" min="0" max="1023" value="540"><span id="vDrmHatTone">540</span></div>
+            <div class="param-row"><label>Voz</label>
+              <select id="drmVoiceSel"><option value="0" selected>BD · Kick</option><option value="1">SD · Snare</option><option value="2">CH · Closed Hat</option><option value="3">OH · Open Hat</option><option value="4">CP · Clap</option><option value="5">PC · Perc</option></select>
+            </div>
+            <div class="param-row"><label>Voice Tune</label><input type="range" id="drmVTune" min="0" max="1023" value="512"><span id="vDrmVTune">512</span></div>
+            <div class="param-row"><label>Voice Decay</label><input type="range" id="drmVDecay" min="0" max="1023" value="512"><span id="vDrmVDecay">512</span></div>
+            <div class="param-row"><label>Voice Tone</label><input type="range" id="drmVTone" min="0" max="1023" value="512"><span id="vDrmVTone">512</span></div>
+            <div class="param-row"><label>Voice Level</label><input type="range" id="drmVLvl" min="0" max="1023" value="940"><span id="vDrmVLvl">940</span></div>
           </div>
           <div class="subpanel">
-            <div class="section-title" style="color:var(--amber);">Niveles & Pads Manuales</div>
-            <div class="param-row"><label>Kick Lvl</label><input type="range" id="drmBdLvl" min="0" max="1023" value="940"><span id="vDrmBdLvl">940</span></div>
-            <div class="param-row"><label>Snare Lvl</label><input type="range" id="drmSdLvl" min="0" max="1023" value="900"><span id="vDrmSdLvl">900</span></div>
-            <div class="param-row"><label>Hat Lvl</label><input type="range" id="drmHatLvl" min="0" max="1023" value="820"><span id="vDrmHatLvl">820</span></div>
-            <div class="param-row"><label>Clap/Perc Lvl</label><input type="range" id="drmPercLvl" min="0" max="1023" value="880"><span id="vDrmPercLvl">880</span></div>
+            <div class="section-title" style="color:var(--amber);">Master Drums &amp; Pads / Random</div>
+            <div class="param-row"><label>Master Tune</label><input type="range" id="drmTune" min="0" max="1023" value="512"><span id="vDrmTune">512</span></div>
             <div class="param-row"><label>Drum Drive</label><input type="range" id="drmDrive" min="0" max="1023" value="220"><span id="vDrmDrive">220</span></div>
+            <div class="flex-row" style="margin-top:6px;">
+              <button class="btn amber" id="btnRandDrumLane">✦ RND VOZ PAT</button>
+              <button class="btn pink" id="btnRandDrumsFull">✦ RND KIT PAT</button>
+              <button class="btn cyan" id="btnRandDrumVoiceSnd">✦ RND VOZ SND</button>
+              <button class="btn cyan" id="btnRandDrumKitSnd">✦ RND KIT SND</button>
+            </div>
             <div class="flex-row" id="drumTrigPads" style="margin-top:6px;">
               <button class="btn cyan" data-dbit="1">KICK</button>
               <button class="btn cyan" data-dbit="2">SNARE</button>
@@ -609,21 +627,45 @@
         </div>
         <div class="flex-row" style="justify-content:space-between;">
           <div class="flex-row">
-            <label style="font-size:10px;color:var(--muted);">Pasos:
-              <select id="seqPatLen"><option value="16">16</option><option value="32" selected>32</option><option value="48">48</option><option value="64">64</option></select>
+            <label style="font-size:10px;color:var(--muted);">Sync:
+              <select id="seqPatLen"><option value="16" selected>16</option><option value="32">32</option><option value="48">48</option><option value="64">64</option></select>
             </label>
-            <label style="font-size:10px;color:var(--muted);">Swing: <input type="range" id="seqSwing" min="0" max="50" value="0" style="width:60px;"><span id="vSeqSwing">0%</span></label>
-            <label style="font-size:10px;color:var(--muted);">Prob: <input type="range" id="seqProb" min="10" max="100" value="100" style="width:60px;"><span id="vSeqProb">100%</span></label>
+            <button class="btn" id="btnSyncLens" title="Sincronizar longitud de todas las pistas">SYNC</button>
+            <label style="font-size:10px;color:var(--muted);">Voz/Trk Len: <input type="range" id="seqVoiceLen" min="1" max="64" value="16" style="width:62px;"><span id="vSeqVoiceLen">16</span></label>
+            <label style="font-size:10px;color:var(--muted);">Swing: <input type="range" id="seqSwing" min="0" max="50" value="0" style="width:52px;"><span id="vSeqSwing">0%</span></label>
+            <label style="font-size:10px;color:var(--muted);">Prob: <input type="range" id="seqProb" min="10" max="100" value="100" style="width:52px;"><span id="vSeqProb">100%</span></label>
           </div>
           <div class="flex-row">
+            <select id="seqStyleSel" style="width:94px;">
+              <option value="0" selected>01 MINIMAL</option><option value="1">02 DRKTECH</option>
+              <option value="2">03 DNB</option><option value="3">04 DUBTECH</option>
+              <option value="4">05 INDUS</option><option value="5">06 IDM</option>
+              <option value="6">07 AMBIENT</option><option value="7">08 ACID</option>
+            </select>
+            <button class="btn cyan" id="btnLoadStyle">ESTILO</button>
+            <label style="font-size:10px;color:var(--muted);">Dens: <input type="range" id="seqRandDens" min="10" max="100" value="50" style="width:48px;"><span id="vSeqRandDens">50%</span></label>
+            <button class="btn amber" id="btnRandLane">✦ RND VOZ</button>
             <button class="btn amber" id="btnGenTrack">✦ GEN PISTA</button>
             <button class="btn pink" id="btnGenAll">✦ GEN ALL</button>
             <button class="btn" id="btnCopyBank">CPY B→ALL</button>
             <button class="btn" id="btnClearTrack">CLR TRK</button>
-            <button class="btn" id="btnLiveRec">● LIVE REC</button>
+            <button class="btn pink" id="btnClearAllPat" title="Borrar todas las pistas">CLR ALL</button>
+            <button class="btn" id="btnLiveRec">● REC</button>
             <button class="btn cyan active" id="btnSeqEnable">SKR SEQ</button>
             <button class="btn play" id="btnSeqPlay">▶ PLAY</button>
           </div>
+        </div>
+        <div class="flex-row" id="euclBar" style="margin-top:6px;padding:4px 8px;background:#0b0f18;border:1px solid var(--bdr);border-radius:6px;font-size:10px;">
+          <strong style="color:var(--cyan);">EUCLID:</strong>
+          <select id="euclSlotSel" style="width:74px;">
+            <option value="0">BD</option><option value="1">SD</option><option value="2">CH</option>
+            <option value="3">OH</option><option value="4">CP</option><option value="5">PC</option>
+            <option value="6" selected>SKRW</option><option value="7">BASS</option><option value="8">LEAD</option>
+          </select>
+          <label><input type="checkbox" id="euclEnable"> Activo</label>
+          <label style="color:var(--muted);">Pulsos: <input type="range" id="euclPulses" min="0" max="64" value="4" style="width:62px;"><span id="vEuclPulses">4</span></label>
+          <label style="color:var(--muted);">Pasos: <input type="range" id="euclSteps" min="1" max="64" value="16" style="width:62px;"><span id="vEuclSteps">16</span></label>
+          <label style="color:var(--muted);">Rotar: <input type="range" id="euclRot" min="0" max="63" value="0" style="width:54px;"><span id="vEuclRot">0</span></label>
         </div>
         <div class="flex-row" id="drumLaneBar" style="display:none;margin-top:6px;">
           <span style="font-size:10px;color:var(--amber);">CARRIL DRUM:</span>
@@ -649,21 +691,32 @@
             <label id="lblStStut">Stut:
               <select id="stStut"><option value="0">OFF</option><option value="1">1/4</option><option value="2">1/8</option><option value="3">1/16</option><option value="4">1/32</option></select>
             </label>
+            <label id="lblStGate">Gate:
+              <select id="stGate"><option value="0" selected>AUTO</option><option value="1">1/4</option><option value="2">1/2</option><option value="3">1/1</option><option value="4">2/1</option><option value="5">TIE</option></select>
+            </label>
+            <label id="lblStDVel" style="display:none;">Vel:
+              <select id="stDVel"><option value="0" selected>AUTO</option><option value="1">GHOST</option><option value="2">ACC</option><option value="3">HARD!</option></select>
+            </label>
+            <label id="lblStDRatch" style="display:none;">Ratch:
+              <select id="stDRatch"><option value="0" selected>1x</option><option value="1">2x</option><option value="2">3x</option><option value="3">4x</option></select>
+            </label>
+            <label id="lblStDPitch" style="display:none;">Pitch: <input type="range" id="stDPitch" min="-12" max="12" value="0" style="width:62px;"><span id="vStDPitch">0</span></label>
+            <label id="lblStProb">Prob: <input type="range" id="stProb" min="1" max="10" value="10" style="width:58px;"><span id="vStProb">100%</span></label>
           </div>
         </div>
       </div>
 
-      <!-- PAGE: GLOBAL -->
+      <!-- PAGE: GLOBAL & PROJECT MANAGER -->
       <div class="card page" id="page-glo">
-        <div class="section-title">Ajustes Globales y Memoria Persistente (8 Slots)</div>
+        <div class="section-title">Ajustes Globales y Gestor de Proyectos (8 Slots · Nombre 8 car.)</div>
         <div class="grid-2">
           <div class="subpanel">
             <div class="param-row"><label>Tempo BPM</label><input type="range" id="gloBpm" min="40" max="240" value="120"><span id="vGloBpm">120</span></div>
             <div class="param-row"><label>Morph Spd</label><input type="range" id="gloMorphSpd" min="20" max="900" value="240"><span id="vGloMorph">240</span></div>
           </div>
           <div class="subpanel">
-            <div class="section-title">Slots de Usuario (Navegador)</div>
-            <div class="flex-row" id="userSlots"></div>
+            <div class="section-title">Proyectos de Usuario (Navegador)</div>
+            <div class="flex-row" id="userSlots" style="gap:6px;flex-wrap:wrap;"></div>
           </div>
         </div>
       </div>
@@ -709,7 +762,9 @@
 <script type="module">
 import {
   SKR_PRESETS, BAR_NAMES, LFO_WAVES, MOD_DSTS, SCALE_NAMES, GATE_NAMES,
-  SKR_SEQ_STEPS, DRUM_LANES, DRM_BIT_ACC, STEP_BASS_ACT, STEP_BASS_SLIDE, STEP_BASS_ACC,
+  SKR_SEQ_STEPS, DRUM_LANES, DRUM_KITS, STYLE_NAMES, EUCL_NAMES,
+  BASS_WAVES, LEAD_WAVES, BASS_PRESET_NAMES, LEAD_PRESET_NAMES,
+  DRM_BIT_ACC, STEP_BASS_ACT, STEP_BASS_SLIDE, STEP_BASS_ACC,
   STEP_LEAD_ACT, STEP_LEAD_CHORD, SKR_NV, quantizeSt,
 } from './skrewell-engine.js';
 
@@ -717,9 +772,13 @@ let ctx = null, node = null, analyser = null, freqBins = null;
 let audioRunning = false, recording = false, recBuffers = [];
 let currentPage = 'home', vizMode = 'xy', activeFn = 0, activePreset = 0;
 let octShift = 0, heldMask = 1 << 12;
-let seqTrack = 0, seqBank = 0, seqStepOfs = 0, drumLane = 0, patLen = 32;
+let seqTrack = 0, seqBank = 0, seqStepOfs = 0, drumLane = 0, patLen = 16;
+let drmLen = new Uint8Array([16,16,16,16,16,16]), drmStep = new Uint8Array(6);
+let trkLen = new Uint8Array([16,16,16,16]), trkStep = new Uint8Array(4);
+let eucl = Array.from({ length: 9 }, () => ({ enabled: 0, steps: 16, pulses: 4, rot: 0 }));
+let randDensity = 50, randStyle = 0;
 let morphOn = false, seqPlaying = false, seqEnabled = true, bpm = 120;
-let manualLiveFx = 0, flowSurge = false, perfFlags = 0, voiceMuteMask = 0, scaleId = 0;
+let manualLiveFx = 0, flowSurge = false, perfFlags = 0, voiceMuteMask = 0, scaleId = 1;
 let trackMuteMask = 0, combFreeze = false, liveRec = false, kbdTarget = 0;
 let tapTimes = [], activeScene = 0;
 let helpOpen = false, helpPage = 0, homeHoldTimer = null, homeLongFired = false;
@@ -735,14 +794,15 @@ let patch = {
     chorusRate: 260, chorusDepth: 480, chorusMix: 0, chorusFbk: 0, gateMode: 0, autopan: 0,
     delaySync: 0, delayTime: 360, delayFbk: 380, delayDamp: 450, delayMix: 0, revSize: 680, revDamp: 420, revMix: 0, masterGlue: 320,
   },
-  drums: { kitId: 0, toFx: 1, bdPunch: 560, bdDecay: 520, sdSnap: 580, hatTone: 540, bdLvl: 940, sdLvl: 900, hatLvl: 820, percLvl: 880, drive: 220, sidechain: 0, masterLvl: 880 },
-  synth: { bassWave: 0, bassCut: 320, bassRes: 560, bassAtk: 15, bassDec: 480, bassSus: 420, bassFEAmt: 680, bassSub: 360, bassLvl: 840, toFx: 1, leadWave: 0, leadCut: 540, leadRes: 260, leadDet: 380, leadAtk: 40, leadRel: 520, leadFEAmt: 520, leadLvl: 780 },
+  drums: { kitId: 0, toFx: 1, vTune: [512,512,512,512,512,512], vDecay: [512,512,512,512,512,512], vTone: [512,512,512,512,512,512], vLvl: [940,880,760,780,820,840], tune: 512, drive: 220, sidechain: 0, masterLvl: 880 },
+  synth: { bassPreset: 0, bassWave: 0, bassCut: 480, bassRes: 520, bassAtk: 15, bassDec: 480, bassSus: 420, bassFEAmt: 680, bassSub: 420, bassLvl: 860, toFx: 1, leadPreset: 0, leadWave: 0, leadCut: 620, leadRes: 260, leadDet: 400, leadAtk: 35, leadRel: 520, leadFEAmt: 520, leadLvl: 820 },
 };
 const lfos = [{ wave: 0, dst: 1, rate: 180, depth: 0 }, { wave: 1, dst: 3, rate: 320, depth: 0 }];
-let seqSteps = Array.from({ length: 64 }, () => ({ active: 0, noteOffset: 0, flowLock: -1, stutterLock: 0, accent: 0 }));
+let seqSteps = Array.from({ length: 64 }, () => ({ active: 0, noteOffset: 0, flowLock: -1, stutterLock: 0, accent: 0, gate: 0, prob: 0 }));
 let drumSteps = new Uint8Array(64);
-let bassSteps = Array.from({ length: 64 }, () => ({ flags: 0, note: 0 }));
-let leadSteps = Array.from({ length: 64 }, () => ({ flags: 0, note: 0 }));
+let drumPlock = Array.from({ length: 64 }, () => ({ vel: 0, ratchet: 0, pitch: 0, prob: 0 }));
+let bassSteps = Array.from({ length: 64 }, () => ({ flags: 0, note: 0, gate: 0, prob: 0 }));
+let leadSteps = Array.from({ length: 64 }, () => ({ flags: 0, note: 0, gate: 0, prob: 0 }));
 const ramScenes = Array.from({ length: 8 }, () => null);
 
 const trail = [];
@@ -785,23 +845,23 @@ document.querySelectorAll('.thm-tabs .btn').forEach(b => { b.onclick = () => set
 // ---- 3-Page Help Modal ----
 const helpPages = [
   [
-    ['Secciones Multi-Subpágina (FM-1)', 'Pulsa de nuevo HOME/EDIT/FX/LFO/ENV/ARP/SEQ/GLO en hardware para rotar sub-páginas'],
-    ['HOME (1..4)', 'Perform, Live FX (incl. PKEY 1 mano), Chaos/Rand/Drift, y Mixer 4 Pistas'],
-    ['ARP / DRUMS (1..3)', 'Chaos Arpeggiator + Cuantizador + Algorithmic 6-Voice Drum Kit'],
-    ['ENV / SYNTHS (1..4)', 'Skrewell ADSR + Track 3 Acid/Sub Bass + Track 4 Poly/Chord/Bell Lead'],
-    ['GLO (1..3)', 'Tempo/Swing/PLen, 5 Visualizadores + 5 Temas UI (CRIMSON def.) + Intro, y Flash'],
+    ['Secciones Multi-Subpágina (FM-1)', 'Pulsa HOME/EDIT/FX/LFO/ENV/ARP/SEQ/GLO o gira SELECT en HOME para rotar sub-páginas'],
+    ['HOME + B10/B11 (Clear Rápido)', 'HOME+B10 borra el pattern SKRW · HOME+B11 borra todas las pistas al instante'],
+    ['ARP / DRUMS + ENV (Presets & Rnd)', '12 Drum Kits distintos + 16 Bass Presets + 16 Lead Presets + Randomizers de sonido coherentes'],
+    ['SEQ (1..6) · Hold-Key P-Lock', 'Mantén pulsada una tecla en SEQ 1..4 para editar Nota/Gate/Vel/Ratchet/Pitch/Probabilidad'],
+    ['SAVE · Gestor de Proyectos v7', 'NEW, SAVE, LOAD, RENAME (8 car.) y DELETE en 8 slots Flash (FM-1) / localStorage (Web)'],
   ],
   [
-    ['SEQ 64 Pasos × 4 Pistas', 'Pistas: 1=SKRW, 2=DRUM (6 carriles), 3=BASS (Slide/Acc), 4=LEAD (Chord)'],
+    ['SEQ 64 Pasos (Vacío al arrancar)', 'Piano rolls limpios de inicio; carga 8 Estilos en SEQ 6/6 (W1..W8) o borra todo con W11'],
     ['OCT- / OCT+ en SEQ', 'Cambia entre Banco A (1-16), B (17-32), C (33-48) y D (49-64)'],
-    ['Teclas 1..16 en SEQ', 'En el FM-1, pulsa las 16 teclas inferiores para activar/desactivar pasos del banco'],
-    ['GEN PISTA / GEN ALL', 'Genera patrones euclídeos, ritmos con redobles, bajos y acordes cuantizados'],
-    ['Swing & Step Probability', 'Swing 0–50% + Probabilidad por paso 10–100% + Chaos Drift orgánico'],
+    ['Teclas 1..16 en SEQ', 'Activa/desactiva pasos; mantén >=220ms para abrir el editor P-Lock del paso'],
+    ['EUCLID & ESTILOS', 'SEQ 5/6 edita Pulsos/Pasos/Rotación por sonido · SEQ 6/6 carga 8 estilos y Randomizer'],
+    ['Polimetría & Probabilidad', 'Pasos 1..64 por voz/pista, Probabilidad 0–100% por paso, Ratchet 1x..4x y Pitch -12..+12'],
   ],
   [
     ['FX + Teclas 1..12 (o PKEY=ON)', 'Stutter 1/4..1/32, Freeze, Reverse, TapeStop, Flow Surge, LP/HP/Crush/Echo Drops'],
     ['EDIT + Teclas 1..4', 'Mute/Unmute instantáneo de las 4 voces estéreo de Skrewell'],
-    ['SAVE + Teclas 1..8 / SEL + 1..8', 'Guarda y recupera al instante 8 RAM Scenes completas (macros+FX+mutes+mix)'],
+    ['SAVE / SEL + 1..8', 'Botón SAVE abre Proyectos (8 slots + nombre); SEL+1..8 cambia escenas RAM instantáneas'],
     ['HOLD HOME (> 350 ms)', 'Abre/cierra esta ayuda interactiva de 3 páginas en hardware y simulador'],
     ['OCT- al encender el FM-1', 'Modo rescate USB (FM-1_000) siempre protegido para flashear con M-Flasher'],
   ],
@@ -901,9 +961,21 @@ function syncUI() {
   });
   if (patch.fx && patch.fx.gateMode !== undefined) document.getElementById('fxGateMode').value = patch.fx.gateMode;
   if (patch.fx && patch.fx.delaySync !== undefined) document.getElementById('fxDelSync').value = patch.fx.delaySync;
-  document.getElementById('synBassWave').value = patch.synth.bassWave;
-  document.getElementById('synLeadWave').value = patch.synth.leadWave;
+  if (patch.synth) {
+    if (patch.synth.bassPreset !== undefined) document.getElementById('synBassPreset').value = patch.synth.bassPreset;
+    if (patch.synth.leadPreset !== undefined) document.getElementById('synLeadPreset').value = patch.synth.leadPreset;
+    document.getElementById('synBassWave').value = patch.synth.bassWave;
+    document.getElementById('synLeadWave').value = patch.synth.leadWave;
+    [['synBassCut','vSynBassCut','bassCut'],['synBassRes','vSynBassRes','bassRes'],['synBassFEAmt','vSynBassFEAmt','bassFEAmt'],['synBassAtk','vSynBassAtk','bassAtk'],['synBassDec','vSynBassDec','bassDec'],['synBassSus','vSynBassSus','bassSus'],['synBassSub','vSynBassSub','bassSub'],
+     ['synLeadCut','vSynLeadCut','leadCut'],['synLeadRes','vSynLeadRes','leadRes'],['synLeadDet','vSynLeadDet','leadDet'],['synLeadAtk','vSynLeadAtk','leadAtk'],['synLeadRel','vSynLeadRel','leadRel'],['synLeadFEAmt','vSynLeadFEAmt','leadFEAmt']].forEach(([id,vid,key]) => {
+      if (patch.synth[key] !== undefined) {
+        document.getElementById(id).value = patch.synth[key];
+        document.getElementById(vid).textContent = patch.synth[key];
+      }
+    });
+  }
   document.getElementById('drmKit').value = patch.drums.kitId;
+  if (typeof syncDrumVoiceSliders === 'function') syncDrumVoiceSliders();
   if (patch.trackMuteMask !== undefined) { trackMuteMask = patch.trackMuteMask | 0; updateTrackMuteUI(); }
   renderBarEditor();
 }
@@ -1044,6 +1116,19 @@ document.getElementById('btnTrigEnv').onclick = () => post({ type: 'trigEnv' });
 [['envAtk','vEnvAtk','attack'],['envDec','vEnvDec','decay'],['envSus','vEnvSus','sustain'],['envRel','vEnvRel','release'],['envFlow','vEnvFlow','envToFlow']].forEach(([id,vid,key]) => {
   document.getElementById(id).oninput = (e) => { const v = e.target.value | 0; document.getElementById(vid).textContent = v; post({ type:'setEnv', patch:{ [key]: v } }); };
 });
+// ---- Bass/Lead Synth + Presets + Sound Randomizers ----
+const synBassPresetEl = document.getElementById('synBassPreset');
+BASS_PRESET_NAMES.forEach((nm, i) => {
+  const o = document.createElement('option'); o.value = i; o.textContent = `${String(i + 1).padStart(2, '0')} ${nm}`; synBassPresetEl.appendChild(o);
+});
+const synLeadPresetEl = document.getElementById('synLeadPreset');
+LEAD_PRESET_NAMES.forEach((nm, i) => {
+  const o = document.createElement('option'); o.value = i; o.textContent = `${String(i + 1).padStart(2, '0')} ${nm}`; synLeadPresetEl.appendChild(o);
+});
+synBassPresetEl.onchange = (e) => { patch.synth.bassPreset = e.target.value | 0; post({ type:'loadBassPreset', idx: patch.synth.bassPreset }); };
+synLeadPresetEl.onchange = (e) => { patch.synth.leadPreset = e.target.value | 0; post({ type:'loadLeadPreset', idx: patch.synth.leadPreset }); };
+document.getElementById('btnRandBassSound').onclick = () => post({ type:'randBassSound' });
+document.getElementById('btnRandLeadSound').onclick = () => post({ type:'randLeadSound' });
 document.getElementById('synBassWave').onchange = (e) => { patch.synth.bassWave = e.target.value | 0; post({ type:'setSynthParam', key:'bassWave', value: patch.synth.bassWave }); };
 document.getElementById('synLeadWave').onchange = (e) => { patch.synth.leadWave = e.target.value | 0; post({ type:'setSynthParam', key:'leadWave', value: patch.synth.leadWave }); };
 [['synBassCut','vSynBassCut','bassCut'],['synBassRes','vSynBassRes','bassRes'],['synBassFEAmt','vSynBassFEAmt','bassFEAmt'],['synBassAtk','vSynBassAtk','bassAtk'],['synBassDec','vSynBassDec','bassDec'],['synBassSus','vSynBassSus','bassSus'],['synBassSub','vSynBassSub','bassSub'],
@@ -1056,15 +1141,44 @@ document.getElementById('arpMode').onchange = (e) => post({ type:'setArp', patch
 document.getElementById('arpDiv').onchange = (e) => post({ type:'setArp', patch:{ divIdx: e.target.value | 0 } });
 document.getElementById('arpOct').onchange = (e) => post({ type:'setArp', patch:{ octaves: e.target.value | 0 } });
 document.getElementById('scaleSel').onchange = (e) => { scaleId = e.target.value | 0; post({ type:'setScale', scaleId }); };
-document.getElementById('drmKit').onchange = (e) => { patch.drums.kitId = e.target.value | 0; post({ type:'setDrumParam', key:'kitId', value: patch.drums.kitId }); };
-[['drmPunch','vDrmPunch','bdPunch'],['drmBdDecay','vDrmBdDecay','bdDecay'],['drmSnap','vDrmSnap','sdSnap'],['drmHatTone','vDrmHatTone','hatTone'],
- ['drmBdLvl','vDrmBdLvl','bdLvl'],['drmSdLvl','vDrmSdLvl','sdLvl'],['drmHatLvl','vDrmHatLvl','hatLvl'],['drmPercLvl','vDrmPercLvl','percLvl'],['drmDrive','vDrmDrive','drive']].forEach(([id,vid,key]) => {
+function syncDrumVoiceSliders() {
+  document.getElementById('drmVoiceSel').value = drumLane;
+  const d = patch.drums;
+  const vt = d.vTune ? d.vTune[drumLane] : 512, vd = d.vDecay ? d.vDecay[drumLane] : 512;
+  const vto = d.vTone ? d.vTone[drumLane] : 512, vl = d.vLvl ? d.vLvl[drumLane] : 880;
+  document.getElementById('drmVTune').value = vt; document.getElementById('vDrmVTune').textContent = vt;
+  document.getElementById('drmVDecay').value = vd; document.getElementById('vDrmVDecay').textContent = vd;
+  document.getElementById('drmVTone').value = vto; document.getElementById('vDrmVTone').textContent = vto;
+  document.getElementById('drmVLvl').value = vl; document.getElementById('vDrmVLvl').textContent = vl;
+  document.getElementById('drmTune').value = d.tune ?? 512; document.getElementById('vDrmTune').textContent = d.tune ?? 512;
+  document.getElementById('drmDrive').value = d.drive ?? 220; document.getElementById('vDrmDrive').textContent = d.drive ?? 220;
+}
+const drmKitEl = document.getElementById('drmKit');
+DRUM_KITS.forEach((nm, i) => {
+  const o = document.createElement('option'); o.value = i; o.textContent = `${String(i + 1).padStart(2, '0')} ${nm}`; drmKitEl.appendChild(o);
+});
+drmKitEl.onchange = (e) => { patch.drums.kitId = e.target.value | 0; post({ type:'loadDrumKit', kitId: patch.drums.kitId, audition: drumLane }); };
+document.getElementById('drmVoiceSel').onchange = (e) => { drumLane = e.target.value | 0; syncDrumVoiceSliders(); if (typeof syncEuclidControls === 'function') syncEuclidControls(); };
+[['drmVTune','vDrmVTune','vTune'],['drmVDecay','vDrmVDecay','vDecay'],['drmVTone','vDrmVTone','vTone'],['drmVLvl','vDrmVLvl','vLvl']].forEach(([id,vid,param]) => {
+  document.getElementById(id).oninput = (e) => {
+    const v = e.target.value | 0;
+    patch.drums[param][drumLane] = v;
+    document.getElementById(vid).textContent = v;
+    post({ type:'setDrumVoiceParam', lane: drumLane, param, value: v });
+  };
+});
+[['drmTune','vDrmTune','tune'],['drmDrive','vDrmDrive','drive']].forEach(([id,vid,key]) => {
   document.getElementById(id).oninput = (e) => { const v = e.target.value | 0; patch.drums[key] = v; document.getElementById(vid).textContent = v; post({ type:'setDrumParam', key, value: v }); };
 });
+document.getElementById('btnRandDrumLane').onclick = () => post({ type:'randDrumLane', lane: drumLane, density: randDensity });
+document.getElementById('btnRandDrumsFull').onclick = () => post({ type:'randDrumsFull', density: randDensity });
+document.getElementById('btnRandDrumVoiceSnd').onclick = () => post({ type:'randDrumVoiceSound', lane: drumLane });
+document.getElementById('btnRandDrumKitSnd').onclick = () => post({ type:'randDrumKitSound', lane: drumLane });
 document.querySelectorAll('#drumTrigPads [data-dbit]').forEach(b => {
   b.onpointerdown = () => {
     const bit = b.dataset.dbit | 0;
     drumLane = Math.max(0, Math.min(5, Math.round(Math.log2(bit))));
+    syncDrumVoiceSliders();
     post({ type: 'trigDrum', mask: bit, accent: 1 });
   };
 });
@@ -1089,10 +1203,27 @@ document.querySelectorAll('#synLiveFxBtns [data-sfx]').forEach(b => {
 
 // ---- 64-STEP 4-TRACK SEQUENCER ----
 const seqGridEl = document.getElementById('seqGrid');
+function curEuclidSlot() {
+  if (seqTrack === 1) return drumLane;
+  return seqTrack === 0 ? 6 : (seqTrack === 2 ? 7 : 8);
+}
+function syncEuclidControls() {
+  const slot = document.getElementById('euclSlotSel').value | 0;
+  const ec = eucl[slot] || { enabled: 0, steps: 16, pulses: 4, rot: 0 };
+  document.getElementById('euclEnable').checked = !!ec.enabled;
+  document.getElementById('euclPulses').value = ec.pulses; document.getElementById('vEuclPulses').textContent = ec.pulses;
+  document.getElementById('euclSteps').value = ec.steps; document.getElementById('vEuclSteps').textContent = ec.steps;
+  document.getElementById('euclRot').value = ec.rot; document.getElementById('vEuclRot').textContent = ec.rot;
+  const vLen = (seqTrack === 1) ? drmLen[drumLane] : trkLen[seqTrack];
+  document.getElementById('seqVoiceLen').value = vLen;
+  document.getElementById('vSeqVoiceLen').textContent = vLen;
+}
 function switchSeqTrack(t) {
   seqTrack = t | 0;
   document.querySelectorAll('#seqTrkBtns [data-strk]').forEach(b => b.classList.toggle('active', (b.dataset.strk | 0) === seqTrack));
   document.getElementById('drumLaneBar').style.display = (seqTrack === 1) ? 'flex' : 'none';
+  document.getElementById('euclSlotSel').value = curEuclidSlot();
+  syncEuclidControls();
   syncStepEditor(); renderSeqGrid();
 }
 function switchSeqBank(bk) {
@@ -1106,21 +1237,55 @@ document.querySelectorAll('#drumLaneBar [data-dlane]').forEach(b => {
   b.onclick = () => {
     drumLane = b.dataset.dlane | 0;
     document.querySelectorAll('#drumLaneBar [data-dlane]').forEach(x => x.classList.toggle('active', x === b));
+    if (seqTrack === 1) document.getElementById('euclSlotSel').value = drumLane;
+    syncDrumVoiceSliders();
+    syncEuclidControls();
     renderSeqGrid();
   };
 });
-document.getElementById('seqPatLen').onchange = (e) => { patLen = e.target.value | 0; post({ type:'setSeqConfig', patLen }); renderSeqGrid(); };
+document.getElementById('seqPatLen').onchange = (e) => { patLen = e.target.value | 0; post({ type:'syncLengths', len: patLen }); renderSeqGrid(); };
+document.getElementById('btnSyncLens').onclick = () => { patLen = document.getElementById('seqPatLen').value | 0; post({ type:'syncLengths', len: patLen }); };
+document.getElementById('seqVoiceLen').oninput = (e) => {
+  const v = Math.max(1, Math.min(64, e.target.value | 0));
+  document.getElementById('vSeqVoiceLen').textContent = v;
+  if (seqTrack === 1) { drmLen[drumLane] = v; post({ type:'setLaneLen', lane: drumLane, len: v }); }
+  else { trkLen[seqTrack] = v; post({ type:'setTrkLen', track: seqTrack, len: v }); }
+  renderSeqGrid();
+};
 document.getElementById('seqSwing').oninput = (e) => { const v = e.target.value | 0; document.getElementById('vSeqSwing').textContent = `${v}%`; post({ type:'setSeqConfig', swing: v }); };
 document.getElementById('seqProb').oninput = (e) => { const v = e.target.value | 0; document.getElementById('vSeqProb').textContent = `${v}%`; post({ type:'setSeqConfig', stepProb: v }); };
+document.getElementById('seqStyleSel').onchange = (e) => { randStyle = e.target.value | 0; };
+document.getElementById('btnLoadStyle').onclick = () => { randStyle = document.getElementById('seqStyleSel').value | 0; post({ type:'loadStyle', styleId: randStyle, target: 4 }); };
+document.getElementById('seqRandDens').oninput = (e) => { randDensity = e.target.value | 0; document.getElementById('vSeqRandDens').textContent = `${randDensity}%`; post({ type:'setRandDensity', density: randDensity }); };
+document.getElementById('btnRandLane').onclick = () => {
+  if (seqTrack === 1) post({ type:'randDrumLane', lane: drumLane, density: randDensity });
+  else post({ type:'genTrack', trackId: seqTrack });
+};
 document.getElementById('btnGenTrack').onclick = () => post({ type: 'genTrack', trackId: seqTrack });
 document.getElementById('btnGenAll').onclick = () => post({ type: 'genTrack', trackId: 4 });
 document.getElementById('btnCopyBank').onclick = () => post({ type: 'copyBank', trackId: 4, srcBank: seqBank, dstBank: -1 });
 document.getElementById('btnClearTrack').onclick = () => post({ type: 'clearTrack', trackId: seqTrack });
+document.getElementById('btnClearAllPat').onclick = () => post({ type: 'clearAllPatterns' });
 document.getElementById('btnLiveRec').onclick = (e) => {
   liveRec = !liveRec;
   e.target.classList.toggle('active', liveRec);
   post({ type: 'setLiveRec', active: liveRec });
 };
+document.getElementById('euclSlotSel').onchange = () => syncEuclidControls();
+function sendEuclidUpdate() {
+  const slot = document.getElementById('euclSlotSel').value | 0;
+  const ec = eucl[slot];
+  ec.enabled = document.getElementById('euclEnable').checked ? 1 : 0;
+  ec.steps = Math.max(1, Math.min(64, document.getElementById('euclSteps').value | 0));
+  ec.pulses = Math.max(0, Math.min(ec.steps, document.getElementById('euclPulses').value | 0));
+  ec.rot = Math.max(0, Math.min(ec.steps - 1, document.getElementById('euclRot').value | 0));
+  document.getElementById('vEuclPulses').textContent = ec.pulses;
+  document.getElementById('vEuclSteps').textContent = ec.steps;
+  document.getElementById('vEuclRot').textContent = ec.rot;
+  post({ type:'setEuclid', slot, enabled: !!ec.enabled, steps: ec.steps, pulses: ec.pulses, rot: ec.rot, apply: true });
+}
+document.getElementById('euclEnable').onchange = sendEuclidUpdate;
+['euclPulses','euclSteps','euclRot'].forEach(id => { document.getElementById(id).oninput = sendEuclidUpdate; });
 
 function renderSeqGrid() {
   seqGridEl.innerHTML = '';
@@ -1132,27 +1297,34 @@ function renderSeqGrid() {
       row.className = 'pr-row';
       const lbl = document.createElement('div');
       lbl.className = 'pr-lbl' + (li === drumLane ? ' sel' : '');
-      lbl.textContent = ln;
+      lbl.textContent = `${ln} ${drmLen[li]}`;
       lbl.onclick = () => {
         drumLane = li;
         document.querySelectorAll('#drumLaneBar [data-dlane]').forEach(x => x.classList.toggle('active', (x.dataset.dlane | 0) === li));
+        document.getElementById('euclSlotSel').value = li;
         post({ type: 'trigDrum', mask: 1 << li, accent: 0 });
-        syncStepEditor(); renderSeqGrid();
+        syncDrumVoiceSliders(); syncEuclidControls(); syncStepEditor(); renderSeqGrid();
       };
       row.appendChild(lbl);
+      const lLen = drmLen[li] || patLen;
+      const lPlay = drmStep[li] | 0;
       for (let i = 0; i < 16; i++) {
         const absS = bankOfs + i;
         const on = ((drumSteps[absS] >> li) & 1) !== 0;
+        const dp = drumPlock[absS] || { vel: 0, ratchet: 0, pitch: 0, prob: 0 };
         const c = document.createElement('div');
         c.className = 'pr-cell' + (on ? ' on' : '') + (li === drumLane ? ' sel-lane' : '') +
-                      (absS >= patLen ? ' out-len' : '') + (seqPlaying && absS === curSeqStep ? ' playing' : '');
-        c.title = `${ln} Paso ${absS + 1}`;
+                      (absS >= lLen ? ' out-len' : '') + (seqPlaying && absS === lPlay ? ' playing' : '');
+        const pBadge = on ? ((dp.ratchet ? `×${dp.ratchet + 1}` : '') + (dp.pitch ? `${dp.pitch > 0 ? '+' : ''}${dp.pitch}` : '') + (dp.prob > 0 && dp.prob < 10 ? `${dp.prob * 10}%` : '')) : '';
+        c.textContent = pBadge;
+        c.style.fontSize = '8px';
+        c.title = `${ln} Paso ${absS + 1}/${lLen}`;
         c.onclick = () => {
           drumLane = li; seqStepOfs = i;
           drumSteps[absS] ^= (1 << li);
           post({ type: 'setDrumStep', idx: absS, val: drumSteps[absS] });
           if ((drumSteps[absS] >> li) & 1) post({ type: 'trigDrum', mask: 1 << li, accent: 0 });
-          syncStepEditor(); renderSeqGrid();
+          syncDrumVoiceSliders(); syncEuclidControls(); syncStepEditor(); renderSeqGrid();
         };
         row.appendChild(c);
       }
@@ -1161,35 +1333,32 @@ function renderSeqGrid() {
     return;
   }
   seqGridEl.className = 'seq-grid';
+  const tLen = trkLen[seqTrack] || patLen;
+  const tPlay = trkStep[seqTrack] | 0;
   for (let i = 0; i < 16; i++) {
     const absS = bankOfs + i;
     let isAct = false, mainTxt = '', tagTxt = '&nbsp;';
     if (seqTrack === 0) {
       const st = seqSteps[absS]; isAct = !!st.active;
       mainTxt = `${st.noteOffset >= 0 ? '+' : ''}${st.noteOffset}st`;
-      tagTxt = (st.flowLock >= 0 ? `F${st.flowLock}` : '') + (st.stutterLock ? ` S${1<<(st.stutterLock+1)}` : '') || '&nbsp;';
-    } else if (seqTrack === 1) {
-      const dm = drumSteps[absS]; isAct = !!((dm >> drumLane) & 1);
-      mainTxt = DRUM_LANES.filter((_, li) => (dm >> li) & 1).join(' ') || '·';
-      tagTxt = (dm & DRM_BIT_ACC) ? 'ACC' : '&nbsp;';
+      tagTxt = (st.flowLock >= 0 ? `F${st.flowLock}` : '') + (st.stutterLock ? ` S${1<<(st.stutterLock+1)}` : '') + (st.prob > 0 && st.prob < 10 ? ` ${(st.prob)*10}%` : '') || '&nbsp;';
     } else if (seqTrack === 2) {
       const bs = bassSteps[absS]; isAct = !!(bs.flags & STEP_BASS_ACT);
       mainTxt = `${bs.note >= 0 ? '+' : ''}${bs.note}st`;
-      tagTxt = ((bs.flags & STEP_BASS_SLIDE) ? 'SLD ' : '') + ((bs.flags & STEP_BASS_ACC) ? 'ACC' : '') || '&nbsp;';
+      tagTxt = ((bs.flags & STEP_BASS_SLIDE) ? 'SLD ' : '') + ((bs.flags & STEP_BASS_ACC) ? 'ACC' : '') + (bs.prob > 0 && bs.prob < 10 ? ` ${(bs.prob)*10}%` : '') || '&nbsp;';
     } else {
       const ls = leadSteps[absS]; isAct = !!(ls.flags & STEP_LEAD_ACT);
       mainTxt = `${ls.note >= 0 ? '+' : ''}${ls.note}st`;
-      tagTxt = (ls.flags & STEP_LEAD_CHORD) ? 'CHRD' : '&nbsp;';
+      tagTxt = ((ls.flags & STEP_LEAD_CHORD) ? 'CHRD' : '') + (ls.prob > 0 && ls.prob < 10 ? ` ${(ls.prob)*10}%` : '') || '&nbsp;';
     }
 
     const d = document.createElement('div');
-    d.className = 'step-cell' + (isAct ? ' on' : '') + (absS >= patLen ? ' out-len' : '') +
-                  (i === seqStepOfs ? ' selected' : '') + (seqPlaying && absS === curSeqStep ? ' playing' : '');
+    d.className = 'step-cell' + (isAct ? ' on' : '') + (absS >= tLen ? ' out-len' : '') +
+                  (i === seqStepOfs ? ' selected' : '') + (seqPlaying && absS === tPlay ? ' playing' : '');
     d.innerHTML = `<strong>${absS + 1}</strong><div>${mainTxt}</div><div style="color:var(--amber);font-size:9px;min-height:11px;">${tagTxt}</div>`;
     d.onclick = () => {
       if (seqStepOfs === i) {
         if (seqTrack === 0) { seqSteps[absS].active = seqSteps[absS].active ? 0 : 1; post({ type:'setSeqStep', idx: absS, patch:{ active: seqSteps[absS].active } }); }
-        else if (seqTrack === 1) { drumSteps[absS] ^= (1 << drumLane); post({ type:'setDrumStep', idx: absS, val: drumSteps[absS] }); }
         else if (seqTrack === 2) { bassSteps[absS].flags ^= STEP_BASS_ACT; post({ type:'setBassStep', idx: absS, patch:{ flags: bassSteps[absS].flags } }); }
         else { leadSteps[absS].flags ^= STEP_LEAD_ACT; post({ type:'setLeadStep', idx: absS, patch:{ flags: leadSteps[absS].flags } }); }
       }
@@ -1208,29 +1377,44 @@ function syncStepEditor() {
   document.getElementById('lblStNote').style.display = (seqTrack !== 1) ? 'inline-flex' : 'none';
   document.getElementById('lblStFlow').style.display = (seqTrack === 0) ? 'inline-flex' : 'none';
   document.getElementById('lblStStut').style.display = (seqTrack === 0) ? 'inline-flex' : 'none';
+  document.getElementById('lblStGate').style.display = (seqTrack !== 1) ? 'inline-flex' : 'none';
+  document.getElementById('lblStDVel').style.display = (seqTrack === 1) ? 'inline-flex' : 'none';
+  document.getElementById('lblStDRatch').style.display = (seqTrack === 1) ? 'inline-flex' : 'none';
+  document.getElementById('lblStDPitch').style.display = (seqTrack === 1) ? 'inline-flex' : 'none';
+  document.getElementById('lblStProb').style.display = 'inline-flex';
 
   if (seqTrack === 0) {
-    const st = seqSteps[absS];
+    const st = seqSteps[absS], p = (!st.prob || st.prob >= 10) ? 10 : st.prob;
     document.getElementById('stActive').checked = !!st.active;
     document.getElementById('stAccent').checked = !!st.accent;
     document.getElementById('stNote').value = st.noteOffset; document.getElementById('vStNote').textContent = st.noteOffset;
     document.getElementById('stFlow').value = st.flowLock; document.getElementById('vStFlow').textContent = st.flowLock < 0 ? 'OFF' : st.flowLock;
     document.getElementById('stStut').value = st.stutterLock;
+    document.getElementById('stGate').value = st.gate ?? 0;
+    document.getElementById('stProb').value = p; document.getElementById('vStProb').textContent = `${p * 10}%`;
   } else if (seqTrack === 1) {
-    const dm = drumSteps[absS];
+    const dm = drumSteps[absS], dp = drumPlock[absS] || { vel: 0, ratchet: 0, pitch: 0, prob: 0 }, p = (!dp.prob || dp.prob >= 10) ? 10 : dp.prob;
     document.getElementById('stActive').checked = !!((dm >> drumLane) & 1);
     document.getElementById('stAccent').checked = !!(dm & DRM_BIT_ACC);
+    document.getElementById('stDVel').value = dp.vel;
+    document.getElementById('stDRatch').value = dp.ratchet;
+    document.getElementById('stDPitch').value = dp.pitch; document.getElementById('vStDPitch').textContent = dp.pitch;
+    document.getElementById('stProb').value = p; document.getElementById('vStProb').textContent = `${p * 10}%`;
   } else if (seqTrack === 2) {
-    const bs = bassSteps[absS];
+    const bs = bassSteps[absS], p = (!bs.prob || bs.prob >= 10) ? 10 : bs.prob;
     document.getElementById('stActive').checked = !!(bs.flags & STEP_BASS_ACT);
     document.getElementById('stAccent').checked = !!(bs.flags & STEP_BASS_ACC);
     document.getElementById('stSlide').checked = !!(bs.flags & STEP_BASS_SLIDE);
     document.getElementById('stNote').value = bs.note; document.getElementById('vStNote').textContent = bs.note;
+    document.getElementById('stGate').value = bs.gate ?? 0;
+    document.getElementById('stProb').value = p; document.getElementById('vStProb').textContent = `${p * 10}%`;
   } else {
-    const ls = leadSteps[absS];
+    const ls = leadSteps[absS], p = (!ls.prob || ls.prob >= 10) ? 10 : ls.prob;
     document.getElementById('stActive').checked = !!(ls.flags & STEP_LEAD_ACT);
     document.getElementById('stChord').checked = !!(ls.flags & STEP_LEAD_CHORD);
     document.getElementById('stNote').value = ls.note; document.getElementById('vStNote').textContent = ls.note;
+    document.getElementById('stGate').value = ls.gate ?? 0;
+    document.getElementById('stProb').value = p; document.getElementById('vStProb').textContent = `${p * 10}%`;
   }
 }
 
@@ -1268,6 +1452,25 @@ document.getElementById('stNote').oninput = (e) => {
 };
 document.getElementById('stFlow').oninput = (e) => { const absS = seqBank*16+seqStepOfs, v = e.target.value|0; seqSteps[absS].flowLock = v; document.getElementById('vStFlow').textContent = v<0?'OFF':v; post({ type:'setSeqStep', idx:absS, patch:{ flowLock: v } }); renderSeqGrid(); };
 document.getElementById('stStut').onchange = (e) => { const absS = seqBank*16+seqStepOfs, v = e.target.value|0; seqSteps[absS].stutterLock = v; post({ type:'setSeqStep', idx:absS, patch:{ stutterLock: v } }); renderSeqGrid(); };
+document.getElementById('stGate').onchange = (e) => {
+  const absS = seqBank * 16 + seqStepOfs, v = e.target.value | 0;
+  if (seqTrack === 0) { seqSteps[absS].gate = v; post({ type:'setSeqStep', idx:absS, patch:{ gate: v } }); }
+  else if (seqTrack === 2) { bassSteps[absS].gate = v; post({ type:'setBassStep', idx:absS, patch:{ gate: v } }); }
+  else if (seqTrack === 3) { leadSteps[absS].gate = v; post({ type:'setLeadStep', idx:absS, patch:{ gate: v } }); }
+  renderSeqGrid();
+};
+document.getElementById('stDVel').onchange = (e) => { const absS = seqBank*16+seqStepOfs, v = e.target.value|0; drumPlock[absS].vel = v; post({ type:'setDrumPlock', idx:absS, patch:{ vel: v } }); renderSeqGrid(); };
+document.getElementById('stDRatch').onchange = (e) => { const absS = seqBank*16+seqStepOfs, v = e.target.value|0; drumPlock[absS].ratchet = v; post({ type:'setDrumPlock', idx:absS, patch:{ ratchet: v } }); renderSeqGrid(); };
+document.getElementById('stDPitch').oninput = (e) => { const absS = seqBank*16+seqStepOfs, v = e.target.value|0; drumPlock[absS].pitch = v; document.getElementById('vStDPitch').textContent = v; post({ type:'setDrumPlock', idx:absS, patch:{ pitch: v } }); renderSeqGrid(); };
+document.getElementById('stProb').oninput = (e) => {
+  const absS = seqBank * 16 + seqStepOfs, v = e.target.value | 0;
+  document.getElementById('vStProb').textContent = `${v * 10}%`;
+  if (seqTrack === 0) { seqSteps[absS].prob = v; post({ type:'setSeqStep', idx:absS, patch:{ prob: v } }); }
+  else if (seqTrack === 1) { drumPlock[absS].prob = v; post({ type:'setDrumPlock', idx:absS, patch:{ prob: v } }); }
+  else if (seqTrack === 2) { bassSteps[absS].prob = v; post({ type:'setBassStep', idx:absS, patch:{ prob: v } }); }
+  else if (seqTrack === 3) { leadSteps[absS].prob = v; post({ type:'setLeadStep', idx:absS, patch:{ prob: v } }); }
+  renderSeqGrid();
+};
 
 function togglePlay() {
   seqPlaying = !seqPlaying;
@@ -1297,15 +1500,85 @@ document.getElementById('hwTap').onclick = () => {
     if (avg > 200 && avg < 2000) setBpm(Math.round(60000 / avg));
   }
 };
+const PROJ_KEY = 'skrewell_fm1_v12_slots';
 const userSlotsEl = document.getElementById('userSlots');
-for (let s = 0; s < 4; s++) {
-  const bSave = document.createElement('button'); bSave.className = 'btn'; bSave.textContent = `Save U${s+1}`;
-  bSave.onclick = () => { localStorage.setItem(`skrewell_v3_${s}`, JSON.stringify(patch)); document.getElementById('hwSave').classList.add('lit-amb'); setTimeout(() => document.getElementById('hwSave').classList.remove('lit-amb'), 450); };
-  const bLoad = document.createElement('button'); bLoad.className = 'btn cyan'; bLoad.textContent = `Load U${s+1}`;
-  bLoad.onclick = () => { const raw = localStorage.getItem(`skrewell_v3_${s}`); if (raw) post({ type: 'loadUserPatch', data: JSON.parse(raw) }); };
-  userSlotsEl.appendChild(bSave); userSlotsEl.appendChild(bLoad);
+userSlotsEl.innerHTML = `
+  <select id="projSlotSel" style="width:130px;"></select>
+  <input id="projNameInp" type="text" maxlength="8" value="SKREWELL" style="width:94px;text-transform:uppercase;padding:3px 6px;background:#0a0e16;color:var(--text);border:1px solid var(--bdr);border-radius:5px;font-family:inherit;font-size:11px;">
+  <button class="btn" id="btnProjNew">NEW</button>
+  <button class="btn cyan" id="btnProjSave">SAVE</button>
+  <button class="btn amber" id="btnProjLoad">LOAD</button>
+  <button class="btn" id="btnProjRen">RENAME</button>
+  <button class="btn pink" id="btnProjDel">DEL</button>
+`;
+function loadProjTable() {
+  try { return JSON.parse(localStorage.getItem(PROJ_KEY) || 'null') || Array(8).fill(null); } catch { return Array(8).fill(null); }
 }
-document.getElementById('hwSave').onclick = () => { localStorage.setItem('skrewell_v3_0', JSON.stringify(patch)); document.getElementById('hwSave').classList.add('lit-amb'); setTimeout(() => document.getElementById('hwSave').classList.remove('lit-amb'), 450); };
+function saveProjTable(tbl) { localStorage.setItem(PROJ_KEY, JSON.stringify(tbl)); }
+function cleanProjName(s) { return (s || 'PROJECT').toUpperCase().replace(/[^A-Z0-9 _\-\.\!]/g, ' ').slice(0, 8).trim() || 'PROJECT'; }
+function refreshProjUI(keepSlot) {
+  const tbl = loadProjTable(), sel = document.getElementById('projSlotSel');
+  const cur = keepSlot ?? (sel.value | 0);
+  sel.innerHTML = '';
+  for (let s = 0; s < 8; s++) {
+    const o = document.createElement('option'); o.value = s;
+    o.textContent = `S${s + 1}: ${tbl[s]?.name ? tbl[s].name : 'EMPTY'}`;
+    sel.appendChild(o);
+  }
+  sel.value = Math.max(0, Math.min(7, cur));
+  if (tbl[sel.value]?.name) document.getElementById('projNameInp').value = tbl[sel.value].name;
+}
+function saveProjectSlot(slotIdx) {
+  const tbl = loadProjTable();
+  const name = cleanProjName(document.getElementById('projNameInp').value);
+  tbl[slotIdx] = {
+    name, patch: JSON.parse(JSON.stringify(patch)), scaleId, bpm, patLen,
+    drmLen: Array.from(drmLen), trkLen: Array.from(trkLen),
+    steps: seqSteps.map(x => ({ ...x })), drumSteps: Array.from(drumSteps),
+    drumPlock: drumPlock.map(x => ({ ...x })), bassSteps: bassSteps.map(x => ({ ...x })), leadSteps: leadSteps.map(x => ({ ...x })),
+  };
+  saveProjTable(tbl); refreshProjUI(slotIdx);
+  document.getElementById('hwSave').classList.add('lit-amb'); setTimeout(() => document.getElementById('hwSave').classList.remove('lit-amb'), 450);
+}
+function loadProjectSlot(slotIdx) {
+  const tbl = loadProjTable(), d = tbl[slotIdx];
+  if (!d) return;
+  document.getElementById('projNameInp').value = d.name || `PROJ${slotIdx + 1}`;
+  if (d.patch) post({ type: 'loadUserPatch', data: d.patch });
+  if (d.scaleId !== undefined) { scaleId = d.scaleId | 0; post({ type: 'setScale', scaleId }); }
+  if (d.bpm) setBpm(d.bpm);
+  if (d.patLen) { patLen = d.patLen | 0; post({ type: 'setSeqConfig', patLen }); }
+  if (d.drmLen) d.drmLen.forEach((v, ln) => { drmLen[ln] = v; post({ type: 'setLaneLen', lane: ln, len: v }); });
+  if (d.trkLen) d.trkLen.forEach((v, tk) => { trkLen[tk] = v; post({ type: 'setTrkLen', track: tk, len: v }); });
+  if (d.steps) d.steps.forEach((st, i) => { seqSteps[i] = { ...st }; post({ type: 'setSeqStep', idx: i, patch: st }); });
+  if (d.drumSteps) d.drumSteps.forEach((dm, i) => { drumSteps[i] = dm; post({ type: 'setDrumStep', idx: i, val: dm }); });
+  if (d.drumPlock) d.drumPlock.forEach((dp, i) => { drumPlock[i] = { ...dp }; post({ type: 'setDrumPlock', idx: i, patch: dp }); });
+  if (d.bassSteps) d.bassSteps.forEach((bs, i) => { bassSteps[i] = { ...bs }; post({ type: 'setBassStep', idx: i, patch: bs }); });
+  if (d.leadSteps) d.leadSteps.forEach((ls, i) => { leadSteps[i] = { ...ls }; post({ type: 'setLeadStep', idx: i, patch: ls }); });
+  renderSeqGrid(); syncStepEditor();
+}
+refreshProjUI(0);
+document.getElementById('projSlotSel').onchange = () => {
+  const tbl = loadProjTable(), s = document.getElementById('projSlotSel').value | 0;
+  if (tbl[s]?.name) document.getElementById('projNameInp').value = tbl[s].name;
+};
+document.getElementById('btnProjNew').onclick = () => {
+  document.getElementById('projNameInp').value = 'NEW_PROJ';
+  post({ type: 'clearAllPatterns' });
+};
+document.getElementById('btnProjSave').onclick = () => saveProjectSlot(document.getElementById('projSlotSel').value | 0);
+document.getElementById('btnProjLoad').onclick = () => loadProjectSlot(document.getElementById('projSlotSel').value | 0);
+document.getElementById('btnProjRen').onclick = () => {
+  const tbl = loadProjTable(), s = document.getElementById('projSlotSel').value | 0;
+  if (!tbl[s]) return saveProjectSlot(s);
+  tbl[s].name = cleanProjName(document.getElementById('projNameInp').value);
+  saveProjTable(tbl); refreshProjUI(s);
+};
+document.getElementById('btnProjDel').onclick = () => {
+  const tbl = loadProjTable(), s = document.getElementById('projSlotSel').value | 0;
+  tbl[s] = null; saveProjTable(tbl); refreshProjUI(s);
+};
+document.getElementById('hwSave').onclick = () => { switchPage('glo'); saveProjectSlot(document.getElementById('projSlotSel').value | 0); };
 
 // ---- 27-Key Keyboard + QWERTY ----
 const NOTE_NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
@@ -1414,15 +1687,32 @@ btnAudio.onclick = async () => {
       if (m.type === 'patchState') { patch = { ...patch, ...m }; syncUI(); }
       else if (m.type === 'seqState') {
         if (m.patLen) { patLen = m.patLen; document.getElementById('seqPatLen').value = patLen; }
+        if (m.drmLen) m.drmLen.forEach((v, i) => { drmLen[i] = v; });
+        if (m.drmStep) m.drmStep.forEach((v, i) => { drmStep[i] = v; });
+        if (m.trkLen) m.trkLen.forEach((v, i) => { trkLen[i] = v; });
+        if (m.trkStep) m.trkStep.forEach((v, i) => { trkStep[i] = v; });
+        if (m.eucl) m.eucl.forEach((ec, i) => { eucl[i] = { ...ec }; });
+        if (m.randDensity !== undefined) {
+          randDensity = m.randDensity | 0;
+          document.getElementById('seqRandDens').value = randDensity;
+          document.getElementById('vSeqRandDens').textContent = `${randDensity}%`;
+        }
+        if (m.randStyle !== undefined) {
+          randStyle = m.randStyle | 0;
+          document.getElementById('seqStyleSel').value = randStyle;
+        }
         if (m.steps) m.steps.forEach((st, i) => { seqSteps[i] = { ...st }; });
         if (m.drumSteps) m.drumSteps.forEach((dm, i) => { drumSteps[i] = dm; });
+        if (m.drumPlock) m.drumPlock.forEach((dp, i) => { drumPlock[i] = { ...dp }; });
         if (m.bassSteps) m.bassSteps.forEach((bs, i) => { bassSteps[i] = { ...bs }; });
         if (m.leadSteps) m.leadSteps.forEach((ls, i) => { leadSteps[i] = { ...ls }; });
-        syncStepEditor(); renderSeqGrid();
+        syncEuclidControls(); syncStepEditor(); renderSeqGrid();
       } else if (m.type === 'recChunk') { recBuffers.push(m.pcm); }
       else if (m.type === 'telemetry') {
         voiceLevels = m.lv; if (m.spec) dspSpec = m.spec; waveL = m.waveL; waveR = m.waveR;
         curSeqStep = m.seqStep; curEnvLvl = m.envLvl; curEffFlow = m.effFlow;
+        if (m.drmStep) m.drmStep.forEach((v, i) => { drmStep[i] = v; });
+        if (m.trkStep) m.trkStep.forEach((v, i) => { trkStep[i] = v; });
         curLiveMode = m.liveMode; curPerfFlags = m.perfFlags | 0;
         trail.length = 0; for (let k = 0; k < m.ptsX.length; k++) trail.push({ sx: m.ptsX[k], sy: m.ptsY[k] });
         if (m.bars) { patch.bars = m.bars; if (currentPage === 'edit') renderBarEditor(); }

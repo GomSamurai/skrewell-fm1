@@ -51,6 +51,8 @@ export const GATE_NAMES = ['OFF', '1/8', '1/16', '1/32', 'EUCLID', 'CHAOS'];
 export const DSYNC_NAMES = ['FREE', '1/16', '1/8', '3/16', '1/4'];
 
 export const SKR_SEQ_STEPS = 64;
+export const SKR_EUCL_SLOTS = 9;
+export const SKR_NUM_STYLES = 8;
 export const DRM_BIT_BD = 1;
 export const DRM_BIT_SD = 2;
 export const DRM_BIT_CH = 4;
@@ -58,7 +60,9 @@ export const DRM_BIT_OH = 8;
 export const DRM_BIT_CP = 16;
 export const DRM_BIT_PC = 32;
 export const DRM_BIT_ACC = 64;
-export const DRUM_KITS = ['TECHNO', '808 SUB', 'INDUS', 'GLITCH', '909 CLUB', 'ACID DUB'];
+export const DRUM_KITS = ['MINIML', 'DRKTCH', '909CLB', '808SUB', 'DNBBRK', 'INDUS', 'DUBTCH', 'IDMGLC', 'AMBNT', 'ACIDHR', 'ELCTRO', 'LOFIDB'];
+export const STYLE_NAMES = ['MINIMAL', 'DRKTECH', 'DNB', 'DUBTECH', 'INDUS', 'IDM', 'AMBIENT', 'ACID'];
+export const EUCL_NAMES = ['BD', 'SD', 'CH', 'OH', 'CP', 'PC', 'SKRW', 'BASS', 'LEAD'];
 export const DRUM_LANES = ['BD', 'SD', 'CH', 'OH', 'CP', 'PC'];
 
 export const DRM_FX_FILL = 1 << 0;
@@ -78,23 +82,74 @@ export const STEP_BASS_SLIDE = 2;
 export const STEP_BASS_ACC = 4;
 export const STEP_LEAD_ACT = 1;
 export const STEP_LEAD_CHORD = 2;
-export const BASS_WAVES = ['ACID', '303SQ', 'SUB808', 'REESE', 'FMBAS'];
-export const LEAD_WAVES = ['SUPRSW', 'PAD', 'EPKEYS', 'BELL', 'PLUCK', 'ORGAN'];
+export const BASS_WAVES = ['ACID', '303SQ', 'SUB808', 'REESE', 'FMBAS', 'GRITBS'];
+export const LEAD_WAVES = ['SUPRSW', 'DRKPAD', 'DUBCHD', 'EPKEYS', 'FMBELL', 'PLUCK', 'ORGAN', 'METSTB'];
+export const BASS_PRESET_NAMES = ['ACID303', 'DEEPSUB', 'RUMBLE', 'REESEDB', 'FMLATLY', 'MINPLK', 'DRKSAW', 'HOLLOW', 'SUB808', 'TECHGRT', 'DUBSUB', 'NEURORS', 'DONKFM', 'WOBBLE', 'INDUSBS', 'SILKSUB'];
+export const LEAD_PRESET_NAMES = ['DUBSTAB', 'DRKPAD', 'SUPERSW', 'DXRHODS', 'GLASBEL', 'MINPLK', 'CYBORG', 'INDSTAB', 'ICEPAD', 'ACIDLD', 'CHRDTEC', 'BELLPAD', 'ORGAN8', 'RESPLK', 'VOIDDRN', 'IDMKEY'];
+
+const BASS_PRESETS_SPEC = [
+  [0,360,640,12,420,340,760,220], [2,420,180,15,520,780,260,480], [0,220,280,45,620,520,420,760], [3,520,320,30,580,860,380,420],
+  [4,640,200,10,360,240,780,320], [1,340,420, 8,290,120,680,260], [0,300,480,18,460,440,580,540], [1,440,520,22,480,620,490,360],
+  [2,560,120,10,740, 80,180,640], [5,420,580,10,410,380,690,480], [2,320,340,25,540,680,420,720], [3,610,680,20,520,820,620,520],
+  [4,720,310, 8,280,140,860,200], [1,480,720,35,600,740,720,460], [5,490,640,10,440,560,780,620], [2,620,220,35,640,880,210,320],
+];
+const LEAD_PRESETS_SPEC = [
+  [2,480,460,420, 12,390,680], [1,440,240,540,320,780,360], [0,690,220,580, 25,480,480], [3,740,160,280, 10,560,640],
+  [4,820,220,340, 10,720,760], [5,560,420,320,  8,280,720], [7,610,520,460, 15,420,680], [7,680,680,620,  8,310,790],
+  [1,660,360,640,380,840,420], [5,520,760,240, 10,360,840], [2,580,540,480, 10,340,740], [4,680,280,440,180,820,520],
+  [6,760,140,240, 12,240,220], [5,440,690,380,  8,320,820], [0,360,380,760,460,880,340], [3,780,320,360,  8,260,710],
+];
 
 const DRM_ENV_MAX_Q24 = 32767 << 9;
 const DRM_ENV_FLOOR_Q24 = 16 << 9;
 const SYN_ENV_MAX_Q24 = 32767 << 9;
 const SYN_ENV_FLOOR_Q24 = 12 << 9;
 const HAT_OSC_BASE = [19996200, 29648500, 35998900, 50910800, 52595900, 77919900];
+const DRM_SEMI_Q15 = [
+  16384,17358,18390,19484,20643,21870,23170,24548,26008,27554,29193,30929,
+  32768,
+  34717,36781,38968,41285,43740,46341,49097,52016,55109,58386,61858,65536,
+];
 
 const DRM_KITS_SPEC = [
-  { bdInc: 5259546, bdSw: 28000000, bdSwR: 3200, bdR: 310, bdSat: 110, sdInc: 18018815, sdBR: 850, sdNR: 420, sdHpG: 2200, chR: 1520, ohR: 270, cpR: 360, pcMode: 0, pcCar: 15583800, pcMod: 25000000, pcR: 420 },
-  { bdInc: 4285556, bdSw: 19500000, bdSwR: 2400, bdR: 165, bdSat: 75,  sdInc: 16557800, sdBR: 720, sdNR: 380, sdHpG: 2600, chR: 1680, ohR: 210, cpR: 330, pcMode: 1, pcCar: 52595460, pcMod: 77919000, pcR: 520 },
-  { bdInc: 4869950, bdSw: 34000000, bdSwR: 3800, bdR: 265, bdSat: 180, sdInc: 19479800, sdBR: 920, sdNR: 460, sdHpG: 2900, chR: 1780, ohR: 310, cpR: 390, pcMode: 0, pcCar: 13635800, pcMod: 31000000, pcR: 460 },
-  { bdInc: 5843940, bdSw: 42000000, bdSwR: 4400, bdR: 340, bdSat: 230, sdInc: 22401800, sdBR: 780, sdNR: 350, sdHpG: 1900, chR: 1380, ohR: 240, cpR: 310, pcMode: 2, pcCar: 21427800, pcMod: 58439400, pcR: 340 },
-  { bdInc: 6038738, bdSw: 24000000, bdSwR: 3600, bdR: 440, bdSat: 95,  sdInc: 19966800, sdBR: 980, sdNR: 520, sdHpG: 2500, chR: 1900, ohR: 340, cpR: 440, pcMode: 0, pcCar: 20453800, pcMod: 28000000, pcR: 510 },
-  { bdInc: 4480354, bdSw: 22000000, bdSwR: 2700, bdR: 200, bdSat: 120, sdInc: 16070800, sdBR: 760, sdNR: 360, sdHpG: 2100, chR: 1480, ohR: 185, cpR: 295, pcMode: 1, pcCar: 49673400, pcMod: 73536200, pcR: 410 },
+  { bdMode:0, bdInc:4675152, bdSw:28000000, bdSwR:4200, bdR:440, bdSat:90,  sdMode:4, sdInc:37011600, sdBR:2200, sdNR:1100, sdHpG:2100, hatMode:1, hatPitchQ12:3400, hatHpG:6400,  chR:2600, ohR:360, cpMode:3, cpR:680, cpBpG:2600, cpGap:260, pcMode:4, pcCar:27271700, pcMod:68179250,  pcR:640, defDrv:110 },
+  { bdMode:2, bdInc:4382955, bdSw:36000000, bdSwR:3800, bdR:250, bdSat:240, sdMode:3, sdInc:18505800, sdBR:880,  sdNR:420,  sdHpG:2200, hatMode:2, hatPitchQ12:2900, hatHpG:5200,  chR:1650, ohR:240, cpMode:2, cpR:340, cpBpG:1300, cpGap:280, pcMode:2, pcCar:19479800, pcMod:53180000,  pcR:340, defDrv:320 },
+  { bdMode:0, bdInc:5259546, bdSw:33000000, bdSwR:3500, bdR:360, bdSat:120, sdMode:0, sdInc:19479800, sdBR:1080, sdNR:480,  sdHpG:3100, hatMode:0, hatPitchQ12:4500, hatHpG:10800, chR:1950, ohR:310, cpMode:0, cpR:390, cpBpG:1950, cpGap:340, pcMode:0, pcCar:14609800, pcMod:29219600,  pcR:430, defDrv:150 },
+  { bdMode:1, bdInc:3798560, bdSw:17500000, bdSwR:2300, bdR:125, bdSat:60,  sdMode:1, sdInc:17531800, sdBR:960,  sdNR:440,  sdHpG:4200, hatMode:0, hatPitchQ12:4100, hatHpG:12500, chR:2200, ohR:250, cpMode:1, cpR:330, cpBpG:1450, cpGap:510, pcMode:1, pcCar:52595460, pcMod:77919900,  pcR:420, defDrv:80 },
+  { bdMode:3, bdInc:6623132, bdSw:39000000, bdSwR:5200, bdR:680, bdSat:150, sdMode:2, sdInc:22401800, sdBR:1250, sdNR:620,  sdHpG:3800, hatMode:3, hatPitchQ12:4800, hatHpG:9600,  chR:2400, ohR:410, cpMode:0, cpR:520, cpBpG:2400, cpGap:290, pcMode:0, pcCar:17531800, pcMod:35063600,  pcR:620, defDrv:210 },
+  { bdMode:2, bdInc:4869950, bdSw:45000000, bdSwR:4400, bdR:290, bdSat:360, sdMode:3, sdInc:21427800, sdBR:760,  sdNR:340,  sdHpG:2600, hatMode:2, hatPitchQ12:2400, hatHpG:4800,  chR:1400, ohR:220, cpMode:2, cpR:290, cpBpG:1150, cpGap:240, pcMode:2, pcCar:23375800, pcMod:64283450,  pcR:290, defDrv:480 },
+  { bdMode:5, bdInc:4090758, bdSw:21000000, bdSwR:2800, bdR:260, bdSat:50,  sdMode:4, sdInc:33115600, sdBR:1950, sdNR:900,  sdHpG:1700, hatMode:1, hatPitchQ12:3100, hatHpG:3400,  chR:1850, ohR:210, cpMode:3, cpR:460, cpBpG:1900, cpGap:360, pcMode:5, pcCar:25323700, pcMod:42206166,  pcR:260, defDrv:160 },
+  { bdMode:4, bdInc:5843940, bdSw:48000000, bdSwR:5800, bdR:580, bdSat:120, sdMode:5, sdInc:24349700, sdBR:1600, sdNR:850,  sdHpG:5200, hatMode:0, hatPitchQ12:6400, hatHpG:14800, chR:3900, ohR:480, cpMode:0, cpR:660, cpBpG:3200, cpGap:210, pcMode:3, pcCar:42855500, pcMod:108000000, pcR:720, defDrv:190 },
+  { bdMode:5, bdInc:3895960, bdSw:14000000, bdSwR:1900, bdR:170, bdSat:20,  sdMode:5, sdInc:16557800, sdBR:920,  sdNR:480,  sdHpG:2400, hatMode:3, hatPitchQ12:3600, hatHpG:4200,  chR:1250, ohR:140, cpMode:3, cpR:310, cpBpG:1200, cpGap:450, pcMode:5, pcCar:21427800, pcMod:35713000,  pcR:210, defDrv:40 },
+  { bdMode:2, bdInc:5454344, bdSw:44000000, bdSwR:4900, bdR:330, bdSat:410, sdMode:2, sdInc:20940800, sdBR:1100, sdNR:460,  sdHpG:3400, hatMode:0, hatPitchQ12:5200, hatHpG:11800, chR:2100, ohR:290, cpMode:2, cpR:360, cpBpG:1850, cpGap:260, pcMode:3, pcCar:35063600, pcMod:87659000,  pcR:540, defDrv:520 },
+  { bdMode:4, bdInc:5064748, bdSw:36000000, bdSwR:4600, bdR:420, bdSat:100, sdMode:1, sdInc:18505800, sdBR:1050, sdNR:540,  sdHpG:4400, hatMode:0, hatPitchQ12:4900, hatHpG:13200, chR:2350, ohR:320, cpMode:1, cpR:410, cpBpG:1650, cpGap:440, pcMode:1, pcCar:52595460, pcMod:77919900,  pcR:470, defDrv:140 },
+  { bdMode:5, bdInc:4285556, bdSw:22000000, bdSwR:3100, bdR:310, bdSat:190, sdMode:4, sdInc:29219700, sdBR:1450, sdNR:660,  sdHpG:1400, hatMode:1, hatPitchQ12:2700, hatHpG:2600,  chR:1750, ohR:260, cpMode:3, cpR:430, cpBpG:1100, cpGap:380, pcMode:4, pcCar:21427800, pcMod:53569500,  pcR:520, defDrv:280 },
 ];
+
+function drmSineQ15(ph) {
+  const p = ph >>> 0, idx = (p >>> 24) & 255, frac = (p >>> 16) & 255;
+  const a = SKR_SINE_Q15[idx], b = SKR_SINE_Q15[(idx + 1) & 255];
+  return a + (((b - a) * frac) >> 8);
+}
+function drmPitchMulQ15(v, semiOfs = 0) {
+  const val = clamp(v | 0, 0, 1023);
+  const base = val <= 512 ? (16384 + (val << 5)) : (32768 + ((val - 512) << 6));
+  const si = clamp((semiOfs | 0) + 12, 0, 24);
+  return Math.floor((base * DRM_SEMI_Q15[si]) / 32768);
+}
+function drmFoldQ15(x) {
+  let y = x | 0;
+  while (y > 32767 || y < -32767) {
+    if (y > 32767) y = 65534 - y;
+    if (y < -32767) y = -65534 - y;
+  }
+  return y;
+}
+function drmDecayRate(baseRate, vDec) {
+  const val = clamp(vDec | 0, 0, 1023);
+  const multQ8 = val <= 512 ? (768 - val) : (256 - (((val - 512) * 154) >> 9));
+  return Math.max(24, (baseRate * multQ8) >> 8);
+}
 
 function drmEnvDecay(envQ24, rate) {
   let d = ((envQ24 >>> 10) * rate) >>> 10;
@@ -471,59 +526,45 @@ export class SkrewellEngine {
     this.drums = {
       kitId: 0, muteMask: 0, toFx: 1,
       liveFxMask: 0, ratchetLane: 0, crushCnt: 0, ratchetAcc: 0,
-      bdPunch: 580, bdDecay: 540, sdSnap: 620, hatTone: 540, tune: 512,
-      bdLvl: 940, sdLvl: 900, hatLvl: 800, percLvl: 860,
-      drive: 180, sidechain: 0, masterLvl: 880,
-      rng: 0xb00b5723, bdPh: 0, bdSweepQ24: 0, bdEnvQ24: 0, bdClickQ24: 0, bdEnv: 0,
+      vTune: [512, 512, 512, 512, 512, 512],
+      vDecay: [512, 512, 512, 512, 512, 512],
+      vTone: [512, 512, 512, 512, 512, 512],
+      vLvl: [940, 880, 780, 800, 820, 840],
+      stepPitch: [0, 0, 0, 0, 0, 0],
+      tune: 512, drive: 110, sidechain: 0, masterLvl: 880,
+      rng: 0xb00b5723, noisePrev: 0, noiseLp: 0,
+      bdPh: 0, bdClickPh: 0, bdSweepQ24: 0, bdSubSwQ24: 0, bdEnvQ24: 0, bdClickQ24: 0, bdEnv: 0,
       sdPh1: 0, sdPh2: 0, sdSweepQ24: 0, sdEnvQ24: 0, sdNEnvQ24: 0, sdCrackQ24: 0, sdEnv: 0, sdNEnv: 0, sdIc1: 0, sdIc2: 0,
       hatP: new Uint32Array(6), chEnvQ24: 0, ohEnvQ24: 0, chEnv: 0, ohEnv: 0, hatIc1: 0, hatIc2: 0,
-      cpTick: 0, cpEnvQ24: 0, cpSlapQ24: 0, cpEnv: 0, cpIc1: 0, cpIc2: 0,
+      cpTick: 0, cpPh: 0, cpEnvQ24: 0, cpSlapQ24: 0, cpEnv: 0, cpIc1: 0, cpIc2: 0,
       pcPh: 0, pcModPh: 0, pcSweepQ24: 0, pcEnvQ24: 0, pcEnv: 0, pcIc1: 0, pcIc2: 0,
-      hpPrevL: 0, hpPrevR: 0, hpYL: 0, hpYR: 0, crushHoldL: 0, crushHoldR: 0,
+      hpPrevL: 0, hpPrevR: 0, hpYL: 0, hpYR: 0, dcXl: 0, dcYl: 0, dcXr: 0, dcYr: 0, crushHoldL: 0, crushHoldR: 0,
     };
     this.synth = {
-      bassWave: 0, bassCut: 320, bassRes: 560, bassAtk: 15, bassDec: 480, bassSus: 420, bassFEAmt: 680, bassSub: 360, bassLvl: 840, modBassCut: 0, toFx: 1, liveFxMask: 0,
-      leadWave: 0, leadCut: 540, leadRes: 260, leadDet: 380, leadAtk: 40, leadRel: 520, leadFEAmt: 520, leadLvl: 780, modLeadCut: 0,
+      rng: 0xcafe5723, bassPreset: 0, leadPreset: 0,
+      bassWave: 0, bassCut: 360, bassRes: 640, bassAtk: 12, bassDec: 420, bassSus: 340, bassFEAmt: 760, bassSub: 220, bassLvl: 840, modBassCut: 0, toFx: 1, liveFxMask: 0,
+      leadWave: 2, leadCut: 480, leadRes: 460, leadDet: 420, leadAtk: 12, leadRel: 390, leadFEAmt: 680, leadLvl: 780, modLeadCut: 0,
       bassPh: 0, bassPh2: 0, bassModPh: 0, bassPwmPh: 0, bassInc: synNoteInc(41), bassTgtInc: synNoteInc(41),
       bassStage: 0, bassGate: 0, bassAccQ4: 16, bassEnvQ24: 0, bassFEnvQ24: 0,
       bassEnv: 0, bassFEnv: 0, bassIc1: 0, bassIc2: 0,
-      lv: Array.from({ length: 3 }, (_, i) => ({ note: 65, stage: 0, gate: 0, panQ8: i === 0 ? 128 : (i === 1 ? 72 : 184), age: 0, ph0: 0, ph1: 0, modPh: 0, inc0: synNoteInc(65), inc1: synNoteInc(65), envQ24: 0, fenvQ24: 0 })),
+      lv: Array.from({ length: 3 }, (_, i) => ({ note: 65, stage: 0, gate: 0, panQ8: i === 0 ? 128 : (i === 1 ? 72 : 184), age: 0, ph0: 0, ph1: 0, ph2: 0, modPh: 0, inc0: synNoteInc(65), inc1: synNoteInc(65), inc2: synNoteInc(65), envQ24: 0, fenvQ24: 0 })),
       leadAgeCtr: 0, leadEnv: 0, leadFEnv: 0,
       leadIc1L: 0, leadIc2L: 0, leadIc1R: 0, leadIc2R: 0,
     };
 
     const steps = [];
     const drumSteps = new Uint8Array(SKR_SEQ_STEPS);
+    const drumPlock = Array.from({ length: SKR_SEQ_STEPS }, () => ({ vel: 0, ratchet: 0, pitch: 0, prob: 0 }));
     const bassSteps = [];
     const leadSteps = [];
     for (let i = 0; i < SKR_SEQ_STEPS; i++) {
-      const s = i & 15;
-      let note = patSk[s];
-      if ((i >> 4) === 1 && s >= 12) note += 5;
-      if ((i >> 4) === 3 && s >= 12) note += 7;
-      steps.push({
-        active: (s % 2 === 0 || s === 7 || s === 11 || s === 15) ? 1 : 0,
-        noteOffset: note, flowLock: -1, stutterLock: 0, accent: (s % 4 === 0) ? 1 : 0,
-      });
-      let dm = 0;
-      if ((s & 3) === 0) dm |= DRM_BIT_BD;
-      if (s === 4 || s === 12) dm |= DRM_BIT_SD | DRM_BIT_CP;
-      if ((s & 1) === 1 || (s & 3) === 2) dm |= DRM_BIT_CH;
-      if (s === 10) dm |= DRM_BIT_OH;
-      if (s === 14) dm |= DRM_BIT_PC;
-      if (i === 30 || i === 31 || i >= 61) dm |= DRM_BIT_SD | DRM_BIT_PC | DRM_BIT_ACC;
-      if (s === 0 || s === 12) dm |= DRM_BIT_ACC;
-      drumSteps[i] = dm;
-
-      let bf = bAct[s] ? STEP_BASS_ACT : 0;
-      if (s === 6 || s === 14) bf |= STEP_BASS_SLIDE;
-      if (s === 0 || s === 10) bf |= STEP_BASS_ACC;
-      bassSteps.push({ flags: bf, note: patBass[s] });
-
-      const lf = (s === 0 || s === 6 || s === 12) ? (STEP_LEAD_ACT | STEP_LEAD_CHORD) : 0;
-      leadSteps.push({ flags: lf, note: s === 6 ? 7 : (s === 12 ? 3 : 0) });
+      steps.push({ active: 0, noteOffset: 0, flowLock: -1, stutterLock: 0, accent: 0, gate: 0, prob: 0 });
+      drumSteps[i] = 0;
+      bassSteps.push({ flags: 0, note: 0, gate: 0, prob: 0 });
+      leadSteps.push({ flags: 0, note: 0, gate: 0, prob: 0 });
     }
 
+    const defPulses = [4, 2, 8, 2, 2, 3, 6, 7, 3];
     this.mod = {
       lfo: [
         { wave: 0, dst: 1, rate: 180, depth: 0, phase: 0, shVal: 0, outQ15: 0 },
@@ -531,16 +572,25 @@ export class SkrewellEngine {
       ],
       env: { mode: 0, stage: 3, attack: 80, decay: 350, sustain: 760, release: 420, envToFlow: 180, levelQ15: 32767, gateHeld: 0 },
       arp: { mode: 0, divIdx: 2, octaves: 1, curPos: 0, dir: 1, curOct: 0, outSt: 0 },
-      scaleId: 0,
-      seqPlaying: false, seqEnabled: true, bpm: 120, seqStep: 0,
-      patLen: 32, swing: 0, stepProb: 100, bankFollow: false, chaosDrift: 0,
+      scaleId: 1,
+      seqPlaying: false, seqEnabled: true, bpm: 120, seqStep: 0, stepCount: 0,
+      patLen: 16, swing: 0, stepProb: 100, bankFollow: false, chaosDrift: 0,
+      drmLen: [16, 16, 16, 16, 16, 16], drmStep: [0, 0, 0, 0, 0, 0],
+      trkLen: [16, 16, 16, 16], trkStep: [0, 0, 0, 0],
+      eucl: defPulses.map((p) => ({ enabled: 0, pulses: p, steps: 16, rot: 0 })),
+      randDensity: 50, randStyle: 0,
       trackMuteMask: 0, fillActive: false, liveRec: false,
       stepAcc: 0, arpAcc: 0, driftAcc: 0, fillAcc: 0,
-      steps, drumSteps, bassSteps, leadSteps,
+      retrigAcc: 0, retrigDiv: 1000, retrigRem: 0, retrigMask: 0, retrigVel: 0, retrigPitch: 0,
+      steps, drumSteps, drumPlock, bassSteps, leadSteps,
       heldMask: 0, prevHeldMask: 0, flowSurge: false, manualLiveFx: FX_LIVE_OFF,
-      arpTarget: 0, bassGateRem: 0, leadGateRem: 0,
+      arpTarget: 0, skrwGateRem: 0, bassGateRem: 0, leadGateRem: 0,
     };
 
+    this.loadDrumKit(0);
+    this.loadBassPreset(0);
+    this.loadLeadPreset(0);
+    this.clearAllPatterns();
     this.resetAudio();
     this.loadPreset(0);
     for (let i = 0; i < 16; i++) this.controlTick();
@@ -580,14 +630,15 @@ export class SkrewellEngine {
     fx.specLp.fill(0); fx.specBand.fill(0);
     if (this.drums) {
       const d = this.drums;
-      d.bdPh = d.sdPh1 = d.sdPh2 = d.pcPh = d.pcModPh = d.cpTick = 0;
-      d.hatP.fill(0);
-      d.bdSweepQ24 = d.bdEnvQ24 = d.bdClickQ24 = 0;
+      d.noisePrev = 0; d.noiseLp = 0;
+      d.bdPh = d.bdClickPh = d.sdPh1 = d.sdPh2 = d.cpPh = d.pcPh = d.pcModPh = d.cpTick = 0;
+      d.hatP.fill(0); d.stepPitch.fill(0);
+      d.bdSweepQ24 = d.bdSubSwQ24 = d.bdEnvQ24 = d.bdClickQ24 = 0;
       d.sdSweepQ24 = d.sdEnvQ24 = d.sdNEnvQ24 = d.sdCrackQ24 = 0;
       d.chEnvQ24 = d.ohEnvQ24 = d.cpEnvQ24 = d.cpSlapQ24 = d.pcSweepQ24 = d.pcEnvQ24 = 0;
       d.bdEnv = d.sdEnv = d.sdNEnv = d.chEnv = d.ohEnv = d.cpEnv = d.pcEnv = 0;
       d.sdIc1 = d.sdIc2 = d.hatIc1 = d.hatIc2 = d.cpIc1 = d.cpIc2 = d.pcIc1 = d.pcIc2 = 0;
-      d.hpPrevL = d.hpPrevR = d.hpYL = d.hpYR = d.crushHoldL = d.crushHoldR = 0;
+      d.hpPrevL = d.hpPrevR = d.hpYL = d.hpYR = d.dcXl = d.dcYl = d.dcXr = d.dcYr = d.crushHoldL = d.crushHoldR = 0;
       d.crushCnt = 0; d.ratchetAcc = 0;
     }
     if (this.synth) {
@@ -595,7 +646,7 @@ export class SkrewellEngine {
       s.bassPh = s.bassPh2 = s.bassModPh = s.bassPwmPh = 0;
       s.bassStage = 0; s.bassGate = 0; s.bassEnvQ24 = s.bassFEnvQ24 = 0;
       s.bassEnv = s.bassFEnv = s.bassIc1 = s.bassIc2 = 0;
-      for (const v of s.lv) { v.stage = 0; v.gate = 0; v.ph0 = 0; v.ph1 = 0; v.modPh = 0; v.envQ24 = 0; v.fenvQ24 = 0; }
+      for (const v of s.lv) { v.stage = 0; v.gate = 0; v.ph0 = 0; v.ph1 = 0; v.ph2 = 0; v.modPh = 0; v.envQ24 = 0; v.fenvQ24 = 0; }
       s.leadEnv = s.leadFEnv = 0;
       s.leadIc1L = s.leadIc2L = s.leadIc1R = s.leadIc2R = 0;
     }
@@ -645,54 +696,311 @@ export class SkrewellEngine {
     }
   }
 
+  applyEuclid(slot) {
+    const m = this.mod;
+    if (slot < 0 || slot >= SKR_EUCL_SLOTS) return;
+    const eq = m.eucl[slot];
+    const n = clamp(eq.steps | 0, 1, SKR_SEQ_STEPS);
+    const k = clamp(eq.pulses | 0, 0, n);
+    const r = ((eq.rot | 0) % n + n) % n;
+    eq.steps = n; eq.pulses = k; eq.rot = r;
+    if (slot < 6) m.drmLen[slot] = n;
+    else if (slot === 6) m.trkLen[0] = n;
+    else if (slot === 7) m.trkLen[2] = n;
+    else m.trkLen[3] = n;
+    for (let i = 0; i < SKR_SEQ_STEPS; i++) {
+      let hit = 0;
+      if (i < n && k > 0) {
+        const pos = (i + n - r) % n;
+        if (((pos * k) % n) < k) hit = 1;
+      }
+      if (slot < 6) {
+        const bit = 1 << slot;
+        if (hit) m.drumSteps[i] |= bit; else m.drumSteps[i] &= ~bit;
+      } else if (slot === 6) {
+        m.steps[i].active = hit;
+      } else if (slot === 7) {
+        if (hit) m.bassSteps[i].flags |= STEP_BASS_ACT; else m.bassSteps[i].flags &= ~STEP_BASS_ACT;
+      } else {
+        if (hit) m.leadSteps[i].flags |= STEP_LEAD_ACT; else m.leadSteps[i].flags &= ~STEP_LEAD_ACT;
+      }
+    }
+  }
+
+  syncLengths(len) {
+    const m = this.mod, n = clamp(len | 0, 1, SKR_SEQ_STEPS);
+    m.patLen = (n >= 16 && (n & 15) === 0) ? n : 32;
+    for (let i = 0; i < 6; i++) m.drmLen[i] = n;
+    for (let i = 0; i < 4; i++) m.trkLen[i] = n;
+    for (let i = 0; i < SKR_EUCL_SLOTS; i++) m.eucl[i].steps = n;
+  }
+
+  clearDrumLane(lane) {
+    if (lane < 0 || lane >= 6) return;
+    const bit = 1 << lane;
+    for (let i = 0; i < SKR_SEQ_STEPS; i++) this.mod.drumSteps[i] &= ~bit;
+  }
+
+  randDrumLane(lane, density = 55) {
+    const m = this.mod;
+    if (lane < 0 || lane >= 6) return;
+    const d = clamp(density | 0, 10, 100);
+    const len = clamp(m.drmLen[lane] || 16, 1, SKR_SEQ_STEPS);
+    const bit = 1 << lane;
+    m.eucl[lane].enabled = 0;
+    for (let i = 0; i < SKR_SEQ_STEPS; i++) {
+      const s = i & 15, r = this.xorshift32();
+      let p = 0, hit = 0;
+      if (i < len) {
+        if (lane === 0) p = (s & 3) === 0 ? 75 : (s === 3 || s === 6 || s === 10 || s === 14 ? 32 : 8);
+        else if (lane === 1) p = (s === 4 || s === 12) ? 82 : (s === 7 || s === 9 || s === 15 ? 28 : 6);
+        else if (lane === 2) p = (s & 1) === 1 ? 68 : ((s & 3) === 2 ? 52 : 24);
+        else if (lane === 3) p = (s & 3) === 2 ? 48 : 10;
+        else if (lane === 4) p = (s === 4 || s === 12) ? 65 : (s === 15 ? 22 : 5);
+        else p = (s === 0 || s === 3 || s === 6 || s === 11 || s === 14) ? 42 : 14;
+        p = Math.min(96, Math.floor((p * d) / 55));
+        hit = ((r % 100) < p) ? 1 : 0;
+        if (hit && lane === 0 && s === 0) m.drumSteps[i] |= DRM_BIT_ACC;
+      }
+      if (hit) {
+        m.drumSteps[i] |= bit;
+        if (((r >>> 8) & 7) === 0) m.drumSteps[i] |= DRM_BIT_ACC;
+      } else {
+        m.drumSteps[i] &= ~bit;
+      }
+    }
+    if (lane === 0 && d >= 35 && !(m.drumSteps[0] & DRM_BIT_BD)) {
+      m.drumSteps[0] |= (DRM_BIT_BD | DRM_BIT_ACC);
+    }
+  }
+
+  randDrumsFull(density = 55) {
+    for (let l = 0; l < 6; l++) this.randDrumLane(l, density);
+    for (let i = 0; i < SKR_SEQ_STEPS; i++) {
+      if (this.mod.drumSteps[i] & DRM_BIT_OH) this.mod.drumSteps[i] &= ~DRM_BIT_CH;
+    }
+  }
+
+  loadStyle(styleId = 0, target = 4) {
+    const m = this.mod, st = ((styleId | 0) % SKR_NUM_STYLES + SKR_NUM_STYLES) % SKR_NUM_STYLES;
+    m.randStyle = st;
+    let kit = 0;
+    const dl = [16, 16, 16, 16, 16, 16], tl = [32, 32, 32, 32];
+    if (st === 0) { kit = 0; dl[5] = 12; }
+    else if (st === 1) { kit = 1; dl[5] = 14; }
+    else if (st === 2) { kit = 4; }
+    else if (st === 3) { kit = 6; dl[5] = 15; }
+    else if (st === 4) { kit = 5; }
+    else if (st === 5) { kit = 7; dl[0] = 16; dl[1] = 15; dl[2] = 11; dl[3] = 13; dl[4] = 16; dl[5] = 7; tl[0] = 14; tl[1] = 16; tl[2] = 14; tl[3] = 12; }
+    else if (st === 6) { kit = 8; dl[0] = 32; dl[1] = 32; dl[2] = 13; dl[3] = 24; dl[4] = 32; dl[5] = 11; tl[0] = 32; tl[1] = 32; tl[2] = 32; tl[3] = 24; }
+    else { kit = 9; dl[5] = 12; }
+    if (this.drums && (target === 1 || target >= 4)) this.loadDrumKit(kit);
+
+    if (target === 0 || target >= 4) {
+      const skNotes = [
+        [0, 0, 7, 0, 3, 0, 12, 0, 0, 0, 7, 0, 5, 0, 10, 0],
+        [0, 0, 0, 1, 0, 0, 7, 0, 0, 1, 0, 3, 0, 0, 8, 7],
+        [0, 0, 7, 0, 10, 0, 3, 0, 0, 12, 7, 0, 5, 0, 1, 0],
+        [0, 0, 3, 0, 0, 7, 0, 10, 0, 0, 3, 0, 0, -2, 0, 0],
+        [0, 0, 1, 0, 7, 0, 1, 0, 0, 0, 7, 1, 0, 12, 1, 0],
+        [0, 7, 3, 10, 0, 12, 5, 0, 1, 8, 3, 12, 7, 0, 5, 10],
+        [0, 0, 0, 0, 7, 0, 0, 0, 3, 0, 0, 0, 10, 0, 0, 0],
+        [0, 12, 0, 3, 7, 0, 10, 0, 0, 12, 1, 0, 7, 3, 12, 0],
+      ];
+      m.trkLen[0] = tl[0]; m.eucl[6].enabled = st === 5 ? 1 : 0;
+      for (let i = 0; i < SKR_SEQ_STEPS; i++) {
+        const s = i & 15;
+        let act = 0, note = skNotes[st][s];
+        if (st === 6) act = (i === 0 || i === 12 || i === 20) ? 1 : 0;
+        else if (st === 3) act = (s === 2 || s === 10) ? 1 : 0;
+        else if (st === 5) act = (i < 14 && (i === 0 || i === 3 || i === 5 || i === 8 || i === 11)) ? 1 : 0;
+        else act = (s === 0 || s === 6 || s === 10 || (st === 4 && (s & 3) === 0)) ? 1 : 0;
+        if ((i >> 4) === 1 && s >= 12) note += 5;
+        if ((i >> 4) === 3 && s >= 12) note += 7;
+        m.steps[i].active = act; m.steps[i].noteOffset = note;
+        m.steps[i].flowLock = (st === 5 && (i & 3) === 0) ? (300 + ((i * 53) & 511)) : -1;
+        m.steps[i].stutterLock = (st === 5 && i === 11) ? 3 : 0;
+        m.steps[i].accent = (s === 0 || s === 10) ? 1 : 0;
+      }
+    }
+    if (target === 1 || target >= 4) {
+      m.trkLen[1] = tl[1];
+      for (let i = 0; i < 6; i++) { m.drmLen[i] = dl[i]; m.eucl[i].enabled = 0; m.eucl[i].steps = dl[i]; }
+      if (st === 5) {
+        const idmK = [5, 4, 7, 3, 2, 3], idmR = [0, 3, 0, 2, 4, 1];
+        for (let i = 0; i < 6; i++) {
+          m.eucl[i].enabled = 1; m.eucl[i].pulses = idmK[i]; m.eucl[i].steps = dl[i]; m.eucl[i].rot = idmR[i];
+          this.applyEuclid(i);
+        }
+      } else {
+        for (let i = 0; i < SKR_SEQ_STEPS; i++) {
+          const s = i & 15, bar = (i >> 4) & 3;
+          let dm = 0;
+          if (st === 0) {
+            if ((s & 3) === 0 || (bar === 3 && s === 15)) dm |= DRM_BIT_BD;
+            if ((bar & 1) && (s === 7 || s === 11)) dm |= DRM_BIT_SD;
+            if (bar === 3 && s === 14) dm |= DRM_BIT_SD;
+            if (s === 4 || s === 12) dm |= DRM_BIT_CP;
+            if ((s & 1) === 1 || s === 2 || s === 10) dm |= DRM_BIT_CH;
+            if (s === 2 || s === 10) dm = (dm & ~DRM_BIT_CH) | DRM_BIT_OH;
+            const ps = i % dl[5]; if (ps === 0 || ps === 3 || ps === 7 || ps === 10) dm |= DRM_BIT_PC;
+            if (s === 0 || s === 12) dm |= DRM_BIT_ACC;
+          } else if (st === 1) {
+            if ((s & 3) === 0 || (bar === 3 && s === 3)) dm |= DRM_BIT_BD;
+            if (s === 4 || s === 12 || ((bar & 1) && s === 9)) dm |= DRM_BIT_SD;
+            if ((s & 1) === 1) dm |= DRM_BIT_CH;
+            if ((s & 3) === 2) dm |= DRM_BIT_OH;
+            if (s === 4 || s === 12 || (bar === 3 && s === 15)) dm |= DRM_BIT_CP;
+            const ps = i % dl[5]; if (ps === 0 || ps === 5 || ps === 10) dm |= DRM_BIT_PC;
+            if (s === 0 || s === 8 || s === 12) dm |= DRM_BIT_ACC;
+          } else if (st === 2) {
+            if (s === 0 || s === 10 || ((bar & 1) && s === 6) || (bar === 3 && s === 14)) dm |= DRM_BIT_BD;
+            if (s === 4 || s === 12 || s === 7 || s === 9 || s === 15) dm |= DRM_BIT_SD;
+            if (s !== 4 && s !== 12 && s !== 7) dm |= DRM_BIT_CH;
+            if (s === 2 || s === 8) dm = (dm & ~DRM_BIT_CH) | DRM_BIT_OH;
+            if (s === 12) dm |= DRM_BIT_CP;
+            if ((bar & 1) && (s === 14 || s === 15)) dm |= DRM_BIT_PC;
+            if (s === 0 || s === 4 || s === 12) dm |= DRM_BIT_ACC;
+          } else if (st === 3) {
+            if (s === 0 || s === 10 || ((bar & 1) && s === 6)) dm |= DRM_BIT_BD;
+            if (s === 12 || ((bar & 1) && s === 4)) dm |= DRM_BIT_SD;
+            if (s === 2 || s === 5 || s === 7 || s === 10 || s === 13 || s === 15) dm |= DRM_BIT_CH;
+            if (s === 6 || s === 14) dm = (dm & ~DRM_BIT_CH) | DRM_BIT_OH;
+            if (s === 12) dm |= DRM_BIT_CP;
+            const ps = i % dl[5]; if (ps === 0 || ps === 3 || ps === 8 || ps === 11) dm |= DRM_BIT_PC;
+            if (s === 0) dm |= DRM_BIT_ACC;
+          } else if (st === 4) {
+            if ((s & 3) === 0 || (bar === 3 && (s === 14 || s === 15))) dm |= DRM_BIT_BD;
+            if (s === 4 || s === 12 || s === 11) dm |= DRM_BIT_SD;
+            if ((s & 1) === 0) dm |= DRM_BIT_CH;
+            if (s === 2 || s === 10) dm = (dm & ~DRM_BIT_CH) | DRM_BIT_OH;
+            if (s === 4 || s === 12 || s === 15) dm |= DRM_BIT_CP;
+            if (s === 0 || s === 3 || s === 6 || s === 8 || s === 11 || s === 14) dm |= DRM_BIT_PC;
+            if ((s & 3) === 0) dm |= DRM_BIT_ACC;
+          } else if (st === 6) {
+            if (i === 0 || i === 18) dm |= (DRM_BIT_BD | DRM_BIT_ACC);
+            if (i === 12 || i === 28) dm |= DRM_BIT_SD;
+            const c = i % dl[2], p = i % dl[5];
+            if (c === 0 || c === 5 || c === 9) dm |= DRM_BIT_CH;
+            if (i === 8 || i === 20) dm = (dm & ~DRM_BIT_CH) | DRM_BIT_OH;
+            if (p === 0 || p === 7) dm |= DRM_BIT_PC;
+          } else {
+            if (s === 0 || s === 6 || s === 10 || (bar === 3 && s === 14)) dm |= DRM_BIT_BD;
+            if (s === 4 || s === 12) dm |= (DRM_BIT_SD | DRM_BIT_CP);
+            if (s === 2 || s === 5 || s === 7 || s === 9 || s === 11 || s === 13 || s === 15) dm |= DRM_BIT_CH;
+            if (s === 2 || s === 10) dm = (dm & ~DRM_BIT_CH) | DRM_BIT_OH;
+            const ps = i % dl[5]; if (ps === 3 || ps === 8 || ps === 11) dm |= DRM_BIT_PC;
+            if (s === 0 || s === 10) dm |= DRM_BIT_ACC;
+          }
+          m.drumSteps[i] = dm;
+        }
+      }
+    }
+    if (target === 2 || target >= 4) {
+      const bsNotes = [
+        [0, 0, 0, 0, 0, 0, 12, 0, 0, 0, 3, 0, 0, 7, 0, 10],
+        [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 3, 0, 0, 0, 1, 0],
+        [0, 0, 0, 3, 0, 1, 0, 0, 0, 0, 5, 3, 0, -2, 0, 1],
+        [0, 0, 0, 7, 0, 0, 3, 0, 0, 0, 0, 5, 0, -2, 0, 0],
+        [0, 0, 12, 0, 0, 12, 1, 0, 0, 0, 12, 0, 3, 0, 7, 1],
+        [0, 3, 7, 12, 1, 0, 10, 5, 0, -2, 3, 8, 7, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 12, 0, 0, 3, 12, 7, 0, 0, 10, 0, 12, 1, 0, -2, 7],
+      ];
+      const bsAct = [0x5455, 0xd77f, 0x2d37, 0x2449, 0xffff, 0x35b5, 0x0101, 0xb6db];
+      const bsSld = [0x4040, 0x0420, 0x0822, 0x0040, 0x0000, 0x0410, 0x0000, 0x2424];
+      const bsAcc = [0x0041, 0x0401, 0x0401, 0x0041, 0x1111, 0x0809, 0x0001, 0x1421];
+      m.trkLen[2] = tl[2]; m.eucl[7].enabled = 0;
+      for (let i = 0; i < SKR_SEQ_STEPS; i++) {
+        const s = i & 15;
+        let fl = ((bsAct[st] >>> s) & 1) ? STEP_BASS_ACT : 0;
+        if (st === 6) fl = (i === 0 || i === 16) ? STEP_BASS_ACT : 0;
+        if (fl && ((bsSld[st] >>> s) & 1)) fl |= STEP_BASS_SLIDE;
+        if (fl && ((bsAcc[st] >>> s) & 1)) fl |= STEP_BASS_ACC;
+        m.bassSteps[i].flags = fl; m.bassSteps[i].note = bsNotes[st][s];
+      }
+    }
+    if (target === 3 || target >= 4) {
+      m.trkLen[3] = tl[3]; m.eucl[8].enabled = 0;
+      for (let i = 0; i < SKR_SEQ_STEPS; i++) {
+        const s = i & 15;
+        let fl = 0, note = 0;
+        if (st === 0 || st === 3) {
+          if (i === 2 || i === 10 || i === 18 || i === 26 || i === 34 || i === 42 || i === 50 || i === 58) {
+            fl = STEP_LEAD_ACT | STEP_LEAD_CHORD; note = s === 10 ? 5 : 0;
+          }
+        } else if (st === 1 || st === 4) {
+          if (s === 0 || s === 10) { fl = STEP_LEAD_ACT | STEP_LEAD_CHORD; note = s === 10 ? 1 : 0; }
+        } else if (st === 2) {
+          if (i === 0 || i === 26 || i === 32 || i === 58) { fl = STEP_LEAD_ACT | STEP_LEAD_CHORD; note = i >= 32 ? 3 : 0; }
+        } else if (st === 5) {
+          const ls = i % tl[3];
+          if (ls === 0 || ls === 3 || ls === 7 || ls === 10) {
+            fl = STEP_LEAD_ACT | (ls === 0 ? STEP_LEAD_CHORD : 0);
+            note = ls === 3 ? 7 : (ls === 7 ? 10 : (ls === 10 ? 3 : 0));
+          }
+        } else if (st === 6) {
+          if (i === 0 || i === 12) { fl = STEP_LEAD_ACT | STEP_LEAD_CHORD; note = i === 12 ? 3 : 0; }
+        } else {
+          if (s === 2 || s === 14) { fl = STEP_LEAD_ACT | STEP_LEAD_CHORD; note = s === 14 ? 7 : 0; }
+        }
+        m.leadSteps[i].flags = fl; m.leadSteps[i].note = note;
+      }
+    }
+  }
+
   genTrack(trackId = 0) {
     const m = this.mod, sc = m.scaleId || 1;
+    const dens = clamp(m.randDensity | 0, 10, 100);
     if (trackId === 0 || trackId >= 4) {
-      const pulses = 6 + (this.xorshift32() % 6), rot = this.xorshift32() & 15;
+      const slen = clamp(m.trkLen[0] || 16, 1, SKR_SEQ_STEPS);
+      const pulses = Math.min(slen, 2 + Math.floor((slen * dens) / 150)), rot = this.xorshift32() % slen;
       let bucket = 0;
+      m.eucl[6].enabled = 0;
       for (let i = 0; i < SKR_SEQ_STEPS; i++) {
-        const idx = (i + rot) & 63, r = this.xorshift32();
-        bucket += pulses;
-        if (bucket >= 16) { bucket -= 16; m.steps[idx].active = 1; } else { m.steps[idx].active = 0; }
-        m.steps[idx].noteOffset = quantizeSt((r % 25) - 12, sc);
-        m.steps[idx].accent = ((r >>> 8) & 3) === 0 ? 1 : 0;
-        m.steps[idx].flowLock = ((r >>> 12) & 7) === 0 ? ((r >>> 16) & 1023) : -1;
-        m.steps[idx].stutterLock = ((r >>> 26) & 15) === 0 ? (1 + (r & 3)) : 0;
+        const r = this.xorshift32();
+        if (i < slen) {
+          const idx = (i + rot) % slen;
+          bucket += pulses;
+          if (bucket >= slen) { bucket -= slen; m.steps[idx].active = 1; } else { m.steps[idx].active = 0; }
+          m.steps[idx].noteOffset = quantizeSt((r % 25) - 12, sc);
+          m.steps[idx].accent = ((r >>> 8) & 3) === 0 ? 1 : 0;
+          m.steps[idx].flowLock = ((r >>> 12) & 7) === 0 ? ((r >>> 16) & 1023) : -1;
+          m.steps[idx].stutterLock = ((r >>> 26) & 15) === 0 ? (1 + (r & 3)) : 0;
+        } else m.steps[i].active = 0;
       }
     }
     if (trackId === 1 || trackId >= 4) {
-      const bdStyle = this.xorshift32() & 3;
-      for (let i = 0; i < SKR_SEQ_STEPS; i++) {
-        const s = i & 15, r = this.xorshift32();
-        let dm = 0;
-        if (bdStyle === 0) { if ((s & 3) === 0) dm |= DRM_BIT_BD; }
-        else if (s === 0 || s === 3 || s === 6 || s === 10 || (s === 14 && (r & 1))) dm |= DRM_BIT_BD;
-        if (s === 4 || s === 12) dm |= DRM_BIT_SD | ((r & 1) ? DRM_BIT_CP : 0);
-        if ((s & 1) === 0 || (r & 3) === 0) dm |= DRM_BIT_CH;
-        if ((s === 2 || s === 10) && ((r >>> 4) & 1)) dm = (dm & ~DRM_BIT_CH) | DRM_BIT_OH;
-        if (((r >>> 8) & 7) === 0) dm |= DRM_BIT_PC;
-        if (s === 15) dm |= DRM_BIT_SD | DRM_BIT_PC | DRM_BIT_ACC;
-        if (s === 0 || s === 12) dm |= DRM_BIT_ACC;
-        m.drumSteps[i] = dm;
-      }
+      this.randDrumsFull(dens);
     }
     if (trackId === 2 || trackId >= 4) {
-      const octPool = [0, 0, 12, 7];
+      const darkPool = [0, 0, 0, 3, 5, 7, 10, -2];
+      const blen = clamp(m.trkLen[2] || 16, 1, SKR_SEQ_STEPS);
+      m.eucl[7].enabled = 0;
       for (let i = 0; i < SKR_SEQ_STEPS; i++) {
         const r = this.xorshift32();
-        let fl = (r & 3) !== 0 ? STEP_BASS_ACT : 0;
-        if ((r & 15) === 2) fl |= STEP_BASS_SLIDE;
-        if ((r & 7) === 0) fl |= STEP_BASS_ACC;
-        m.bassSteps[i].flags = fl;
-        m.bassSteps[i].note = quantizeSt(octPool[(r >>> 4) & 3] + ((r >>> 8) % 7) - 2, sc);
+        if (i < blen) {
+          const hit = ((r % 100) < dens) || (i === 0);
+          let fl = hit ? STEP_BASS_ACT : 0;
+          if (hit && ((r >>> 12) & 7) === 0) fl |= STEP_BASS_SLIDE;
+          if (hit && (((r >>> 16) & 7) === 0 || i === 0)) fl |= STEP_BASS_ACC;
+          m.bassSteps[i].flags = fl;
+          m.bassSteps[i].note = quantizeSt(darkPool[(r >>> 4) & 7] + (((r >>> 8) & 3) === 0 ? 12 : 0), sc);
+        } else m.bassSteps[i].flags = 0;
       }
     }
     if (trackId === 3 || trackId >= 4) {
+      const leadPool = [0, 3, 7, 10, 12, -5, 5, 0];
+      const llen = clamp(m.trkLen[3] || 16, 1, SKR_SEQ_STEPS);
+      const leadP = Math.max(12, Math.floor((dens * 45) / 100));
+      m.eucl[8].enabled = 0;
       for (let i = 0; i < SKR_SEQ_STEPS; i++) {
-        const s = i & 15, r = this.xorshift32();
-        const act = (s === 0 || s === 6 || s === 12 || ((r & 15) === 0));
-        m.leadSteps[i].flags = act ? (STEP_LEAD_ACT | (((r >>> 2) & 1) ? STEP_LEAD_CHORD : 0)) : 0;
-        m.leadSteps[i].note = quantizeSt(((r >>> 6) % 15) - 3, sc);
+        const r = this.xorshift32();
+        if (i < llen) {
+          const act = ((r % 100) < leadP) || ((i & 15) === 0);
+          m.leadSteps[i].flags = act ? (STEP_LEAD_ACT | (((r >>> 2) & 1) ? STEP_LEAD_CHORD : 0)) : 0;
+          m.leadSteps[i].note = quantizeSt(leadPool[(r >>> 6) & 7], sc);
+        } else m.leadSteps[i].flags = 0;
       }
     }
   }
@@ -717,32 +1025,104 @@ export class SkrewellEngine {
   clearTrack(trackId = 0) {
     const m = this.mod;
     for (let i = 0; i < SKR_SEQ_STEPS; i++) {
-      if (trackId === 0 || trackId >= 4) m.steps[i].active = 0;
-      if (trackId === 1 || trackId >= 4) m.drumSteps[i] = 0;
-      if (trackId === 2 || trackId >= 4) { m.bassSteps[i].flags = 0; m.bassSteps[i].note = 0; }
-      if (trackId === 3 || trackId >= 4) { m.leadSteps[i].flags = 0; m.leadSteps[i].note = 0; }
+      if (trackId === 0 || trackId >= 4) { m.steps[i] = { active: 0, noteOffset: 0, flowLock: -1, stutterLock: 0, accent: 0, gate: 0, prob: 0 }; }
+      if (trackId === 1 || trackId >= 4) { m.drumSteps[i] = 0; m.drumPlock[i] = { vel: 0, ratchet: 0, pitch: 0, prob: 0 }; }
+      if (trackId === 2 || trackId >= 4) { m.bassSteps[i] = { flags: 0, note: 0, gate: 0, prob: 0 }; }
+      if (trackId === 3 || trackId >= 4) { m.leadSteps[i] = { flags: 0, note: 0, gate: 0, prob: 0 }; }
     }
+    if (trackId === 0) m.eucl[6].enabled = 0;
+    else if (trackId === 1) { for (let i = 0; i < 6; i++) m.eucl[i].enabled = 0; }
+    else if (trackId === 2) m.eucl[7].enabled = 0;
+    else if (trackId === 3) m.eucl[8].enabled = 0;
+    else { for (let i = 0; i < SKR_EUCL_SLOTS; i++) m.eucl[i].enabled = 0; }
   }
 
-  triggerDrum(mask, accent = 0) {
+  clearAllPatterns() {
+    this.clearTrack(4);
+    this.mod.skrwGateRem = 0;
+    this.mod.bassGateRem = 0;
+    this.mod.leadGateRem = 0;
+    this.mod.retrigRem = 0;
+  }
+
+  loadDrumKit(kitId) {
     const d = this.drums;
-    const ampQ24 = accent ? DRM_ENV_MAX_Q24 : ((DRM_ENV_MAX_Q24 >>> 4) * 13);
+    d.kitId = ((kitId | 0) % DRUM_KITS.length + DRUM_KITS.length) % DRUM_KITS.length;
+    for (let i = 0; i < 6; i++) { d.vTune[i] = 512; d.vDecay[i] = 512; d.vTone[i] = 512; }
+    d.drive = DRM_KITS_SPEC[d.kitId].defDrv;
+  }
+
+  randDrumVoice(lane) {
+    const d = this.drums, l = ((lane | 0) % 6 + 6) % 6;
+    d.vTune[l]  = 240 + (this.xorshift32() % 545);
+    d.vDecay[l] = 200 + (this.xorshift32() % 640);
+    d.vTone[l]  = 180 + (this.xorshift32() % 700);
+    d.vLvl[l]   = 720 + (this.xorshift32() % 260);
+  }
+
+  randDrumKit() {
+    this.drums.kitId = this.xorshift32() % DRUM_KITS.length;
+    for (let i = 0; i < 6; i++) this.randDrumVoice(i);
+    this.drums.vTune[0] = 380 + (this.xorshift32() % 260);
+    this.drums.drive = 60 + (this.xorshift32() % 480);
+  }
+
+  loadBassPreset(idx) {
+    const s = this.synth, i = ((idx | 0) % BASS_PRESETS_SPEC.length + BASS_PRESETS_SPEC.length) % BASS_PRESETS_SPEC.length;
+    const p = BASS_PRESETS_SPEC[i];
+    s.bassPreset = i; s.bassWave = p[0]; s.bassCut = p[1]; s.bassRes = p[2];
+    s.bassAtk = p[3]; s.bassDec = p[4]; s.bassSus = p[5]; s.bassFEAmt = p[6]; s.bassSub = p[7];
+  }
+
+  loadLeadPreset(idx) {
+    const s = this.synth, i = ((idx | 0) % LEAD_PRESETS_SPEC.length + LEAD_PRESETS_SPEC.length) % LEAD_PRESETS_SPEC.length;
+    const p = LEAD_PRESETS_SPEC[i];
+    s.leadPreset = i; s.leadWave = p[0]; s.leadCut = p[1]; s.leadRes = p[2];
+    s.leadDet = p[3]; s.leadAtk = p[4]; s.leadRel = p[5]; s.leadFEAmt = p[6];
+  }
+
+  randBassSound() {
+    const s = this.synth;
+    s.bassWave = this.xorshift32() % BASS_WAVES.length;
+    s.bassCut = 240 + (this.xorshift32() % 580); s.bassRes = 120 + (this.xorshift32() % 640);
+    s.bassAtk = 6 + (this.xorshift32() % 45);    s.bassDec = 240 + (this.xorshift32() % 480);
+    s.bassSus = 120 + (this.xorshift32() % 700); s.bassFEAmt = 240 + (this.xorshift32() % 680);
+    s.bassSub = 160 + (this.xorshift32() % 600);
+  }
+
+  randLeadSound() {
+    const s = this.synth;
+    s.leadWave = this.xorshift32() % LEAD_WAVES.length;
+    s.leadCut = 340 + (this.xorshift32() % 580); s.leadRes = 100 + (this.xorshift32() % 580);
+    s.leadDet = 180 + (this.xorshift32() % 580);
+    s.leadAtk = s.leadWave === 1 ? (120 + (this.xorshift32() % 380)) : (6 + (this.xorshift32() % 90));
+    s.leadRel = 240 + (this.xorshift32() % 600); s.leadFEAmt = 220 + (this.xorshift32() % 660);
+  }
+
+  triggerDrumPlock(mask, velLevel = 0, pitchOfs = 0) {
+    const d = this.drums;
+    const po = clamp(pitchOfs | 0, -12, 12);
+    const ampQ24 = velLevel === 1 ? (DRM_ENV_MAX_Q24 >>> 1) : (velLevel >= 2 ? DRM_ENV_MAX_Q24 : ((DRM_ENV_MAX_Q24 >>> 4) * 13));
     const act = mask & ~d.muteMask;
     if (act & DRM_BIT_BD) {
-      d.bdPh = 0; d.bdSweepQ24 = DRM_ENV_MAX_Q24;
-      d.bdEnvQ24 = ampQ24; d.bdClickQ24 = ((12000 + d.bdPunch * 18) << 9) >>> 0;
+      d.stepPitch[0] = po; d.bdPh = 0; d.bdClickPh = 0; d.bdSweepQ24 = DRM_ENV_MAX_Q24; d.bdSubSwQ24 = DRM_ENV_MAX_Q24;
+      d.bdEnvQ24 = ampQ24; d.bdClickQ24 = (((velLevel >= 3 ? 14000 : 10000) + d.vTone[0] * 20) << 9) >>> 0;
       d.bdEnv = ampQ24 >>> 9;
     }
     if (act & DRM_BIT_SD) {
-      d.sdPh1 = 0; d.sdPh2 = 0; d.sdSweepQ24 = DRM_ENV_MAX_Q24;
+      d.stepPitch[1] = po; d.sdPh1 = 0; d.sdPh2 = 0; d.sdSweepQ24 = DRM_ENV_MAX_Q24;
       d.sdEnvQ24 = Math.floor((ampQ24 * 3) / 4); d.sdNEnvQ24 = ampQ24;
-      d.sdCrackQ24 = accent ? DRM_ENV_MAX_Q24 : Math.floor((DRM_ENV_MAX_Q24 * 3) / 4);
+      d.sdCrackQ24 = velLevel >= 2 ? DRM_ENV_MAX_Q24 : Math.floor((DRM_ENV_MAX_Q24 * 3) / 4);
       d.sdEnv = d.sdEnvQ24 >>> 9; d.sdNEnv = d.sdNEnvQ24 >>> 9;
     }
-    if (act & DRM_BIT_CH) { d.chEnvQ24 = ampQ24; d.ohEnvQ24 = 0; d.chEnv = ampQ24 >>> 9; d.ohEnv = 0; }
-    if ((act & DRM_BIT_OH) && !(act & DRM_BIT_CH)) { d.ohEnvQ24 = ampQ24; d.ohEnv = ampQ24 >>> 9; }
-    if (act & DRM_BIT_CP) { d.cpTick = 0; d.cpSlapQ24 = DRM_ENV_MAX_Q24; d.cpEnvQ24 = ampQ24; d.cpEnv = ampQ24 >>> 9; }
-    if (act & DRM_BIT_PC) { d.pcPh = 0; d.pcModPh = 0; d.pcSweepQ24 = DRM_ENV_MAX_Q24; d.pcEnvQ24 = ampQ24; d.pcEnv = ampQ24 >>> 9; }
+    if (act & DRM_BIT_CH) { d.stepPitch[2] = po; d.chEnvQ24 = ampQ24; d.ohEnvQ24 = 0; d.chEnv = ampQ24 >>> 9; d.ohEnv = 0; }
+    if ((act & DRM_BIT_OH) && !(act & DRM_BIT_CH)) { d.stepPitch[3] = po; d.ohEnvQ24 = ampQ24; d.ohEnv = ampQ24 >>> 9; }
+    if (act & DRM_BIT_CP) { d.stepPitch[4] = po; d.cpTick = 0; d.cpPh = 0; d.cpSlapQ24 = DRM_ENV_MAX_Q24; d.cpEnvQ24 = ampQ24; d.cpEnv = ampQ24 >>> 9; }
+    if (act & DRM_BIT_PC) { d.stepPitch[5] = po; d.pcPh = 0; d.pcModPh = 0; d.pcSweepQ24 = DRM_ENV_MAX_Q24; d.pcEnvQ24 = ampQ24; d.pcEnv = ampQ24 >>> 9; }
+  }
+
+  triggerDrum(mask, accent = 0) {
+    this.triggerDrumPlock(mask, accent ? 2 : 0, 0);
   }
 
   trigBass(midiNote, accent, slide) {
@@ -781,6 +1161,7 @@ export class SkrewellEngine {
     v.note = clamp(midiNote | 0, 24, 108);
     v.stage = 1; v.gate = 1; v.age = ++s.leadAgeCtr;
     v.inc0 = base; v.inc1 = Math.floor((base * (32768 + detQ15)) / 32768) >>> 0;
+    v.inc2 = Math.floor((base * (32768 - ((detQ15 * 7) >> 3))) / 32768) >>> 0;
     v.fenvQ24 = SYN_ENV_MAX_Q24;
     if (v.envQ24 < (1024 << 9)) v.envQ24 = 0;
   }
@@ -795,6 +1176,7 @@ export class SkrewellEngine {
         v.note = clamp(notes[i], 24, 108);
         v.stage = 1; v.gate = 1; v.age = ++s.leadAgeCtr;
         v.inc0 = base; v.inc1 = Math.floor((base * (32768 + detQ15)) / 32768) >>> 0;
+        v.inc2 = Math.floor((base * (32768 - ((detQ15 * 7) >> 3))) / 32768) >>> 0;
         v.fenvQ24 = SYN_ENV_MAX_Q24;
         if (v.envQ24 < (1024 << 9)) v.envQ24 = 0;
       }
@@ -816,7 +1198,10 @@ export class SkrewellEngine {
   startSeq() {
     const m = this.mod;
     const safeLen = (m.patLen >= 16 && m.patLen <= SKR_SEQ_STEPS) ? m.patLen : 32;
+    m.stepCount = 0xffffffff;
     m.seqStep = safeLen - 1;
+    for (let i = 0; i < 6; i++) m.drmStep[i] = clamp(m.drmLen[i] || 16, 1, SKR_SEQ_STEPS) - 1;
+    for (let i = 0; i < 4; i++) m.trkStep[i] = clamp(m.trkLen[i] || safeLen, 1, SKR_SEQ_STEPS) - 1;
     m.stepAcc = 100000;
     m.seqPlaying = true;
   }
@@ -1044,9 +1429,24 @@ export class SkrewellEngine {
       } else {
         this.drums.ratchetAcc = 0;
       }
+      if (m.retrigRem > 0) {
+        m.retrigAcc += nFrames;
+        if (m.retrigAcc >= m.retrigDiv) {
+          m.retrigAcc -= m.retrigDiv;
+          m.retrigRem--;
+          this.triggerDrumPlock(m.retrigMask, m.retrigVel, m.retrigPitch);
+        }
+      } else {
+        m.retrigAcc = 0;
+      }
     } else {
-      m.fillAcc = 0;
+      m.fillAcc = 0; m.retrigRem = 0;
       if (this.drums) this.drums.ratchetAcc = 0;
+    }
+
+    if (m.skrwGateRem > 0) {
+      if (m.skrwGateRem <= nFrames) m.skrwGateRem = 0;
+      else m.skrwGateRem -= nFrames;
     }
 
     if (m.seqPlaying) {
@@ -1054,31 +1454,72 @@ export class SkrewellEngine {
       if (m.stepAcc >= step16Smp) {
         m.stepAcc -= step16Smp;
         if (m.stepAcc >= step16Smp) m.stepAcc = 0;
-        m.seqStep = (m.seqStep + 1) % safeLen;
+        m.stepCount = (m.stepCount + 1) >>> 0;
+        m.seqStep = m.stepCount % safeLen;
+        for (let i = 0; i < 4; i++) m.trkStep[i] = m.stepCount % clamp(m.trkLen[i] || safeLen, 1, SKR_SEQ_STEPS);
+        for (let i = 0; i < 6; i++) m.drmStep[i] = m.stepCount % clamp(m.drmLen[i] || 16, 1, SKR_SEQ_STEPS);
         const pass = m.stepProb >= 100 || ((this.xorshift32() % 100) < m.stepProb);
         if (pass) {
-          const dm = m.drumSteps[m.seqStep];
-          const bs = m.bassSteps[m.seqStep];
-          const ls = m.leadSteps[m.seqStep];
-          if (m.seqEnabled && !(m.trackMuteMask & 1) && m.steps[m.seqStep].active && m.env.mode === 2) this.triggerEnv();
-          if (!(m.trackMuteMask & 2) && (dm & 0x3f)) this.triggerDrum(dm & 0x3f, ((dm >> 6) & 1) | ((this.drums.liveFxMask & DRM_FX_SLAM) ? 1 : 0));
+          const skIdx = m.trkStep[0] & 63, dIdx = m.trkStep[1] & 63, bIdx = m.trkStep[2] & 63, lIdx = m.trkStep[3] & 63;
+          const bLen = clamp(m.trkLen[2] || safeLen, 1, SKR_SEQ_STEPS);
+          const ss = m.steps[skIdx], bs = m.bassSteps[bIdx], ls = m.leadSteps[lIdx], dp = m.drumPlock[dIdx];
+          if (m.seqEnabled && !(m.trackMuteMask & 1) && ss.active) {
+            const spOk = !ss.prob || ss.prob >= 10 || ((this.xorshift32() % 100) < ss.prob * 10);
+            if (spOk) {
+              m.skrwGateRem = ss.gate === 1 ? (step16Smp >> 2) : ss.gate === 2 ? (step16Smp >> 1)
+                            : ss.gate === 3 ? step16Smp : ss.gate === 4 ? (step16Smp << 1)
+                            : ss.gate >= 5 ? (step16Smp << 2) : ((step16Smp * 3) >> 2);
+              if (m.env.mode === 2) this.triggerEnv();
+            }
+          }
+          let dmOut = 0, dacc = (this.drums.liveFxMask & DRM_FX_SLAM) ? 1 : 0;
+          for (let i = 0; i < 6; i++) {
+            const dstep = m.drmStep[i] & 63, ds = m.drumSteps[dstep];
+            if ((ds >> i) & 1) {
+              const pr = m.drumPlock[dstep].prob;
+              if (!pr || pr >= 10 || ((this.xorshift32() % 100) < pr * 10)) {
+                dmOut |= (1 << i);
+                if (ds & DRM_BIT_ACC) dacc = 1;
+              }
+            }
+          }
+          if (!(m.trackMuteMask & 2) && dmOut) {
+            const vel = dp.vel ? dp.vel : (dacc ? 2 : 0);
+            this.triggerDrumPlock(dmOut, vel, dp.pitch);
+            if (dp.ratchet > 0) {
+              const rc = Math.min(3, dp.ratchet | 0);
+              m.retrigRem = rc; m.retrigMask = dmOut; m.retrigVel = vel; m.retrigPitch = dp.pitch;
+              m.retrigDiv = Math.max(180, Math.floor(step16Smp / (rc + 1)));
+              m.retrigAcc = 0;
+            }
+          }
           if (!(m.trackMuteMask & 4) && (bs.flags & STEP_BASS_ACT)) {
-            const nxt = (m.seqStep + 1) % safeLen;
-            const leg = (m.bassSteps[nxt].flags & (STEP_BASS_ACT | STEP_BASS_SLIDE)) === (STEP_BASS_ACT | STEP_BASS_SLIDE);
-            const bnote = clamp(41 + this.patch.transposeSt + quantizeSt(bs.note, m.scaleId), 24, 84);
-            this.trigBass(bnote, (bs.flags & STEP_BASS_ACC) ? 1 : 0, (bs.flags & STEP_BASS_SLIDE) ? 1 : 0);
-            m.bassGateRem = leg ? ((step16Smp * 10) >> 3) : ((step16Smp * 5) >> 3);
+            const bpOk = !bs.prob || bs.prob >= 10 || ((this.xorshift32() % 100) < bs.prob * 10);
+            if (bpOk) {
+              const nxt = (bIdx + 1) % bLen;
+              const leg = (m.bassSteps[nxt].flags & (STEP_BASS_ACT | STEP_BASS_SLIDE)) === (STEP_BASS_ACT | STEP_BASS_SLIDE);
+              const bnote = clamp(41 + this.patch.transposeSt + quantizeSt(bs.note, m.scaleId), 24, 84);
+              this.trigBass(bnote, (bs.flags & STEP_BASS_ACC) ? 1 : 0, (bs.flags & STEP_BASS_SLIDE) ? 1 : 0);
+              m.bassGateRem = bs.gate === 1 ? (step16Smp >> 2) : bs.gate === 2 ? (step16Smp >> 1)
+                            : bs.gate === 3 ? ((step16Smp * 15) >> 4) : bs.gate === 4 ? (step16Smp << 1)
+                            : bs.gate >= 5 ? (step16Smp << 2) : (leg ? ((step16Smp * 10) >> 3) : ((step16Smp * 5) >> 3));
+            }
           }
           if (!(m.trackMuteMask & 8) && (ls.flags & STEP_LEAD_ACT)) {
-            const lnote = clamp(65 + this.patch.transposeSt + quantizeSt(ls.note, m.scaleId), 36, 100);
-            this.trigLead(lnote, (ls.flags & STEP_LEAD_CHORD) ? 1 : 0, m.scaleId);
-            m.leadGateRem = this.synth.leadWave === 1 ? step16Smp : ((step16Smp * 3) >> 2);
+            const lpOk = !ls.prob || ls.prob >= 10 || ((this.xorshift32() % 100) < ls.prob * 10);
+            if (lpOk) {
+              const lnote = clamp(65 + this.patch.transposeSt + quantizeSt(ls.note, m.scaleId), 36, 100);
+              this.trigLead(lnote, (ls.flags & STEP_LEAD_CHORD) ? 1 : 0, m.scaleId);
+              m.leadGateRem = ls.gate === 1 ? (step16Smp >> 2) : ls.gate === 2 ? (step16Smp >> 1)
+                            : ls.gate === 3 ? step16Smp : ls.gate === 4 ? (step16Smp << 1)
+                            : ls.gate >= 5 ? (step16Smp << 2) : (this.synth.leadWave === 1 ? step16Smp : ((step16Smp * 3) >> 2));
+            }
           }
         }
       }
       if (m.seqEnabled) {
-        const st = m.steps[m.seqStep];
-        hasGate |= st.active ? 1 : 0;
+        const st = m.steps[m.trkStep[0] & 63];
+        hasGate |= m.skrwGateRem > 0 ? 1 : 0;
         this.modTranspose = quantizeSt(m.arp.outSt + (st.active ? st.noteOffset : 0), m.scaleId);
         if (st.active && st.flowLock >= 0) modFlow += st.flowLock - this.patch.flow;
         if (st.active && st.accent) modFlow += 180;
@@ -1141,41 +1582,77 @@ export class SkrewellEngine {
       return;
     }
     const k = DRM_KITS_SPEC[d.kitId % DRM_KITS_SPEC.length];
-    const masterQ15 = d.masterLvl << 5, bdG = d.bdLvl << 5, sdG = d.sdLvl << 5, hatG = d.hatLvl << 5, percG = d.percLvl << 5;
+    const masterQ15 = d.masterLvl << 5;
+    const bdG = d.vLvl[0] << 5, sdG = d.vLvl[1] << 5, chG = d.vLvl[2] << 5, ohG = d.vLvl[3] << 5, cpG = d.vLvl[4] << 5, pcG = d.vLvl[5] << 5;
     const tuneQ15 = 23170 + ((d.tune * 23170) >> 10);
+    const bdTQ15 = Math.floor((tuneQ15 * drmPitchMulQ15(d.vTune[0], d.stepPitch[0])) / 32768);
+    const sdTQ15 = Math.floor((tuneQ15 * drmPitchMulQ15(d.vTune[1], d.stepPitch[1])) / 32768);
+    const cpTQ15 = Math.floor((tuneQ15 * drmPitchMulQ15(d.vTune[4], d.stepPitch[4])) / 32768);
+    const pcTQ15 = Math.floor((tuneQ15 * drmPitchMulQ15(d.vTune[5], d.stepPitch[5])) / 32768);
     let effDrv = d.drive | 0;
     if (d.liveFxMask & DRM_FX_CRUSH) effDrv += 360;
     if (d.liveFxMask & DRM_FX_SLAM) effDrv += 450;
     if (effDrv > 1023) effDrv = 1023;
     const drvGain = 1024 + effDrv * 3;
-    const minBdR = k.bdR > 180 ? (k.bdR - 140) : 110, maxBdR = k.bdR + 360;
-    const bdRate = maxBdR - (((maxBdR - minBdR) * d.bdDecay) >> 10);
-    const bdSwSpan = Math.floor((k.bdSw * (16384 + (d.bdPunch << 4))) / 32768);
-    const sdSvf = makeSvfCoefDirect(k.sdHpG, 18500);
-    const hidx = Math.min(250, 224 + ((d.hatTone * 24) >> 10));
-    const hatSvf = makeSvfCoefDirect(SKR_TAN_Q14[hidx], 16000);
-    const cpSvf = makeSvfCoefDirect(1550, 6200);
-    const hScaleQ15 = 24576 + ((d.hatTone * 16384) >> 10);
+    const bdRate = drmDecayRate(k.bdR, d.vDecay[0]);
+    const bdSwSpan = Math.floor((k.bdSw * (16384 + (d.vTone[0] << 4))) / 32768);
+    const bdClickInc = (146000000 + d.vTone[0] * 140000) >>> 0;
+    const bdSatAmt = k.bdSat + (d.vTone[0] >> 2);
+    const sdBodyR = drmDecayRate(k.sdBR, d.vDecay[1]), sdNoiseR = drmDecayRate(k.sdNR, d.vDecay[1]);
+    const sdSvf = makeSvfCoefDirect(Math.min(19000, (k.sdHpG * (256 + (d.vTone[1] >> 1))) >> 9), k.sdMode === 5 ? 7500 : 13000);
+    const snapGainQ10 = 640 + ((d.vTone[1] * 1100) >> 10);
+    const chR = drmDecayRate(k.chR, d.vDecay[2]), ohR = drmDecayRate(k.ohR, d.vDecay[3]);
+    const hatLane = d.chEnvQ24 > 0 ? 2 : 3;
+    const hg = clamp((k.hatHpG * (192 + (d.vTone[hatLane] >> 1))) >> 9, 900, 21000);
+    const hatSvf = makeSvfCoefDirect(hg, k.hatMode === 1 ? 7200 : 11200);
+    const hScaleQ15 = Math.floor((drmPitchMulQ15(d.vTune[hatLane], d.stepPitch[hatLane]) * k.hatPitchQ12) / 4096);
     const hatInc = HAT_OSC_BASE.map((f) => Math.floor((f * hScaleQ15) / 32768) >>> 0);
-    const snapGainQ10 = 600 + ((d.sdSnap * 1200) >> 10);
+    const cpR = drmDecayRate(k.cpR, d.vDecay[4]);
+    const cpGRaw = (k.cpBpG * (256 + (d.vTone[4] >> 1))) >> 9;
+    const cpBpG = clamp(Math.floor((cpGRaw * cpTQ15) / 32768), 450, 11000);
+    const cpSvf = makeSvfCoefDirect(cpBpG, k.cpMode === 1 ? 8800 : 11200);
+    const cpSnapInc = Math.floor((175318000 * cpTQ15) / 32768) >>> 0;
+    const pcR = drmDecayRate(k.pcR, d.vDecay[5]);
 
     for (let n = 0; n < nFrames; n++) {
       let accL = 0, accR = 0;
       let rx = d.rng >>> 0; if (!rx) rx = 0xd41b9123;
       rx ^= (rx << 13) >>> 0; rx ^= rx >>> 17; rx ^= (rx << 5) >>> 0; d.rng = rx >>> 0;
       const noise = (rx >>> 16) - 32768;
+      const hpNoise = (noise - d.noisePrev) >> 1;
+      d.noisePrev = noise;
+      d.noiseLp += (noise - d.noiseLp) >> 2;
 
       if (d.bdEnvQ24 > 0) {
-        const sw = Math.floor((bdSwSpan * (d.bdSweepQ24 >>> 9)) / 32768);
-        const inc = Math.floor(((k.bdInc + sw) * tuneQ15) / 32768) >>> 0;
+        const sw1 = Math.floor((bdSwSpan * (d.bdSweepQ24 >>> 9)) / 32768);
+        const sw2 = Math.floor(((k.bdInc >>> 1) * (d.bdSubSwQ24 >>> 9)) / 32768);
+        const inc = Math.floor(((k.bdInc + sw1 + sw2) * bdTQ15) / 32768) >>> 0;
         d.bdPh = (d.bdPh + inc) >>> 0;
-        let sine = SKR_SINE_Q15[(d.bdPh >>> 24) & 255];
-        if (k.bdSat > 0) sine = synTanhQ15(sine + ((sine * k.bdSat) >> 8));
-        const click = ((d.bdClickQ24 >>> 9) * ((noise >> 2) + 24576)) >> 15;
-        const body = mulSr(mulSr(sine, d.bdEnvQ24 >>> 9, 15) + click, bdG, 15);
+        d.bdClickPh = (d.bdClickPh + bdClickInc) >>> 0;
+        let sine;
+        if (k.bdMode === 4) {
+          const fm = mulSr(drmSineQ15((d.bdPh * 2) >>> 0), d.bdSweepQ24 >>> 9, 15);
+          sine = drmSineQ15((d.bdPh + ((fm << 18) | 0)) >>> 0);
+        } else {
+          sine = drmSineQ15(d.bdPh);
+        }
+        const clickOsc = drmSineQ15(d.bdClickPh);
+        const click = k.bdMode === 1 ? ((clickOsc * (d.bdClickQ24 >>> 10)) >> 15)
+                    : k.bdMode === 5 ? ((((clickOsc + d.noiseLp) >> 2) * (d.bdClickQ24 >>> 10)) >> 15)
+                    : ((((clickOsc * 3 + hpNoise) >> 2) * (d.bdClickQ24 >>> 9)) >> 15);
+        let body = mulSr(sine, d.bdEnvQ24 >>> 9, 15) + click;
+        if (k.bdMode === 2) {
+          body = synTanhQ15(drmFoldQ15((body * (256 + bdSatAmt)) >> 8) + (body >> 2));
+        } else if (k.bdMode === 5) {
+          body = (body * 22000 + d.hpPrevL * 10767) >> 15;
+        } else if (bdSatAmt > 0) {
+          body = synTanhQ15(body + ((body * bdSatAmt) >> 8));
+        }
+        body = mulSr(body, bdG, 15);
         if (!(d.liveFxMask & DRM_FX_NOKICK)) { accL += body; accR += body; }
         d.bdSweepQ24 = drmEnvDecay(d.bdSweepQ24, k.bdSwR);
-        d.bdClickQ24 = drmEnvDecay(d.bdClickQ24, 30500);
+        d.bdSubSwQ24 = drmEnvDecay(d.bdSubSwQ24, 1200);
+        d.bdClickQ24 = drmEnvDecay(d.bdClickQ24, 34000);
         d.bdEnvQ24 = drmEnvDecay(d.bdEnvQ24, bdRate);
       }
 
@@ -1183,88 +1660,165 @@ export class SkrewellEngine {
         let tone = 0, crack = 0;
         if (d.sdEnvQ24 > 0) {
           const sw = Math.floor(((k.sdInc >>> 1) * (d.sdSweepQ24 >>> 9)) / 32768);
-          const inc1 = Math.floor(((k.sdInc + sw) * tuneQ15) / 32768) >>> 0;
-          const inc2 = ((inc1 * 9) >>> 3) >>> 0;
+          const inc1 = Math.floor(((k.sdInc + sw) * sdTQ15) / 32768) >>> 0;
+          const inc2 = Math.floor((inc1 * (k.sdMode === 4 ? 275 : 189)) / 128) >>> 0;
           d.sdPh1 = (d.sdPh1 + inc1) >>> 0; d.sdPh2 = (d.sdPh2 + inc2) >>> 0;
-          const sh1 = SKR_SINE_Q15[(d.sdPh1 >>> 24) & 255], sh2 = SKR_SINE_Q15[(d.sdPh2 >>> 24) & 255];
-          tone = (((sh1 * 3 + sh2) >> 2) * (d.sdEnvQ24 >>> 9)) >> 15;
-          d.sdSweepQ24 = drmEnvDecay(d.sdSweepQ24, 4800);
-          d.sdEnvQ24 = drmEnvDecay(d.sdEnvQ24, k.sdBR);
+          const e15 = d.sdEnvQ24 >>> 9;
+          if (k.sdMode === 3) {
+            const m = mulSr(drmSineQ15(d.sdPh2), e15, 15);
+            tone = mulSr(drmSineQ15((d.sdPh1 + ((m << 18) | 0)) >>> 0), e15, 15);
+          } else {
+            const sh1 = drmSineQ15(d.sdPh1), sh2 = drmSineQ15(d.sdPh2);
+            tone = (((sh1 * 3 + sh2) >> 2) * e15) >> 15;
+          }
+          d.sdSweepQ24 = drmEnvDecay(d.sdSweepQ24, k.sdMode === 2 ? 7500 : 5200);
+          d.sdEnvQ24 = drmEnvDecay(d.sdEnvQ24, sdBodyR);
         }
         if (d.sdCrackQ24 > 0) {
-          crack = ((noise >> 1) * (d.sdCrackQ24 >>> 9)) >> 15;
-          d.sdCrackQ24 = drmEnvDecay(d.sdCrackQ24, 24000);
+          crack = ((hpNoise >> 1) * (d.sdCrackQ24 >>> 9)) >> 15;
+          d.sdCrackQ24 = drmEnvDecay(d.sdCrackQ24, 26000);
         }
         const v3 = clamp(noise - d.sdIc2, -32767, 32767);
         const bp = clamp(Math.floor((sdSvf.a1 * d.sdIc1 + sdSvf.a2 * v3) / 32768), -32767, 32767);
         const lp = clamp(d.sdIc2 + Math.floor((sdSvf.gQ14 * bp) / 16384), -32767, 32767);
         const hp = clamp(noise - mulSr(sdSvf.kQ14, bp, 14) - lp, -32767, 32767);
-        d.sdIc1 = clamp(bp + bp - d.sdIc1, -24576, 24576);
-        d.sdIc2 = clamp(lp + lp - d.sdIc2, -24576, 24576);
-        const wires = mulSr(clamp(((hp + (bp >> 1)) * snapGainQ10) >> 10, -32767, 32767), d.sdNEnvQ24 >>> 9, 15);
-        const snr = mulSr(clamp(tone + crack + wires, -32767, 32767), sdG, 15);
-        accL += snr; accR += snr;
-        if (d.sdNEnvQ24 > 0) d.sdNEnvQ24 = drmEnvDecay(d.sdNEnvQ24, k.sdNR);
+        d.sdIc1 = clamp(bp + bp - d.sdIc1, -24576, 24576); d.sdIc2 = clamp(lp + lp - d.sdIc2, -24576, 24576);
+        let snrRaw;
+        if (k.sdMode === 4) {
+          const wires = (bp * snapGainQ10) >> 12;
+          snrRaw = clamp(tone + (tone >> 1) + crack + mulSr(wires, d.sdNEnvQ24 >>> 9, 15), -32767, 32767);
+        } else if (k.sdMode === 5) {
+          const wires = mulSr(clamp(((bp * 2 + hp) * snapGainQ10) >> 11, -32767, 32767), d.sdNEnvQ24 >>> 9, 15);
+          snrRaw = clamp((tone >> 1) + wires, -32767, 32767);
+        } else {
+          let wires = mulSr(clamp(((hp + bp) * snapGainQ10) >> 10, -32767, 32767), d.sdNEnvQ24 >>> 9, 15);
+          if (k.sdMode === 3) wires = synTanhQ15(wires + (wires >> 1));
+          snrRaw = clamp(tone + crack + wires, -32767, 32767);
+        }
+        const snr = mulSr(snrRaw, sdG, 15);
+        accL += snr; accR += (snr * 31600) >> 15;
+        if (d.sdNEnvQ24 > 0) d.sdNEnvQ24 = drmEnvDecay(d.sdNEnvQ24, sdNoiseR);
       }
 
       if (d.chEnvQ24 > 0 || d.ohEnvQ24 > 0) {
         const envQ24 = d.chEnvQ24 > d.ohEnvQ24 ? d.chEnvQ24 : d.ohEnvQ24;
-        let xorM = 0;
-        for (let i = 0; i < 6; i++) { d.hatP[i] = (d.hatP[i] + hatInc[i]) >>> 0; xorM ^= d.hatP[i]; }
-        const met = ((((xorM & 0x80000000) ? 20000 : -20000) * 3) + noise) >> 2;
+        const hG = d.chEnvQ24 > 0 ? chG : ohG;
+        for (let i = 0; i < 6; i++) d.hatP[i] = (d.hatP[i] + hatInc[i]) >>> 0;
+        let met;
+        if (k.hatMode === 2) {
+          const o0 = (d.hatP[0] & 0x80000000) ? 16384 : -16384;
+          const o1 = (d.hatP[1] & 0x80000000) ? 16384 : -16384;
+          const o2 = (d.hatP[2] & 0x80000000) ? 16384 : -16384;
+          const o3 = (d.hatP[4] & 0x80000000) ? 16384 : -16384;
+          met = ((((o0 * o2) >> 15) + ((o1 * o3) >> 15)) * 3 + hpNoise) >> 2;
+        } else if (k.hatMode === 3) {
+          let oscSum = 0; for (let i = 0; i < 6; i++) oscSum += (d.hatP[i] & 0x80000000) ? 1400 : -1400;
+          met = (noise * 3 + oscSum) >> 2;
+        } else {
+          let oscSum = 0; for (let i = 0; i < 6; i++) oscSum += (d.hatP[i] & 0x80000000) ? 3800 : -3800;
+          met = (oscSum * 3 + noise) >> 2;
+        }
         const v3 = clamp(met - d.hatIc2, -32767, 32767);
         const bp = clamp(Math.floor((hatSvf.a1 * d.hatIc1 + hatSvf.a2 * v3) / 32768), -32767, 32767);
         const lp = clamp(d.hatIc2 + Math.floor((hatSvf.gQ14 * bp) / 16384), -32767, 32767);
         const hp = clamp(met - mulSr(hatSvf.kQ14, bp, 14) - lp, -32767, 32767);
-        d.hatIc1 = clamp(bp + bp - d.hatIc1, -24576, 24576);
-        d.hatIc2 = clamp(lp + lp - d.hatIc2, -24576, 24576);
-        const hat = mulSr(mulSr(hp, envQ24 >>> 9, 15), hatG, 15);
-        accL += hat; accR += (hat * 29800) >> 15;
-        if (d.chEnvQ24 > 0) d.chEnvQ24 = drmEnvDecay(d.chEnvQ24, k.chR);
-        if (d.ohEnvQ24 > 0) d.ohEnvQ24 = drmEnvDecay(d.ohEnvQ24, k.ohR);
+        d.hatIc1 = clamp(bp + bp - d.hatIc1, -24576, 24576); d.hatIc2 = clamp(lp + lp - d.hatIc2, -24576, 24576);
+        const hatRaw = k.hatMode === 1 ? clamp(bp + (bp >> 1) + (hp >> 3), -32767, 32767)
+                     : k.hatMode === 3 ? clamp(bp + (hp >> 1), -32767, 32767)
+                     : clamp(hp + (bp >> 1), -32767, 32767);
+        const hat = mulSr(mulSr(hatRaw, envQ24 >>> 9, 15), hG, 15);
+        accL += hat; accR += (hat * 29600) >> 15;
+        if (d.chEnvQ24 > 0) d.chEnvQ24 = drmEnvDecay(d.chEnvQ24, chR);
+        if (d.ohEnvQ24 > 0) d.ohEnvQ24 = drmEnvDecay(d.ohEnvQ24, ohR);
       }
 
       if (d.cpEnvQ24 > 0) {
-        if (d.cpTick === 460 || d.cpTick === 940 || d.cpTick === 1450) d.cpSlapQ24 = DRM_ENV_MAX_Q24;
-        d.cpTick++;
-        const v3 = clamp(noise - d.cpIc2, -32767, 32767);
-        const bp = clamp(Math.floor((cpSvf.a1 * d.cpIc1 + cpSvf.a2 * v3) / 32768), -32767, 32767);
-        const lp = clamp(d.cpIc2 + Math.floor((cpSvf.gQ14 * bp) / 16384), -32767, 32767);
-        d.cpIc1 = clamp(bp + bp - d.cpIc1, -24576, 24576);
-        d.cpIc2 = clamp(lp + lp - d.cpIc2, -24576, 24576);
-        const bpAmp = clamp((bp * 3) >> 1, -32767, 32767);
-        const clapEnv = Math.max(d.cpSlapQ24, d.cpEnvQ24 >>> 1) >>> 9;
-        const cp = mulSr(mulSr(bpAmp, clapEnv, 15), percG, 15);
+        let cp;
+        if (k.cpMode === 3) {
+          d.cpPh = (d.cpPh + cpSnapInc) >>> 0;
+          const v3 = clamp(hpNoise - d.cpIc2, -32767, 32767);
+          const bp = clamp(Math.floor((cpSvf.a1 * d.cpIc1 + cpSvf.a2 * v3) / 32768), -32767, 32767);
+          const lp = clamp(d.cpIc2 + Math.floor((cpSvf.gQ14 * bp) / 16384), -32767, 32767);
+          d.cpIc1 = clamp(bp + bp - d.cpIc1, -24576, 24576); d.cpIc2 = clamp(lp + lp - d.cpIc2, -24576, 24576);
+          const cpRaw = clamp(((drmSineQ15(d.cpPh) * 3) >> 2) + (bp >> 1), -32767, 32767);
+          cp = mulSr(mulSr(cpRaw, d.cpEnvQ24 >>> 9, 15), cpG, 15);
+          d.cpEnvQ24 = drmEnvDecay(d.cpEnvQ24, cpR);
+        } else {
+          const gap = k.cpGap;
+          if (d.cpTick === gap || d.cpTick === gap * 2 || d.cpTick === gap * 3) d.cpSlapQ24 = DRM_ENV_MAX_Q24;
+          d.cpTick++;
+          const v3 = clamp(noise - d.cpIc2, -32767, 32767);
+          const bp = clamp(Math.floor((cpSvf.a1 * d.cpIc1 + cpSvf.a2 * v3) / 32768), -32767, 32767);
+          const lp = clamp(d.cpIc2 + Math.floor((cpSvf.gQ14 * bp) / 16384), -32767, 32767);
+          const hp = clamp(noise - mulSr(cpSvf.kQ14, bp, 14) - lp, -32767, 32767);
+          d.cpIc1 = clamp(bp + bp - d.cpIc1, -24576, 24576); d.cpIc2 = clamp(lp + lp - d.cpIc2, -24576, 24576);
+          let cpRaw = clamp(bp + (bp >> 1) + (hp >> 2), -32767, 32767);
+          if (k.cpMode === 2) cpRaw = synTanhQ15(cpRaw + (cpRaw >> 1));
+          const clapEnv = Math.max(d.cpSlapQ24, d.cpEnvQ24 >>> 1) >>> 9;
+          cp = mulSr(mulSr(cpRaw, clapEnv, 15), cpG, 15);
+          if (d.cpSlapQ24 > 0) d.cpSlapQ24 = drmEnvDecay(d.cpSlapQ24, 13200);
+          d.cpEnvQ24 = drmEnvDecay(d.cpEnvQ24, cpR);
+        }
         accL += (cp * 27600) >> 15; accR += cp;
-        if (d.cpSlapQ24 > 0) d.cpSlapQ24 = drmEnvDecay(d.cpSlapQ24, 12500);
-        d.cpEnvQ24 = drmEnvDecay(d.cpEnvQ24, k.cpR);
       }
 
       if (d.pcEnvQ24 > 0) {
         let sig = 0;
         if (k.pcMode === 0) {
           const sw = Math.floor((k.pcCar * (d.pcSweepQ24 >>> 9)) / 32768);
-          d.pcPh = (d.pcPh + Math.floor(((k.pcCar + sw) * tuneQ15) / 32768)) >>> 0;
-          sig = SKR_SINE_Q15[(d.pcPh >>> 24) & 255];
-          d.pcSweepQ24 = drmEnvDecay(d.pcSweepQ24, 2200);
+          const swS = Math.floor((sw * (16384 + (d.vTone[5] << 4))) / 32768);
+          d.pcPh = (d.pcPh + Math.floor(((k.pcCar + swS) * pcTQ15) / 32768)) >>> 0;
+          sig = drmSineQ15(d.pcPh);
+          d.pcSweepQ24 = drmEnvDecay(d.pcSweepQ24, 2400);
         } else if (k.pcMode === 1) {
-          d.pcPh = (d.pcPh + Math.floor((k.pcCar * tuneQ15) / 32768)) >>> 0;
-          d.pcModPh = (d.pcModPh + Math.floor((k.pcMod * tuneQ15) / 32768)) >>> 0;
+          d.pcPh = (d.pcPh + Math.floor((k.pcCar * pcTQ15) / 32768)) >>> 0;
+          d.pcModPh = (d.pcModPh + Math.floor((k.pcMod * pcTQ15) / 32768)) >>> 0;
           const mixSq = (((d.pcPh & 0x80000000) ? 16384 : -16384) + ((d.pcModPh & 0x80000000) ? 16384 : -16384)) >> 1;
           const v3 = clamp(mixSq - d.pcIc2, -32767, 32767);
           const bp = clamp(Math.floor((cpSvf.a1 * d.pcIc1 + cpSvf.a2 * v3) / 32768), -32767, 32767);
           const lp = clamp(d.pcIc2 + Math.floor((cpSvf.gQ14 * bp) / 16384), -32767, 32767);
           d.pcIc1 = clamp(bp + bp - d.pcIc1, -24576, 24576); d.pcIc2 = clamp(lp + lp - d.pcIc2, -24576, 24576);
           sig = clamp(bp + (bp >> 1), -32767, 32767);
+        } else if (k.pcMode === 2) {
+          const fmDepth = 12000 + d.vTone[5] * 20;
+          d.pcModPh = (d.pcModPh + Math.floor((k.pcMod * pcTQ15) / 32768)) >>> 0;
+          d.pcPh = (d.pcPh + Math.floor((k.pcCar * pcTQ15) / 32768)) >>> 0;
+          const m = (mulSr(drmSineQ15(d.pcModPh), d.pcEnvQ24 >>> 9, 15) * fmDepth) >> 15;
+          sig = drmSineQ15((d.pcPh + ((m << 18) | 0)) >>> 0);
+        } else if (k.pcMode === 3) {
+          const sw = Math.floor((k.pcCar * (d.pcSweepQ24 >>> 9)) / 16384);
+          d.pcModPh = (d.pcModPh + Math.floor((k.pcMod * pcTQ15) / 32768)) >>> 0;
+          d.pcPh = (d.pcPh + Math.floor(((k.pcCar + sw) * pcTQ15) / 32768)) >>> 0;
+          const m = mulSr(drmSineQ15(d.pcModPh), d.pcSweepQ24 >>> 9, 15);
+          sig = drmSineQ15((d.pcPh + ((m << (17 + (d.vTone[5] >> 8))) | 0)) >>> 0);
+          d.pcSweepQ24 = drmEnvDecay(d.pcSweepQ24, 5800);
+        } else if (k.pcMode === 4) {
+          d.pcPh = (d.pcPh + Math.floor((k.pcCar * pcTQ15) / 32768)) >>> 0;
+          d.pcModPh = (d.pcModPh + Math.floor((k.pcMod * pcTQ15) / 32768)) >>> 0;
+          const s1 = drmSineQ15(d.pcPh);
+          const s2 = mulSr(drmSineQ15(d.pcModPh), d.pcSweepQ24 >>> 9, 15);
+          sig = clamp((s1 * 3 + s2) >> 2, -32767, 32767);
+          d.pcSweepQ24 = drmEnvDecay(d.pcSweepQ24, 4800);
         } else {
-          d.pcModPh = (d.pcModPh + k.pcMod) >>> 0; d.pcPh = (d.pcPh + Math.floor((k.pcCar * tuneQ15) / 32768)) >>> 0;
-          const m = (SKR_SINE_Q15[(d.pcModPh >>> 24) & 255] * (d.pcEnvQ24 >>> 9)) >> 15;
-          sig = SKR_SINE_Q15[((d.pcPh >>> 24) + (m >> 8)) & 255];
+          d.pcPh = (d.pcPh + Math.floor((k.pcCar * pcTQ15) / 32768)) >>> 0;
+          d.pcModPh = (d.pcModPh + Math.floor((k.pcMod * pcTQ15) / 32768)) >>> 0;
+          const mx = (drmSineQ15(d.pcPh) + drmSineQ15(d.pcModPh)) >> 1;
+          const v3 = clamp(mx - d.pcIc2, -32767, 32767);
+          const bp = clamp(Math.floor((cpSvf.a1 * d.pcIc1 + cpSvf.a2 * v3) / 32768), -32767, 32767);
+          const lp = clamp(d.pcIc2 + Math.floor((cpSvf.gQ14 * bp) / 16384), -32767, 32767);
+          d.pcIc1 = clamp(bp + bp - d.pcIc1, -24576, 24576); d.pcIc2 = clamp(lp + lp - d.pcIc2, -24576, 24576);
+          sig = clamp(lp + (bp >> 1), -32767, 32767);
         }
-        const pc = mulSr(mulSr(sig, d.pcEnvQ24 >>> 9, 15), percG, 15);
+        const pc = mulSr(mulSr(sig, d.pcEnvQ24 >>> 9, 15), pcG, 15);
         accL += pc; accR += (pc * 26500) >> 15;
-        d.pcEnvQ24 = drmEnvDecay(d.pcEnvQ24, k.pcR);
+        d.pcEnvQ24 = drmEnvDecay(d.pcEnvQ24, pcR);
       }
+
+      const dl = accL - d.dcXl + ((d.dcYl * 32600) >> 15);
+      const dr = accR - d.dcXr + ((d.dcYr * 32600) >> 15);
+      d.dcXl = accL; d.dcXr = accR;
+      accL = d.dcYl = clamp(dl, -32767, 32767);
+      accR = d.dcYr = clamp(dr, -32767, 32767);
 
       if (d.liveFxMask & DRM_FX_NOKICK) {
         const hl = accL - d.hpPrevL + ((d.hpYL * 28200) >> 15);
@@ -1306,26 +1860,25 @@ export class SkrewellEngine {
     const bLvl = s.bassLvl << 5, bSubG = s.bassSub << 4;
     const bAtkSt = synAtkStepQ24(s.bassAtk), bDecR = synExpRate(s.bassDec, 40), bRelR = synExpRate(s.bassDec >> 1, 35), bFR = synExpRate(s.bassDec, 65);
     const bSusQ24 = (s.bassSus * (SYN_ENV_MAX_Q24 >>> 10)) >>> 0;
-    const bRes = clamp(s.bassRes + ((s.liveFxMask & SYN_FX_SCREAM) ? 420 : 0), 0, 1023);
-    const bBaseCut = clamp(340 + (((s.bassCut + s.modBassCut + ((s.liveFxMask & SYN_FX_OPEN) ? 380 : 0)) * 660) >> 10), 0, 1023);
+    const bRes = clamp(s.bassRes + ((s.liveFxMask & SYN_FX_SCREAM) ? 380 : 0), 0, 1023);
+    const bBaseCut = clamp(460 + (((s.bassCut + s.modBassCut + ((s.liveFxMask & SYN_FX_OPEN) ? 360 : 0)) * 555) >> 10), 0, 1023);
 
     const lLvl = s.leadLvl << 5;
-    const effAtk = Math.min(1023, s.leadAtk + (s.leadWave === 1 ? 220 : 0));
-    const effRel = Math.min(1023, s.leadRel + (s.leadWave === 1 ? 260 : 0));
+    const effAtk = s.leadAtk, effRel = s.leadRel;
     const lAtkSt = synAtkStepQ24(effAtk);
     let lSusQ24, lDecR, lRelR, lFR;
-    if (s.leadWave === 4) {
+    if (s.leadWave === 5 || s.leadWave === 2 || s.leadWave === 7) {
       lSusQ24 = SYN_ENV_MAX_Q24 >>> 3;
-      lDecR = synExpRate(s.leadRel >> 1, 65); lRelR = synExpRate(effRel, 90); lFR = synExpRate(s.leadRel >> 1, 55);
-    } else if (s.leadWave === 2 || s.leadWave === 3) {
-      lSusQ24 = (s.leadWave === 3) ? (SYN_ENV_MAX_Q24 >>> 3) : (SYN_ENV_MAX_Q24 >>> 1);
+      lDecR = synExpRate(effRel >> 1, 65); lRelR = synExpRate(effRel, 90); lFR = synExpRate(effRel >> 1, 55);
+    } else if (s.leadWave === 3 || s.leadWave === 4) {
+      lSusQ24 = (s.leadWave === 4) ? (SYN_ENV_MAX_Q24 >>> 3) : (SYN_ENV_MAX_Q24 >>> 1);
       lDecR = synExpRate(effRel, 180); lRelR = synExpRate(effRel, 120); lFR = synExpRate(effRel >> 1, 70);
     } else {
       lSusQ24 = Math.floor((SYN_ENV_MAX_Q24 * 7) / 8);
-      lDecR = synExpRate(effRel, 140); lRelR = synExpRate(effRel, s.leadWave === 5 ? 45 : 130); lFR = synExpRate(effRel, 120);
+      lDecR = synExpRate(effRel, 140); lRelR = synExpRate(effRel, s.leadWave === 6 ? 45 : 130); lFR = synExpRate(effRel, 120);
     }
-    const lRes = clamp(s.leadRes + ((s.liveFxMask & SYN_FX_SCREAM) ? 420 : 0), 0, 1023);
-    const lBaseCut = clamp(360 + (((s.leadCut + s.modLeadCut + ((s.liveFxMask & SYN_FX_OPEN) ? 380 : 0)) * 650) >> 10), 0, 1023);
+    const lRes = clamp(s.leadRes + ((s.liveFxMask & SYN_FX_SCREAM) ? 380 : 0), 0, 1023);
+    const lBaseCut = clamp(480 + (((s.leadCut + s.modLeadCut + ((s.liveFxMask & SYN_FX_OPEN) ? 360 : 0)) * 540) >> 10), 0, 1023);
 
     let bSvf = makeSvfCoef(bBaseCut, bRes), lSvf = makeSvfCoef(lBaseCut, lRes);
 
@@ -1334,13 +1887,13 @@ export class SkrewellEngine {
       if ((n & 15) === 0) {
         if (doBass) {
           const fmod = ((s.bassFEnvQ24 >>> 9) * s.bassFEAmt) >> 15;
-          bSvf = makeSvfCoef(bBaseCut + ((fmod * 540) >> 10), bRes);
+          bSvf = makeSvfCoef(bBaseCut + ((fmod * 480) >> 10), bRes);
         }
         if (doLead) {
           let maxFe = 0;
           for (const v of s.lv) if (v.fenvQ24 > maxFe) maxFe = v.fenvQ24;
           const fmod = ((maxFe >>> 9) * s.leadFEAmt) >> 15;
-          lSvf = makeSvfCoef(lBaseCut + ((fmod * 520) >> 10), lRes);
+          lSvf = makeSvfCoef(lBaseCut + ((fmod * 480) >> 10), lRes);
         }
       }
 
@@ -1372,25 +1925,27 @@ export class SkrewellEngine {
           let oscL = 0, oscR = 0;
           if (s.bassWave === 0) { oscL = oscR = synPolySawQ15(s.bassPh, bInc); }
           else if (s.bassWave === 1) {
-            const pw = (0x58000000 + (SKR_SINE_Q15[(s.bassPwmPh >>> 24) & 255] << 14)) >>> 0;
+            const pw = (0x58000000 + (drmSineQ15(s.bassPwmPh) << 14)) >>> 0;
             oscL = oscR = synPolyPulseQ15(s.bassPh, bInc, pw);
           } else if (s.bassWave === 2) {
-            const sw = SKR_SINE_Q15[(s.bassPh >>> 24) & 255];
-            const tRaw = s.bassPh >>> 16, tri = tRaw < 32768 ? (tRaw * 2 - 32767) : (98302 - tRaw * 2);
-            oscL = oscR = synTanhQ15(((sw * 3 + tri) >> 2) + (sw >> 2));
+            const sw = drmSineQ15(s.bassPh), s2 = drmSineQ15((s.bassPh * 2) >>> 0);
+            oscL = oscR = synTanhQ15(sw + (s2 >> 2));
           } else if (s.bassWave === 3) {
             const inc2 = (bInc + (bInc >>> 7)) >>> 0;
             const s1 = synPolySawQ15(s.bassPh, bInc);
             s.bassModPh = (s.bassModPh + inc2) >>> 0;
             const s2 = synPolySawQ15(s.bassModPh, inc2);
             oscL = (s1 * 3 + s2) >> 2; oscR = (s2 * 3 + s1) >> 2;
-          } else {
+          } else if (s.bassWave === 4) {
             s.bassModPh = (s.bassModPh + (bInc << 1)) >>> 0;
-            const m = (SKR_SINE_Q15[(s.bassModPh >>> 24) & 255] * (8192 + (((s.bassFEnvQ24 >>> 9) * 3) >> 2))) >> 15;
-            oscL = oscR = SKR_SINE_Q15[((s.bassPh >>> 24) + (m >> 8)) & 255];
+            const m = (drmSineQ15(s.bassModPh) * (6000 + (s.bassFEnvQ24 >>> 9))) >> 15;
+            oscL = oscR = drmSineQ15((s.bassPh + ((m << 17) | 0)) >>> 0);
+          } else {
+            const sw = synPolySawQ15(s.bassPh, bInc), sb = drmSineQ15(s.bassPh2);
+            oscL = oscR = synTanhQ15(drmFoldQ15((sw * 3 + sb) >> 1));
           }
           if (bSubG > 0 && s.bassWave !== 2) {
-            const add = (SKR_SINE_Q15[(s.bassPh2 >>> 24) & 255] * bSubG) >> 15;
+            const add = (drmSineQ15(s.bassPh2) * bSubG) >> 15;
             oscL = clamp(oscL + add, -32767, 32767); oscR = clamp(oscR + add, -32767, 32767);
           }
           const mono = (oscL + oscR) >> 1;
@@ -1419,33 +1974,45 @@ export class SkrewellEngine {
 
           const i0 = octUp ? ((v.inc0 << 1) >>> 0) : v.inc0;
           const i1 = octUp ? ((v.inc1 << 1) >>> 0) : v.inc1;
-          v.ph0 = (v.ph0 + i0) >>> 0; v.ph1 = (v.ph1 + i1) >>> 0;
-          let vo = 0;
-          if (s.leadWave === 0 || s.leadWave === 1) {
-            vo = (synPolySawQ15(v.ph0, i0) + synPolySawQ15(v.ph1, i1)) >> 1;
-            if (s.leadWave === 1) {
-              const tRaw = v.ph0 >>> 16, tri = tRaw < 32768 ? (tRaw * 2 - 32767) : (98302 - tRaw * 2);
-              vo = Math.trunc((vo * 2 + tri) / 3);
-            }
+          const i2 = octUp ? (((v.inc2 || v.inc0) << 1) >>> 0) : (v.inc2 || v.inc0);
+          v.ph0 = (v.ph0 + i0) >>> 0; v.ph1 = (v.ph1 + i1) >>> 0; v.ph2 = (v.ph2 + i2) >>> 0;
+          let voL = 0, voR = 0;
+          if (s.leadWave === 0) {
+            const s0 = synPolySawQ15(v.ph0, i0), s1 = synPolySawQ15(v.ph1, i1), s2 = synPolySawQ15(v.ph2, i2);
+            voL = Math.trunc((s0 * 2 + s1 * 2 + s2) / 5);
+            voR = Math.trunc((s0 * 2 + s2 * 2 + s1) / 5);
+          } else if (s.leadWave === 1) {
+            const s0 = synPolySawQ15(v.ph0, i0), s1 = synPolySawQ15(v.ph1, i1);
+            const tRaw = v.ph2 >>> 16, tri = tRaw < 32768 ? (tRaw * 2 - 32767) : (98302 - tRaw * 2);
+            voL = Math.trunc((s0 + s1 + tri) / 3); voR = voL;
           } else if (s.leadWave === 2) {
-            v.modPh = (v.modPh + i0 * 7) >>> 0;
-            const m = (SKR_SINE_Q15[(v.modPh >>> 24) & 255] * (v.fenvQ24 >>> 9)) >> 15;
-            const body = SKR_SINE_Q15[((v.ph0 >>> 24) + (m >> 10)) & 255];
-            vo = clamp((body * 3 + SKR_SINE_Q15[(v.ph1 >>> 24) & 255]) >> 2, -32767, 32767);
+            const p1 = synPolyPulseQ15(v.ph0, i0, 0x58000000), p2 = synPolySawQ15(v.ph1, i1), p3 = synPolyPulseQ15(v.ph2, i2, 0x70000000);
+            voL = (p1 + p2) >> 1; voR = (p1 + p3) >> 1;
           } else if (s.leadWave === 3) {
-            v.modPh = (v.modPh + ((i0 * 7) >>> 1)) >>> 0;
-            const m = (SKR_SINE_Q15[(v.modPh >>> 24) & 255] * (v.fenvQ24 >>> 9)) >> 15;
-            vo = SKR_SINE_Q15[((v.ph0 >>> 24) + (m >> 8)) & 255];
+            v.modPh = (v.modPh + i0 * 7) >>> 0;
+            const m = (drmSineQ15(v.modPh) * (v.fenvQ24 >>> 9)) >> 15;
+            const body = drmSineQ15((v.ph0 + ((m << 16) | 0)) >>> 0);
+            voL = voR = clamp((body * 3 + drmSineQ15(v.ph1)) >> 2, -32767, 32767);
           } else if (s.leadWave === 4) {
-            vo = (synPolySawQ15(v.ph0, i0) + synPolyPulseQ15(v.ph1, i1, 0x60000000)) >> 1;
-          } else {
+            v.modPh = (v.modPh + ((i0 * 7) >>> 1)) >>> 0;
+            const m = (drmSineQ15(v.modPh) * (v.fenvQ24 >>> 9)) >> 15;
+            voL = drmSineQ15((v.ph0 + ((m << 17) | 0)) >>> 0);
+            voR = drmSineQ15((v.ph1 + ((m << 17) | 0)) >>> 0);
+          } else if (s.leadWave === 5) {
+            voL = voR = (synPolySawQ15(v.ph0, i0) + synPolyPulseQ15(v.ph1, i1, 0x60000000)) >> 1;
+          } else if (s.leadWave === 6) {
             const p = v.ph0;
-            const d16 = SKR_SINE_Q15[(p >>> 25) & 255], d8 = SKR_SINE_Q15[(p >>> 24) & 255];
-            const d4 = SKR_SINE_Q15[(p >>> 23) & 255], d22 = SKR_SINE_Q15[((p * 3) >>> 24) & 255];
-            vo = (d16 + d8 * 2 + d4 + (d22 >> 1)) >> 2;
+            const d16 = drmSineQ15(p >>> 1), d8 = drmSineQ15(p), d4 = drmSineQ15((p * 2) >>> 0), d22 = drmSineQ15((p * 3) >>> 0);
+            voL = voR = (d16 + d8 * 2 + d4 + (d22 >> 1)) >> 2;
+          } else {
+            v.modPh = (v.modPh + ((i0 * 309) >>> 7)) >>> 0;
+            const m = (drmSineQ15(v.modPh) * (8192 + (v.fenvQ24 >>> 9))) >> 15;
+            voL = synTanhQ15(drmSineQ15((v.ph0 + ((m << 17) | 0)) >>> 0));
+            voR = synTanhQ15(drmSineQ15((v.ph1 + ((m << 17) | 0)) >>> 0));
           }
-          vo = mulSr(vo, v.envQ24 >>> 9, 15);
-          sumL += (vo * (256 - v.panQ8)) >> 8; sumR += (vo * v.panQ8) >> 8;
+          const e15 = v.envQ24 >>> 9;
+          voL = mulSr(voL, e15, 15); voR = mulSr(voR, e15, 15);
+          sumL += (voL * (256 - v.panQ8)) >> 8; sumR += (voR * v.panQ8) >> 8;
         }
         const inL = clamp(sumL, -32767, 32767), inR = clamp(sumR, -32767, 32767);
         const v3L = clamp(inL - s.leadIc2L, -32767, 32767);

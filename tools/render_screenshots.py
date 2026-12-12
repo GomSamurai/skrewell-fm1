@@ -242,7 +242,7 @@ def render_intro():
 
     draw_text_cx(img, 120, 24, "T-BROTHERS x", C_ACC, 2)
     draw_text_cx(img, 120, 198, "SKREWELL-FM1", C_CYA, 2)
-    draw_text_cx(img, 120, 220, "V1.0.0  4-TRACK CHAOS", C_DIM, 1)
+    draw_text_cx(img, 120, 220, "V1.2.0  4-TRACK CHAOS", C_DIM, 1)
     out = MEDIA_DIR / "screen-intro.png"
     img.save(out, optimize=True)
     return img
@@ -326,11 +326,11 @@ def render_drums():
             d.rectangle([x, y, x + 10, y + 10], fill=fill, outline=bdr)
     draw_text_cx(img, 120, 124, "W1-16:STEP  B1-6:LN  B7-11:FX", C_DIM, 1)
 
-    draw_dock(img, d, "SEQ 2/5 DRUM BD   BANK A", [
+    draw_dock(img, d, "SEQ 2/6 DRUM BD L16  B:A", [
         ("LANE", 0, 0, 5, "BD", False),
         ("HIT",  1, 0, 1, "ON", True),
         ("ACC",  1, 0, 1, "ON", True),
-        ("MUT",  0, 0, 63, "0", False),
+        ("LEN",  16, 1, 64, "16", False),
     ])
     out = MEDIA_DIR / "screen-drums.png"
     img.save(out, optimize=True)
@@ -394,7 +394,7 @@ def render_banner(screens):
     draw_text_cx(banner, 72, 64, "GoM", C_TXT, 3)
 
     draw_text(banner, 128, 36, "SKREWELL-FM1", C_TXT, 5)
-    draw_text(banner, 130, 82, "GoM x T-BROTHERS EDITION   |   V1.0.0   |   FM-1_757100", C_ACC, 2)
+    draw_text(banner, 130, 82, "GoM x T-BROTHERS EDITION   |   V1.2.0   |   FM-1_757120", C_ACC, 2)
     draw_text(banner, 130, 106, "4-TRACK 64-STEP CHAOTIC GROOVEBOX FOR M-VAVE FM-1", C_AMB, 2)
 
     # 4 Hardware TFT screens framed below

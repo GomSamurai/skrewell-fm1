@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
-/* Skrewell-FM1 "GoM x T-Brothers Masterpiece":
- *   - 4-Track 64-Step Groovebox (Skrewell + 6-Voice Drum Kit + Acid Bass + Chord/Bell Lead)
- *   - Multi-Subpage Navigation on all 8 FM-1 Section Buttons (29 contextual sub-pages)
- *   - Single-Strip 240x104 Dirty-Region Split-HUD + 5 AGC Visualizers + 4 UI Themes
- *   - 3-Act Spectacular "T-BROTHERS x GoM" Boot Intro + 3-Page Hold-HOME Help
+/* Skrewell-FM1 "GoM x T-Brothers v1.1.0":
+ *   - 4-Track Polymetric 64-Step Groovebox (Skrewell + Pro 6-Voice Drum Kit + Acid Bass + Poly Lead)
+ *   - Per-Voice Drum Sound Design + Per-Lane Lengths + 9-Slot Euclidean + 8 Electronic Styles
+ *   - Multi-Subpage Navigation on all 8 FM-1 Section Buttons (31 contextual sub-pages)
+ *   - Single-Strip 240x104 Dirty-Region Split-HUD + 5 AGC Visualizers + 5 UI Themes
+ *   - Animated "T-BROTHERS x GoM" Boot Intro + 3-Page Hold-HOME Help
  * Built on Dinghy / Felucca platform for M-VAVE FM-1 (JieLi AC791N). */
 #include <stdint.h>
 
@@ -54,7 +55,8 @@ static volatile uint8_t  audio_ready = 0u;
 static volatile uint8_t  saving_mute = 0u;
 static volatile int16_t  wave_snap_l[64], wave_snap_r[64];
 
-static volatile uint8_t  trig_drm_mask = 0u, trig_drm_acc = 0u;
+static volatile uint8_t  trig_drm_mask = 0u, trig_drm_vel = 0u;
+static volatile int8_t   trig_drm_pitch = 0;
 enum {
     SYN_EVT_BASS_ON  = 1,
     SYN_EVT_BASS_OFF = 2,
@@ -70,11 +72,24 @@ static volatile uint8_t   trig_env_req = 0u;
 static volatile int8_t    pend_preset = -1;
 static uint8_t last_syn_note = 41u;
 static uint8_t lead_key_note[27];
-static uint8_t seq_tool_trk = 4u; /* 0..3 single track, 4 = ALL */
+static uint8_t eucl_slot = 0u;     /* 0..5 = BD..PC, 6 = SKRW, 7 = BASS, 8 = LEAD */
+static uint8_t seq_tool_tgt = 5u;  /* 0 = DR.LN, 1 = SKRW, 2 = DRUM, 3 = BASS, 4 = LEAD, 5 = ALL */
 static uint8_t viz_fullscreen = 0u;
 static uint32_t viz_hud_ms = 0u;
 static uint8_t syn_acc_lock = 0u;
 static uint8_t solo_track_mask = 0u;
+
+/* Hold-Key Step P-Lock Overlay + SAVE Project Manager State */
+static int8_t   seq_hold_wi = -1;
+static uint32_t seq_hold_ms = 0u;
+static uint8_t  seq_hold_edit = 0u, seq_hold_was_act = 0u;
+static uint8_t  save_menu_mode = 0u; /* 0=normal UI, 1=Project Manager, 2=8-Char Name Editor */
+static uint8_t  save_sel_slot = 0u, save_del_arm = 0u, save_rename_only = 0u;
+static uint8_t  name_cur = 0u, name_tpl_idx = 0u;
+static char     cur_proj_name[10] = "INIT    ";
+static char     edit_name[10]     = "INIT    ";
+static char     slot_names[8][10];
+static uint8_t  slot_used[8];
 
 /* Exact M-VAVE FM-1 F3..G5 Keyboard Map: 16 White keys + 11 Black keys */
 static const uint8_t WHITE_KEYS[16] = {0u, 2u, 4u, 6u, 7u, 9u, 11u, 12u, 14u, 16u, 18u, 19u, 21u, 23u, 24u, 26u};
@@ -131,6 +146,7 @@ static void app_tick(uint32_t tick, uint32_t ofs)
     if (g_mod.ext_clk_active) {
         if (tick == 0u) {
             uint8_t safe_len = (g_mod.pat_len >= 16u && g_mod.pat_len <= SKR_SEQ_STEPS) ? g_mod.pat_len : 32u;
+            g_mod.step_count = 0xFFFFFFFFu;
             g_mod.seq_step = (uint8_t)(safe_len - 1u);
         }
         if ((tick % 6u) == 0u) {
@@ -149,12 +165,17 @@ static uint32_t page = PAGE_HOME;
 static uint8_t  sub[8] = {0}; /* Sub-page index per section */
 static uint8_t  seq_drum_lane = 0u; /* 0..5 (BD..PC) */
 
-static void req_drum(uint8_t mask, uint8_t acc)
+static void req_drum_plock(uint8_t mask, uint8_t vel, int8_t pitch)
 {
     if (!mask) return;
-    trig_drm_acc = (uint8_t)(trig_drm_acc | (acc ? 1u : 0u));
-    trig_drm_mask = (uint8_t)(trig_drm_mask | mask);
+    trig_drm_vel   = vel;
+    trig_drm_pitch = pitch;
+    trig_drm_mask  = (uint8_t)(trig_drm_mask | mask);
     RING_PUBLISH();
+}
+static void req_drum(uint8_t mask, uint8_t acc)
+{
+    req_drum_plock(mask, acc ? 2u : 0u, 0);
 }
 static void syn_q_push(uint8_t kind, uint8_t note, uint8_t f1, uint8_t f2)
 {
@@ -290,10 +311,12 @@ static void app_audio(int32_t *out, uint32_t n)
         trig_env_req = 0u;
     }
     if (trig_drm_mask) {
-        uint8_t dm = trig_drm_mask, da = trig_drm_acc;
+        uint8_t dm = trig_drm_mask, dv = trig_drm_vel;
+        int8_t  dp = trig_drm_pitch;
         trig_drm_mask = 0u;
-        trig_drm_acc = 0u;
-        skr_drums_trigger(&g_drums, dm, da);
+        trig_drm_vel  = 0u;
+        trig_drm_pitch = 0;
+        skr_drums_trigger_plock(&g_drums, dm, dv, dp);
     }
     while (syn_q_r != syn_q_w) {
         syn_evt_t ev = syn_q[syn_q_r];
@@ -480,32 +503,39 @@ static void apply_scene(const skr_scene_t *sc)
     skrw_mix_lvl = sc->skrw_mix; g_drums.master_lvl = sc->drum_mix;
     g_syn.bass_lvl = sc->bass_lvl; g_syn.lead_lvl = sc->lead_lvl;
     g_drums.kit_id = sc->kit_id % DRM_NUM_KITS;
-    g_syn.bass_wave = sc->bass_wave % 5u;
-    g_syn.lead_wave = sc->lead_wave % 5u;
+    g_syn.bass_wave = sc->bass_wave % SYN_NUM_BWAVES;
+    g_syn.lead_wave = sc->lead_wave % SYN_NUM_LWAVES;
     g_eng.voice_mute_mask = sc->voice_mute_mask & 15u;
     g_drums.mute_mask = sc->drum_mute_mask & 0x3Fu;
     g_mod.track_mute_mask = sc->track_mute_mask & 15u;
 }
 
-#define SKR_SAVE_VER 5u
+#define SKR_SAVE_VER 7u
 typedef struct {
     uint8_t ver, preset_idx, ch, oct, user_slot, viz_mode, scale_id, ui_theme;
     uint8_t perf_keys_mode, pat_len, swing, step_prob, bank_follow, drums_to_fx, synths_to_fx, sync_int;
     uint16_t bpm, chaos_drift, morph_speed;
+    char name[10];
+    uint8_t bass_preset, lead_preset;
     skr_scene_t scene;
     skr_lfo_t lfo[SKR_NUM_LFOS];
     uint8_t env_mode, arp_mode, arp_div, arp_oct;
     uint16_t env_atk, env_dec, env_sus, env_rel;
     int16_t env_flow;
-    /* Pro Drum & Synth tone + ADSR parameters */
-    uint16_t bd_punch, bd_decay, sd_snap, hat_tone, drum_tune, bd_lvl, sd_lvl, hat_lvl, perc_lvl, drum_drv, sidechain;
+    /* Pro Per-Voice Drum & Synth tone + ADSR parameters */
+    uint16_t drm_tune[DRM_NUM_VOICES], drm_decay[DRM_NUM_VOICES], drm_tone[DRM_NUM_VOICES], drm_lvl[DRM_NUM_VOICES];
+    uint16_t drum_tune, drum_drv, sidechain;
     uint16_t bass_cut, bass_res, bass_atk, bass_dec, bass_sus, bass_fenv, bass_sub;
     uint16_t lead_cut, lead_res, lead_det, lead_atk, lead_rel, lead_fenv;
-    /* Full 64-step 4-track pattern data */
-    skr_seq_step_t  steps[SKR_SEQ_STEPS];
-    uint8_t         drum_steps[SKR_SEQ_STEPS];
-    skr_bass_step_t bass_steps[SKR_SEQ_STEPS];
-    skr_lead_step_t lead_steps[SKR_SEQ_STEPS];
+    /* Polymeter lengths, Euclidean & Randomizer state */
+    uint8_t drm_len[DRM_NUM_VOICES], trk_len[4], rand_density, rand_style;
+    skr_euclid_t eucl[SKR_EUCL_SLOTS];
+    /* Full 64-step 4-track pattern data + per-step P-Locks */
+    skr_seq_step_t   steps[SKR_SEQ_STEPS];
+    uint8_t          drum_steps[SKR_SEQ_STEPS];
+    skr_drum_plock_t drum_plock[SKR_SEQ_STEPS];
+    skr_bass_step_t  bass_steps[SKR_SEQ_STEPS];
+    skr_lead_step_t  lead_steps[SKR_SEQ_STEPS];
 } skr_save_t;
 
 _Static_assert(sizeof(skr_save_t) <= SECTOR_MAX, "skr_save_t must fit inside 1 flash sector");
@@ -513,18 +543,54 @@ _Static_assert(sizeof(skr_save_t) <= SECTOR_MAX, "skr_save_t must fit inside 1 f
 static struct {
     uint8_t ver, ch, oct, preset, user_slot, viz_mode, scale_id, ui_theme;
     uint16_t bpm;
-} g_set = { SKR_SAVE_VER, 0, 0, 0, 0, 0, 0, 0, 120u };
+} g_set = { SKR_SAVE_VER, 0, 0, 0, 0, 0, 1, 0, 120u };
 static uint8_t cur_preset = 0u;
+
+static void sanitize_name(char dst[10], const char *src)
+{
+    uint32_t i;
+    for (i = 0u; i < 8u; i++) {
+        char c = src ? src[i] : ' ';
+        if (c == 0) {
+            while (i < 8u) dst[i++] = ' ';
+            break;
+        }
+        if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == ' ') {
+            dst[i] = c;
+        } else if (c >= 'a' && c <= 'z') {
+            dst[i] = (char)(c - 'a' + 'A');
+        } else {
+            dst[i] = ' ';
+        }
+    }
+    dst[8] = 0;
+    dst[9] = 0;
+}
+
+static void scan_flash_slots(void)
+{
+    static skr_save_t tmp;
+    uint32_t i;
+    for (i = 0u; i < NBLOB; i++) {
+        if (blob_load(i, &tmp, sizeof(tmp)) == 0 && tmp.ver == SKR_SAVE_VER) {
+            slot_used[i] = 1u;
+            sanitize_name(slot_names[i], tmp.name[0] ? tmp.name : "PROJECT ");
+        } else {
+            slot_used[i] = 0u;
+            sanitize_name(slot_names[i], "--EMPTY-");
+        }
+    }
+}
 
 static void safe_save_user(uint32_t slot)
 {
     static skr_save_t blob;
-    uint32_t i;
+    uint32_t i, s = slot & 7u;
     memset(&blob, 0, sizeof(blob));
     blob.ver = SKR_SAVE_VER;
     blob.preset_idx = cur_preset;
     blob.ch = g_set.ch; blob.oct = g_set.oct;
-    blob.user_slot = g_set.user_slot; blob.viz_mode = g_set.viz_mode;
+    blob.user_slot = (uint8_t)s; blob.viz_mode = g_set.viz_mode;
     blob.scale_id = g_mod.scale_id; blob.ui_theme = ui_theme;
     blob.perf_keys_mode = perf_keys_mode;
     blob.pat_len = g_mod.pat_len; blob.swing = g_mod.swing;
@@ -532,16 +598,28 @@ static void safe_save_user(uint32_t slot)
     blob.drums_to_fx = g_drums.to_fx; blob.synths_to_fx = g_syn.to_fx;
     blob.sync_int = (uint8_t)(clk_sync_int ? 1u : 0u);
     blob.bpm = g_mod.bpm; blob.chaos_drift = g_mod.chaos_drift; blob.morph_speed = g_eng.morph_speed;
+    sanitize_name(cur_proj_name, cur_proj_name);
+    sanitize_name(blob.name, cur_proj_name);
+    blob.bass_preset = g_syn.bass_preset;
+    blob.lead_preset = g_syn.lead_preset;
     capture_scene(&blob.scene);
     for (i = 0; i < SKR_NUM_LFOS; i++) blob.lfo[i] = g_mod.lfo[i];
     blob.env_mode = g_mod.env.mode; blob.env_atk = g_mod.env.attack; blob.env_dec = g_mod.env.decay;
     blob.env_sus = g_mod.env.sustain; blob.env_rel = g_mod.env.release; blob.env_flow = g_mod.env.env_to_flow;
     blob.arp_mode = g_mod.arp.mode; blob.arp_div = g_mod.arp.div_idx; blob.arp_oct = g_mod.arp.octaves;
 
-    blob.bd_punch = g_drums.bd_punch; blob.bd_decay = g_drums.bd_decay;
-    blob.sd_snap = g_drums.sd_snap; blob.hat_tone = g_drums.hat_tone; blob.drum_tune = g_drums.tune;
-    blob.bd_lvl = g_drums.bd_lvl; blob.sd_lvl = g_drums.sd_lvl; blob.hat_lvl = g_drums.hat_lvl;
-    blob.perc_lvl = g_drums.perc_lvl; blob.drum_drv = g_drums.drive; blob.sidechain = g_drums.sidechain;
+    for (i = 0u; i < DRM_NUM_VOICES; i++) {
+        blob.drm_tune[i]  = g_drums.v_tune[i];
+        blob.drm_decay[i] = g_drums.v_decay[i];
+        blob.drm_tone[i]  = g_drums.v_tone[i];
+        blob.drm_lvl[i]   = g_drums.v_lvl[i];
+        blob.drm_len[i]   = g_mod.drm_len[i];
+    }
+    for (i = 0u; i < 4u; i++) blob.trk_len[i] = g_mod.trk_len[i];
+    for (i = 0u; i < SKR_EUCL_SLOTS; i++) blob.eucl[i] = g_mod.eucl[i];
+    blob.rand_density = g_mod.rand_density;
+    blob.rand_style = g_mod.rand_style;
+    blob.drum_tune = g_drums.tune; blob.drum_drv = g_drums.drive; blob.sidechain = g_drums.sidechain;
     blob.bass_cut = g_syn.bass_cut; blob.bass_res = g_syn.bass_res; blob.bass_atk = g_syn.bass_atk;
     blob.bass_dec = g_syn.bass_dec; blob.bass_sus = g_syn.bass_sus; blob.bass_fenv = g_syn.bass_fenv_amt; blob.bass_sub = g_syn.bass_sub;
     blob.lead_cut = g_syn.lead_cut; blob.lead_res = g_syn.lead_res; blob.lead_det = g_syn.lead_det;
@@ -550,6 +628,7 @@ static void safe_save_user(uint32_t slot)
     for (i = 0; i < SKR_SEQ_STEPS; i++) {
         blob.steps[i] = g_mod.steps[i];
         blob.drum_steps[i] = g_mod.drum_steps[i];
+        blob.drum_plock[i] = g_mod.drum_plock[i];
         blob.bass_steps[i] = g_mod.bass_steps[i];
         blob.lead_steps[i] = g_mod.lead_steps[i];
     }
@@ -557,24 +636,34 @@ static void safe_save_user(uint32_t slot)
     saving_mute = 1u;
     RING_PUBLISH();
     fm1_delay_ms(10);
+    g_set.user_slot = (uint8_t)s;
     settings_save(&g_set, sizeof(g_set));
-    blob_save(slot & 7u, &blob, sizeof(blob));
+    blob_save(s, &blob, sizeof(blob));
+    slot_used[s] = 1u;
+    sanitize_name(slot_names[s], cur_proj_name);
     RING_PUBLISH();
     saving_mute = 0u;
 }
 
 static void apply_theme(uint8_t t);
 
-static void safe_load_user(uint32_t slot)
+static uint8_t safe_load_user(uint32_t slot)
 {
     static skr_save_t blob;
-    uint32_t i;
-    if (blob_load(slot & 7u, &blob, sizeof(blob)) == 0 && blob.ver == SKR_SAVE_VER) {
+    uint32_t i, s = slot & 7u;
+    if (blob_load(s, &blob, sizeof(blob)) == 0 && blob.ver == SKR_SAVE_VER) {
         saving_mute = 1u;
         RING_PUBLISH();
         fm1_delay_ms(10);
+        g_set.user_slot = (uint8_t)s;
         apply_scene(&blob.scene);
-        g_syn.lead_wave = blob.scene.lead_wave % SYN_NUM_LWAVES;
+        g_syn.bass_preset = (uint8_t)(blob.bass_preset % SYN_NUM_BPRESETS);
+        g_syn.lead_preset = (uint8_t)(blob.lead_preset % SYN_NUM_LPRESETS);
+        g_syn.bass_wave   = (uint8_t)(blob.scene.bass_wave % SYN_NUM_BWAVES);
+        g_syn.lead_wave   = (uint8_t)(blob.scene.lead_wave % SYN_NUM_LWAVES);
+        sanitize_name(cur_proj_name, blob.name[0] ? blob.name : "PROJECT ");
+        sanitize_name(slot_names[s], cur_proj_name);
+        slot_used[s] = 1u;
         for (i = 0; i < SKR_NUM_LFOS; i++) g_mod.lfo[i] = blob.lfo[i];
         g_mod.env.mode = blob.env_mode; g_mod.env.attack = blob.env_atk; g_mod.env.decay = blob.env_dec;
         g_mod.env.sustain = blob.env_sus; g_mod.env.release = blob.env_rel; g_mod.env.env_to_flow = blob.env_flow;
@@ -584,7 +673,7 @@ static void safe_load_user(uint32_t slot)
         g_set.ui_theme = ui_theme;
         apply_theme(ui_theme);
         perf_keys_mode = blob.perf_keys_mode & 1u;
-        g_mod.pat_len = (blob.pat_len == 16u || blob.pat_len == 32u || blob.pat_len == 48u || blob.pat_len == 64u) ? blob.pat_len : 32u;
+        g_mod.pat_len = (blob.pat_len == 16u || blob.pat_len == 32u || blob.pat_len == 48u || blob.pat_len == 64u) ? blob.pat_len : 16u;
         g_mod.swing = blob.swing > 50u ? 50u : blob.swing;
         g_mod.step_prob = (blob.step_prob < 10u || blob.step_prob > 100u) ? 100u : blob.step_prob;
         g_mod.bank_follow = blob.bank_follow & 1u;
@@ -594,10 +683,25 @@ static void safe_load_user(uint32_t slot)
         g_syn.to_fx = blob.synths_to_fx & 1u;
         clock_set_sync(blob.sync_int);
 
-        g_drums.bd_punch = blob.bd_punch; g_drums.bd_decay = blob.bd_decay;
-        g_drums.sd_snap = blob.sd_snap; g_drums.hat_tone = blob.hat_tone; g_drums.tune = blob.drum_tune;
-        g_drums.bd_lvl = blob.bd_lvl; g_drums.sd_lvl = blob.sd_lvl; g_drums.hat_lvl = blob.hat_lvl;
-        g_drums.perc_lvl = blob.perc_lvl; g_drums.drive = blob.drum_drv; g_drums.sidechain = blob.sidechain;
+        for (i = 0u; i < DRM_NUM_VOICES; i++) {
+            g_drums.v_tune[i]  = blob.drm_tune[i]  <= 1023u ? blob.drm_tune[i]  : 512u;
+            g_drums.v_decay[i] = blob.drm_decay[i] <= 1023u ? blob.drm_decay[i] : 512u;
+            g_drums.v_tone[i]  = blob.drm_tone[i]  <= 1023u ? blob.drm_tone[i]  : 512u;
+            g_drums.v_lvl[i]   = blob.drm_lvl[i]   <= 1023u ? blob.drm_lvl[i]   : 820u;
+            g_mod.drm_len[i]   = (blob.drm_len[i] >= 1u && blob.drm_len[i] <= SKR_SEQ_STEPS) ? blob.drm_len[i] : 16u;
+        }
+        for (i = 0u; i < 4u; i++) {
+            g_mod.trk_len[i] = (blob.trk_len[i] >= 1u && blob.trk_len[i] <= SKR_SEQ_STEPS) ? blob.trk_len[i] : g_mod.pat_len;
+        }
+        for (i = 0u; i < SKR_EUCL_SLOTS; i++) {
+            g_mod.eucl[i] = blob.eucl[i];
+            if (g_mod.eucl[i].steps < 1u || g_mod.eucl[i].steps > SKR_SEQ_STEPS) g_mod.eucl[i].steps = 16u;
+            if (g_mod.eucl[i].pulses > g_mod.eucl[i].steps) g_mod.eucl[i].pulses = g_mod.eucl[i].steps;
+        }
+        g_mod.rand_density = (blob.rand_density >= 10u && blob.rand_density <= 100u) ? blob.rand_density : 50u;
+        g_mod.rand_style = (uint8_t)(blob.rand_style % SKR_NUM_STYLES);
+        g_drums.tune = blob.drum_tune <= 1023u ? blob.drum_tune : 512u;
+        g_drums.drive = blob.drum_drv; g_drums.sidechain = blob.sidechain;
         g_syn.bass_cut = blob.bass_cut; g_syn.bass_res = blob.bass_res; g_syn.bass_atk = blob.bass_atk;
         g_syn.bass_dec = blob.bass_dec; g_syn.bass_sus = blob.bass_sus; g_syn.bass_fenv_amt = blob.bass_fenv; g_syn.bass_sub = blob.bass_sub;
         g_syn.lead_cut = blob.lead_cut; g_syn.lead_res = blob.lead_res; g_syn.lead_det = blob.lead_det;
@@ -606,6 +710,7 @@ static void safe_load_user(uint32_t slot)
         for (i = 0; i < SKR_SEQ_STEPS; i++) {
             g_mod.steps[i] = blob.steps[i];
             g_mod.drum_steps[i] = blob.drum_steps[i];
+            g_mod.drum_plock[i] = blob.drum_plock[i];
             g_mod.bass_steps[i] = blob.bass_steps[i];
             g_mod.lead_steps[i] = blob.lead_steps[i];
         }
@@ -614,13 +719,50 @@ static void safe_load_user(uint32_t slot)
         cur_preset = blob.preset_idx % SKR_NUM_PRESETS;
         RING_PUBLISH();
         saving_mute = 0u;
+        return 1u;
     }
+    return 0u;
+}
+
+static void safe_delete_user(uint32_t slot)
+{
+    uint32_t s = slot & 7u, took = 0u;
+    saving_mute = 1u;
+    RING_PUBLISH();
+    fm1_delay_ms(10);
+    fl_erase4k(BLOBS_AT + s * 0x1000u, &took);
+    slot_used[s] = 0u;
+    sanitize_name(slot_names[s], "--EMPTY-");
+    RING_PUBLISH();
+    saving_mute = 0u;
+}
+
+static void init_new_project(void)
+{
+    saving_mute = 1u;
+    RING_PUBLISH();
+    fm1_delay_ms(10);
+    cur_preset = 0u;
+    skr_load_preset(&g_eng, 0u);
+    skr_fx_init(&g_fx, skr_stut_pool, skr_del_pool, skr_rev_pool, skr_chorus_pool);
+    skr_drums_load_kit(&g_drums, DRM_KIT_MINIMAL);
+    g_drums.mute_mask = 0u; g_drums.sidechain = 0u; g_drums.master_lvl = 880u;
+    skr_synth_load_bass_preset(&g_syn, 0u);
+    skr_synth_load_lead_preset(&g_syn, 0u);
+    g_syn.bass_lvl = 840u; g_syn.lead_lvl = 780u;
+    skr_mod_clear_all(&g_mod);
+    skr_mod_sync_lengths(&g_mod, 16u);
+    g_mod.track_mute_mask = 0u; g_eng.voice_mute_mask = 0u;
+    g_mod.bpm = 120u; clk_tempo = 120u;
+    sanitize_name(cur_proj_name, "NEW PROJ");
+    RING_PUBLISH();
+    saving_mute = 0u;
 }
 
 /* ---- Colours, Themes, Pages & String Helpers */
 enum { VIZ_XY = 0, VIZ_VECTOR = 1, VIZ_SCOPE = 2, VIZ_SPEC = 3, VIZ_RADAR = 4, VIZ_COUNT = 5 };
 
-static const uint8_t SUB_COUNT[8] = {4u, 3u, 6u, 3u, 6u, 4u, 5u, 3u};
+static const uint8_t SUB_COUNT[8] = {4u, 3u, 6u, 3u, 6u, 5u, 6u, 3u};
 
 static const char *const PAGE_TAG[8]   = {"HM", "ED", "FX", "LF", "EN", "AR", "SQ", "GL"};
 static const char *const TOPO_NAME[4]  = {"LOOP", "PRE ", "BARE", "FOLD"};
@@ -633,12 +775,30 @@ static const char *const ARP_DNAME[4]  = {"1/4", "1/8", "1/16", "1/32"};
 static const char *const SCALE_NAME[7] = {"CHROM", "MINOR", "DORIAN", "PHRYG", "PENT", "WHOLE", "5THS"};
 static const char *const GATE_NAME[6]  = {"OFF", "1/8", "1/16", "1/32", "EUCL", "CHS"};
 static const char *const LIVE_NAME[8]  = {"OFF", "ST1/4", "ST1/8", "ST1/16", "ST1/32", "FREEZ", "REV", "TAPE"};
-static const char *const KIT_NAME[6]   = {"909CLB", "808SUB", "TECHNO", "INDUS", "BREAK", "ACIDUB"};
-static const char *const BWAVE_NAME[5] = {"ACID", "303SQ", "SUB808", "REESE", "FMBAS"};
-static const char *const LWAVE_NAME[6] = {"SUPRSW", "PAD", "EPKEYS", "BELL", "PLUCK", "ORGAN"};
+static const char *const KIT_NAME[DRM_NUM_KITS] = {
+    "MINIML", "DRKTCH", "909CLB", "808SUB", "DNBBRK", "INDUS",
+    "DUBTCH", "IDMGLC", "AMBNT",  "ACIDHR", "ELCTRO", "LOFIDB"
+};
+static const char *const STYLE_NAME[SKR_NUM_STYLES] = {"MINIMAL", "DRKTECH", "DNB", "DUBTECH", "INDUS", "IDM", "AMBIENT", "ACID"};
+static const char *const BWAVE_NAME[SYN_NUM_BWAVES] = {"ACID", "303SQ", "SUB808", "REESE", "FMBAS", "GRITBS"};
+static const char *const LWAVE_NAME[SYN_NUM_LWAVES] = {"SUPRSW", "DRKPAD", "DUBCHD", "EPKEYS", "FMBELL", "PLUCK", "ORGAN", "METSTB"};
+static const char *const BPRST_NAME[SYN_NUM_BPRESETS] = {
+    "ACID303", "DEEPSUB", "RUMBLE",  "REESEDB", "FMLATLY", "MINPLK",  "DRKSAW",  "HOLLOW",
+    "SUB808",  "TECHGRT", "DUBSUB",  "NEURORS", "DONKFM",  "WOBBLE",  "INDUSBS", "SILKSUB"
+};
+static const char *const LPRST_NAME[SYN_NUM_LPRESETS] = {
+    "DUBSTAB", "DRKPAD",  "SUPERSW", "DXRHODS", "GLASBEL", "MINPLK",  "CYBORG",  "INDSTAB",
+    "ICEPAD",  "ACIDLD",  "CHRDTEC", "BELLPAD", "ORGAN8",  "RESPLK",  "VOIDDRN", "IDMKEY"
+};
+static const char *const VEL_NAME[4]       = {"NORM", "GHST", "ACC", "HARD"};
+static const char *const SK_GATE_NAME[6]   = {"AUTO", "25%", "50%", "100%", "2-ST", "TIE"};
+static const char *const SY_GATE_NAME[6]   = {"AUTO", "25%", "50%", "95%", "2-ST", "4-ST"};
+static const char *const BMODE_NAME[4]     = {"NORM", "SLID", "ACC", "SL+A"};
 static const char *const DSYNC_NAME[5] = {"FREE", "1/16", "1/8", "3/16", "1/4"};
 static const char *const TRK_NAME[5]   = {"SKRW", "DRUM", "BASS", "LEAD", "ALL"};
 static const char *const LANE_NAME[6]  = {"BD", "SD", "CH", "OH", "CP", "PC"};
+static const char *const EUCL_NAME[SKR_EUCL_SLOTS] = {"BD", "SD", "CH", "OH", "CP", "PC", "SKRW", "BASS", "LEAD"};
+static const char *const TOOL_TGT_NAME[6] = {"DR.LN", "SKRW", "DRUM", "BASS", "LEAD", "ALL"};
 static const char *const THEME_NAME[THEME_COUNT] = {"CRIMSON", "CYBER", "AMBER", "ICE", "MONO"};
 static const char *const VIZ_NAME[5]   = {"XY", "VEC", "SCP", "SPC", "RDR"};
 
@@ -1577,10 +1737,55 @@ static const char *drm_fx_label(uint8_t mask)
     return 0;
 }
 
+static uint8_t eucl_slot_active(uint8_t slot, uint32_t abs_s)
+{
+    uint32_t s = abs_s & 63u;
+    if (slot < DRM_NUM_VOICES) return (uint8_t)((g_mod.drum_steps[s] >> slot) & 1u);
+    if (slot == 6u) return g_mod.steps[s].active;
+    if (slot == 7u) return (g_mod.bass_steps[s].flags & STEP_BASS_ACT) ? 1u : 0u;
+    return (g_mod.lead_steps[s].flags & STEP_LEAD_ACT) ? 1u : 0u;
+}
+
+static uint8_t eucl_slot_len(uint8_t slot)
+{
+    uint8_t l;
+    if (slot < DRM_NUM_VOICES) l = g_mod.drm_len[slot];
+    else if (slot == 6u) l = g_mod.trk_len[0];
+    else if (slot == 7u) l = g_mod.trk_len[2];
+    else l = g_mod.trk_len[3];
+    return (l >= 1u && l <= SKR_SEQ_STEPS) ? l : 16u;
+}
+
+static uint8_t eucl_slot_play(uint8_t slot)
+{
+    if (slot < DRM_NUM_VOICES) return g_mod.drm_step[slot] & 63u;
+    if (slot == 6u) return g_mod.trk_step[0] & 63u;
+    if (slot == 7u) return g_mod.trk_step[2] & 63u;
+    return g_mod.trk_step[3] & 63u;
+}
+
+static void eucl_slot_audition(uint8_t slot)
+{
+    if (slot < DRM_NUM_VOICES) {
+        req_drum((uint8_t)(1u << slot), 0u);
+    } else if (slot == 6u) {
+        trig_env_req = 1u; RING_PUBLISH();
+    } else if (slot == 7u) {
+        int32_t bn = 41 + (int32_t)g_eng.patch.transpose_st;
+        if (bn < 24) bn = 24; else if (bn > 84) bn = 84;
+        req_bass_aud((uint8_t)bn, 0u, 0u);
+    } else {
+        int32_t ln = 65 + (int32_t)g_eng.patch.transpose_st;
+        if (ln < 36) ln = 36; else if (ln > 100) ln = 100;
+        req_lead_aud((uint8_t)ln, 0u);
+    }
+}
+
 static void draw_drum_stage(void)
 {
-    char b[24], *p;
+    char b[28], *p;
     const char *dfx = drm_fx_label(g_drums.live_fx_mask);
+    uint8_t ln = (uint8_t)(seq_drum_lane % DRM_NUM_VOICES);
     int32_t envs[6];
     uint32_t i;
     envs[0] = g_drums.bd_env;
@@ -1591,22 +1796,30 @@ static void draw_drum_stage(void)
     envs[5] = g_drums.pc_env;
 
     cv_begin(240u, 104u, SK_BG);
-    cv_pill(6, 2, 74, 17, SK_CARD, SK_ACC);
-    cv_text_cx(43, 2, &FONT_S, KIT_NAME[g_drums.kit_id % DRM_NUM_KITS], SK_ACC);
-    p = put_str(b, "PAD:"); put_str(p, LANE_NAME[seq_drum_lane % 6u]);
-    cv_pill(84, 2, 62, 17, SK_CARD, SK_AMB);
-    cv_text_cx(115, 2, &FONT_S, b, SK_AMB);
-    if (dfx) {
-        cv_pill(150, 2, 84, 17, SK_RED, SK_RED);
-        cv_text_cx(192, 2, &FONT_S, dfx, C_WHITE);
-    } else if (g_mod.fill_active) {
-        cv_pill(150, 2, 84, 17, SK_RED, SK_RED);
-        cv_text_cx(192, 2, &FONT_S, "FILL 1/32", C_WHITE);
-    } else if (g_mod.live_rec) {
-        cv_pill(150, 2, 84, 17, SK_RED, SK_RED);
-        cv_text_cx(192, 2, &FONT_S, "OVERDUB", C_WHITE);
+    cv_pill(6, 2, 66, 17, SK_CARD, SK_ACC);
+    cv_text_cx(39, 2, &FONT_S, KIT_NAME[g_drums.kit_id % DRM_NUM_KITS], SK_ACC);
+
+    p = put_str(b, LANE_NAME[ln]);
+    if (g_mod.eucl[ln].enabled) {
+        p = put_str(p, " E"); p = put_u32(p, g_mod.eucl[ln].pulses);
+        *p++ = '/'; put_u32(p, g_mod.eucl[ln].steps);
     } else {
-        cv_text_over(152, 3, &FONT_S, "W:PADS", SK_DIM);
+        p = put_str(p, " L"); put_u32(p, g_mod.drm_len[ln]);
+    }
+    cv_pill(76, 2, 74, 17, SK_CARD, SK_AMB);
+    cv_text_cx(113, 2, &FONT_S, b, SK_AMB);
+
+    if (dfx) {
+        cv_pill(154, 2, 80, 17, SK_RED, SK_RED);
+        cv_text_cx(194, 2, &FONT_S, dfx, C_WHITE);
+    } else if (g_mod.fill_active) {
+        cv_pill(154, 2, 80, 17, SK_RED, SK_RED);
+        cv_text_cx(194, 2, &FONT_S, "FILL32", C_WHITE);
+    } else if (g_mod.live_rec) {
+        cv_pill(154, 2, 80, 17, SK_RED, SK_RED);
+        cv_text_cx(194, 2, &FONT_S, "OVERDUB", C_WHITE);
+    } else {
+        cv_text_over(156, 3, &FONT_S, STYLE_NAME[g_mod.rand_style % SKR_NUM_STYLES], SK_DIM);
     }
 
     for (i = 0u; i < 6u; i++) {
@@ -1615,17 +1828,19 @@ static void draw_drum_stage(void)
         int32_t y = 22 + (int32_t)row * 33;
         uint8_t muted = (uint8_t)((g_drums.mute_mask >> i) & 1u);
         uint8_t hit = (!muted && envs[i] > 600) ? 1u : 0u;
-        uint8_t sel = (i == (seq_drum_lane % 6u)) ? 1u : 0u;
+        uint8_t sel = (i == ln) ? 1u : 0u;
         int32_t mw = muted ? 0 : ((envs[i] > 32767 ? 32767 : envs[i]) * 65) / 32767;
         uint16_t fill = muted ? SK_BG : (hit ? SK_ACC : SK_CARD);
         uint16_t bdr  = sel ? C_WHITE : (muted ? SK_RED : SK_BDR);
+        p = put_str(b, "L"); put_u32(p, g_mod.drm_len[i]);
         cv_pill(x, y, 73, 29, fill, bdr);
-        cv_text_cx(x + 22, y + 4, &FONT_S, LANE_NAME[i], muted ? SK_RED : (hit ? SK_BG : SK_TXT));
-        cv_text_over(x + 42, y + 4, &FONT_S, muted ? "MT" : (sel ? "SEL" : "OK"),
-                     muted ? SK_RED : (hit ? SK_BG : (sel ? SK_AMB : SK_DIM)));
+        cv_text_over(x + 6, y + 4, &FONT_S, LANE_NAME[i], muted ? SK_RED : (hit ? SK_BG : (sel ? SK_AMB : SK_TXT)));
+        cv_text_over(x + 38, y + 4, &FONT_S, muted ? "MT" : b,
+                     muted ? SK_RED : (hit ? SK_BG : (sel ? SK_CYA : SK_DIM)));
+        if (g_mod.eucl[i].enabled) cv_rect(x + 65, y + 4, 4, 4, hit ? SK_BG : SK_CYA);
         if (mw > 0) cv_rect(x + 4, y + 23, mw, 3, hit ? SK_BG : SK_ACC);
     }
-    cv_text_cx(120, 89, &FONT_S, "B1-6:SEL B7-11:DFX W1-12:PADS", SK_DIM);
+    cv_text_cx(120, 89, &FONT_S, "B1-6:SEL W:PAD W15:RSND W16:RKIT", SK_DIM);
     cv_blit(0u, 32u);
 }
 
@@ -1646,6 +1861,7 @@ static void draw_synth_stage(uint8_t is_lead)
     int32_t env_w, cut_w, res_w;
     uint16_t col = is_lead ? SK_PNK : SK_AMB;
     const char *wname = is_lead ? LWAVE_NAME[g_syn.lead_wave % SYN_NUM_LWAVES] : BWAVE_NAME[g_syn.bass_wave % SYN_NUM_BWAVES];
+    const char *pname = is_lead ? LPRST_NAME[g_syn.lead_preset % SYN_NUM_LPRESETS] : BPRST_NAME[g_syn.bass_preset % SYN_NUM_BPRESETS];
     int32_t env_v = is_lead ? g_syn.lead_env : g_syn.bass_env;
     int32_t cut_v = is_lead ? g_syn.lead_cut : g_syn.bass_cut;
     int32_t res_v = is_lead ? g_syn.lead_res : g_syn.bass_res;
@@ -1656,10 +1872,10 @@ static void draw_synth_stage(uint8_t is_lead)
     res_w = (res_v * 140) / 1023;  if (res_w > 140) res_w = 140;
 
     cv_begin(240u, 104u, SK_BG);
-    cv_pill(6, 3, 66, 18, col, col);
-    cv_text_cx(39, 4, &FONT_S, is_lead ? "TR4 LEAD" : "TR3 BASS", SK_BG);
-    cv_pill(76, 3, 56, 18, SK_CARD, col);
-    cv_text_cx(104, 4, &FONT_S, wname, col);
+    cv_pill(4, 3, 62, 18, col, col);
+    cv_text_cx(35, 4, &FONT_S, pname, SK_BG);
+    cv_pill(70, 3, 60, 18, SK_CARD, col);
+    cv_text_cx(100, 4, &FONT_S, wname, col);
     if (sfx) {
         cv_pill(136, 3, 98, 18, SK_RED, SK_RED);
         cv_text_cx(185, 4, &FONT_S, sfx, C_WHITE);
@@ -1690,7 +1906,7 @@ static void draw_synth_stage(uint8_t is_lead)
     cv_rect(64, 68, 140, 8, SK_CARD);
     if (res_w > 0) cv_rect(64, 68, res_w, 8, SK_CYA);
 
-    cv_text_cx(120, 89, &FONT_S, is_lead ? "W:PLAY B1-6:PAT B7-11:SFX" : "W:PLAY B1-5:WV B6:ACC B7-11:FX", SK_DIM);
+    cv_text_cx(120, 89, &FONT_S, is_lead ? "W:PLAY B1-6:WV SEL:RND B7-11:FX" : "W:PLAY B1-6:WV SEL:RND B7-11:FX", SK_DIM);
     cv_blit(0u, 32u);
 }
 
@@ -1725,6 +1941,78 @@ static void draw_edit_stage(void)
 
 static uint8_t seq_last_trk = 0u;
 
+static void draw_euclid_stage(uint8_t slot)
+{
+    char b[28], *p;
+    const skr_euclid_t *eq = &g_mod.eucl[slot % SKR_EUCL_SLOTS];
+    uint8_t n = eucl_slot_len(slot);
+    uint8_t play_s = eucl_slot_play(slot);
+    uint32_t bank_ofs = seq_bank * 16u;
+    int32_t cx = 48, cy = 45, R = 30;
+    int32_t hx0 = -1, hy0 = -1, hpx = -1, hpy = -1;
+    uint32_t i;
+
+    cv_begin(240u, 104u, SK_BG);
+
+    /* Left: Circular Euclidean Geometry Visualizer */
+    draw_reticle_box(4, 2, 88, 86);
+    for (i = 0u; i < n; i++) {
+        uint8_t ang = (uint8_t)((i * 256u) / n);
+        int32_t vx = cx + (((int32_t)SKR_SINE_Q15[ang] * R) >> 15);
+        int32_t vy = cy - (((int32_t)SKR_SINE_Q15[(ang + 64u) & 255u] * R) >> 15);
+        uint8_t act = eucl_slot_active(slot, i);
+        if (act) {
+            if (hpx >= 0) cv_line(hpx, hpy, vx, vy, eq->enabled ? SK_CYA : SK_ACC);
+            else { hx0 = vx; hy0 = vy; }
+            hpx = vx; hpy = vy;
+        }
+    }
+    if (hpx >= 0 && hx0 >= 0 && (hpx != hx0 || hpy != hy0)) {
+        cv_line(hpx, hpy, hx0, hy0, eq->enabled ? SK_CYA : SK_ACC);
+    }
+    for (i = 0u; i < n; i++) {
+        uint8_t ang = (uint8_t)((i * 256u) / n);
+        int32_t vx = cx + (((int32_t)SKR_SINE_Q15[ang] * R) >> 15);
+        int32_t vy = cy - (((int32_t)SKR_SINE_Q15[(ang + 64u) & 255u] * R) >> 15);
+        uint8_t act = eucl_slot_active(slot, i);
+        uint8_t is_p = (g_mod.seq_playing && i == play_s) ? 1u : 0u;
+        if (is_p)      cv_rect(vx - 2, vy - 2, 5, 5, C_WHITE);
+        else if (act)  cv_rect(vx - 1, vy - 1, 3, 3, eq->enabled ? SK_AMB : SK_ACC);
+        else if (n <= 24u) cv_pset(vx, vy, SK_DIM);
+    }
+
+    /* Right: Slot badge + E(k,n,r) readout + 16-step bank strip */
+    cv_pill(96, 2, 46, 18, slot < 6u ? SK_ACC : VCOL[(slot == 6u) ? 0u : (slot == 7u ? 2u : 3u)],
+            slot < 6u ? SK_ACC : VCOL[(slot == 6u) ? 0u : (slot == 7u ? 2u : 3u)]);
+    cv_text_cx(119, 3, &FONT_S, EUCL_NAME[slot % SKR_EUCL_SLOTS], SK_BG);
+
+    p = put_str(b, "E("); p = put_u32(p, eq->pulses);
+    *p++ = ','; p = put_u32(p, eq->steps);
+    *p++ = ','; p = put_u32(p, eq->rot); put_str(p, ")");
+    cv_pill(146, 2, 90, 18, SK_CARD, eq->enabled ? SK_CYA : SK_BDR);
+    cv_text_cx(191, 3, &FONT_S, b, eq->enabled ? SK_CYA : SK_TXT);
+
+    p = put_str(b, eq->enabled ? "EUCL:ON  BNK:" : "MANUAL   BNK:");
+    b[13] = (char)('A' + (seq_bank & 3u)); b[14] = 0;
+    cv_text_over(98, 25, &FONT_S, b, eq->enabled ? SK_ACC : SK_DIM);
+
+    for (i = 0u; i < 16u; i++) {
+        uint32_t abs_s = bank_ofs + i;
+        int32_t sx = 98 + (int32_t)i * 8;
+        uint8_t in_len = (abs_s < n) ? 1u : 0u;
+        uint8_t act = in_len ? eucl_slot_active(slot, abs_s) : 0u;
+        uint8_t is_p = (g_mod.seq_playing && abs_s == play_s) ? 1u : 0u;
+        uint16_t col = is_p ? (act ? C_WHITE : SK_AMB) :
+                       !in_len ? SK_BG :
+                       act ? SK_CYA : ((i & 3u) == 0u ? SK_CARD : SK_PANEL);
+        cv_rect(sx, 48, 6, 32, col);
+        if (in_len && abs_s + 1u == n) cv_rect(sx + 5, 46, 2, 36, SK_AMB);
+    }
+
+    cv_text_cx(120, 90, &FONT_S, "W:STEP B1-9:SLT B10:RND B11:CLR", SK_DIM);
+    cv_blit(0u, 32u);
+}
+
 static void draw_seq_stage(void)
 {
     char b[36], nbuf[8], *p;
@@ -1733,56 +2021,137 @@ static void draw_seq_stage(void)
     uint32_t bank_ofs = seq_bank * 16u;
     uint32_t cur_idx = bank_ofs + seq_step_ofs;
 
+    if (sub[PAGE_SEQ] == 4u) {
+        draw_euclid_stage(eucl_slot);
+        return;
+    }
+
     cv_begin(240u, 104u, SK_BG);
 
-    if (sub[PAGE_SEQ] >= 4u) {
-        cv_pill(6, 2, 92, 18, SK_CARD, SK_AMB);
-        p = put_str(b, "TGT:"); put_str(p, TRK_NAME[seq_tool_trk % 5u]);
-        cv_text_cx(52, 3, &FONT_S, b, SK_AMB);
-        p = put_str(b, "BNK:"); b[4] = (char)('A' + (seq_bank & 3u)); b[5] = 0;
-        cv_pill(104, 2, 56, 18, SK_CARD, SK_CYA);
-        cv_text_cx(132, 3, &FONT_S, b, SK_CYA);
-        cv_pill(166, 2, 68, 18, g_mod.live_rec ? SK_RED : SK_CARD, g_mod.live_rec ? SK_RED : SK_BDR);
-        cv_text_cx(200, 3, &FONT_S, g_mod.live_rec ? "REC ON" : "REC OFF", g_mod.live_rec ? C_WHITE : SK_DIM);
+    if (seq_hold_edit && seq_hold_wi >= 0 && sub[PAGE_SEQ] < 4u) {
+        uint32_t h_abs = bank_ofs + (uint32_t)seq_hold_wi;
+        draw_reticle_box(4, 2, 232, 99);
+        cv_pill(10, 6, 118, 17, VCOL[trk], VCOL[trk]);
+        p = put_str(b, TRK_NAME[trk]);
+        p = put_str(p, " STEP "); put_u32(p, h_abs + 1u);
+        cv_text_cx(69, 7, &FONT_S, b, SK_BG);
+        cv_pill(134, 6, 96, 17, SK_CARD, SK_AMB);
+        cv_text_cx(182, 7, &FONT_S, "HOLD-KEY EDIT", SK_AMB);
 
-        cv_pill(6, 26, 110, 34, SK_CARD, SK_AMB);
-        cv_text_cx(61, 35, &FONT_S, "W1: GEN PAT", SK_AMB);
-        cv_pill(124, 26, 110, 34, SK_CARD, SK_CYA);
-        cv_text_cx(179, 35, &FONT_S, "W2: CPY BNK", SK_CYA);
-        cv_pill(6, 65, 110, 34, SK_CARD, SK_RED);
-        cv_text_cx(61, 74, &FONT_S, "W3: CLR TRK", SK_RED);
-        cv_pill(124, 65, 110, 34, g_mod.live_rec ? SK_RED : SK_CARD, SK_ACC);
-        cv_text_cx(179, 74, &FONT_S, "W4: L.OVERDUB", g_mod.live_rec ? C_WHITE : SK_ACC);
+        if (trk == 0u) {
+            const skr_seq_step_t *sq = &g_mod.steps[h_abs];
+            p = put_str(b, "NOTE: "); p = put_i32(p, sq->note_offset); put_str(p, " st");
+            cv_pill(10, 28, 108, 26, SK_CARD, SK_CYA); cv_text_cx(64, 34, &FONT_S, b, SK_TXT);
+            p = put_str(b, "GATE: "); put_str(p, SK_GATE_NAME[sq->gate % 6u]);
+            cv_pill(122, 28, 108, 26, SK_CARD, SK_ACC); cv_text_cx(176, 34, &FONT_S, b, SK_ACC);
+            if (sq->flow_lock < 0) put_str(b, "FLOW: OFF"); else { p = put_str(b, "FLOW: "); put_u32(p, (uint32_t)sq->flow_lock); }
+            cv_pill(10, 58, 108, 26, SK_CARD, SK_AMB); cv_text_cx(64, 64, &FONT_S, b, SK_AMB);
+            p = put_str(b, "STUT: "); put_str(p, LIVE_NAME[sq->stutter_lock % 5u]);
+            cv_pill(122, 58, 108, 26, SK_CARD, SK_PNK); cv_text_cx(176, 64, &FONT_S, b, SK_PNK);
+            p = put_str(b, "SEL:ACC("); p = put_str(p, sq->accent ? "ON" : "OF");
+            p = put_str(p, ")  B5:PRB("); if (!sq->prob) put_str(p, "GLB)"); else { p = put_u32(p, (uint32_t)sq->prob * 10u); put_str(p, "%)"); }
+            cv_text_cx(120, 88, &FONT_S, b, SK_DIM);
+        } else if (trk == 1u) {
+            const skr_drum_plock_t *dp = &g_mod.drum_plock[h_abs];
+            p = put_str(b, "VEL: "); put_str(p, VEL_NAME[dp->vel & 3u]);
+            cv_pill(10, 28, 108, 26, SK_CARD, SK_AMB); cv_text_cx(64, 34, &FONT_S, b, SK_AMB);
+            p = put_str(b, "RATCH: "); p = put_u32(p, (uint32_t)(dp->ratchet & 3u) + 1u); put_str(p, "X");
+            cv_pill(122, 28, 108, 26, SK_CARD, SK_CYA); cv_text_cx(176, 34, &FONT_S, b, SK_CYA);
+            p = put_str(b, "PTCH: "); p = put_i32(p, dp->pitch); put_str(p, " st");
+            cv_pill(10, 58, 108, 26, SK_CARD, SK_ACC); cv_text_cx(64, 64, &FONT_S, b, SK_ACC);
+            if (!dp->prob) put_str(b, "PROB: GLB"); else { p = put_str(b, "PROB: "); p = put_u32(p, (uint32_t)dp->prob * 10u); put_str(p, "%"); }
+            cv_pill(122, 58, 108, 26, SK_CARD, SK_PNK); cv_text_cx(176, 64, &FONT_S, b, SK_PNK);
+            cv_text_cx(120, 88, &FONT_S, "K1-4 EDIT  RELEASE KEY TO DONE", SK_DIM);
+        } else if (trk == 2u) {
+            const skr_bass_step_t *bs = &g_mod.bass_steps[h_abs];
+            uint8_t bm = (uint8_t)(((bs->flags & STEP_BASS_SLIDE) ? 1u : 0u) | ((bs->flags & STEP_BASS_ACC) ? 2u : 0u));
+            note_name_str((uint8_t)(41 + g_eng.patch.transpose_st + bs->note), nbuf);
+            p = put_str(b, "NOTE: "); p = put_str(p, nbuf); p = put_str(p, " "); put_i32(p, bs->note);
+            cv_pill(10, 28, 108, 26, SK_CARD, SK_AMB); cv_text_cx(64, 34, &FONT_S, b, SK_AMB);
+            p = put_str(b, "GATE: "); put_str(p, SY_GATE_NAME[bs->gate % 6u]);
+            cv_pill(122, 28, 108, 26, SK_CARD, SK_ACC); cv_text_cx(176, 34, &FONT_S, b, SK_ACC);
+            p = put_str(b, "MODE: "); put_str(p, BMODE_NAME[bm]);
+            cv_pill(10, 58, 108, 26, SK_CARD, SK_CYA); cv_text_cx(64, 64, &FONT_S, b, SK_CYA);
+            if (!bs->prob) put_str(b, "PROB: GLB"); else { p = put_str(b, "PROB: "); p = put_u32(p, (uint32_t)bs->prob * 10u); put_str(p, "%"); }
+            cv_pill(122, 58, 108, 26, SK_CARD, SK_PNK); cv_text_cx(176, 64, &FONT_S, b, SK_PNK);
+            cv_text_cx(120, 88, &FONT_S, "K1-4 EDIT  RELEASE KEY TO DONE", SK_DIM);
+        } else {
+            const skr_lead_step_t *ls = &g_mod.lead_steps[h_abs];
+            note_name_str((uint8_t)(65 + g_eng.patch.transpose_st + ls->note), nbuf);
+            p = put_str(b, "NOTE: "); p = put_str(p, nbuf); p = put_str(p, " "); put_i32(p, ls->note);
+            cv_pill(10, 28, 108, 26, SK_CARD, SK_PNK); cv_text_cx(64, 34, &FONT_S, b, SK_PNK);
+            p = put_str(b, "GATE: "); put_str(p, SY_GATE_NAME[ls->gate % 6u]);
+            cv_pill(122, 28, 108, 26, SK_CARD, SK_ACC); cv_text_cx(176, 34, &FONT_S, b, SK_ACC);
+            p = put_str(b, "CHRD: "); put_str(p, (ls->flags & STEP_LEAD_CHORD) ? "TRIAD" : "MONO");
+            cv_pill(10, 58, 108, 26, SK_CARD, SK_AMB); cv_text_cx(64, 64, &FONT_S, b, SK_AMB);
+            if (!ls->prob) put_str(b, "PROB: GLB"); else { p = put_str(b, "PROB: "); p = put_u32(p, (uint32_t)ls->prob * 10u); put_str(p, "%"); }
+            cv_pill(122, 58, 108, 26, SK_CARD, SK_CYA); cv_text_cx(176, 64, &FONT_S, b, SK_CYA);
+            cv_text_cx(120, 88, &FONT_S, "K1-4 EDIT  RELEASE KEY TO DONE", SK_DIM);
+        }
+        cv_blit(0u, 32u);
+        return;
+    }
+
+    if (sub[PAGE_SEQ] >= 5u) {
+        const char *tgt_lbl = (seq_tool_tgt == 0u) ? LANE_NAME[seq_drum_lane % 6u] : TOOL_TGT_NAME[seq_tool_tgt % 6u];
+        p = put_str(b, "TGT:"); put_str(p, tgt_lbl);
+        cv_pill(4, 2, 74, 18, SK_CARD, SK_AMB);
+        cv_text_cx(41, 3, &FONT_S, b, SK_AMB);
+
+        p = put_str(b, "D:"); p = put_u32(p, g_mod.rand_density); put_str(p, "%");
+        cv_pill(82, 2, 62, 18, SK_CARD, SK_CYA);
+        cv_text_cx(113, 3, &FONT_S, b, SK_CYA);
+
+        cv_pill(148, 2, 88, 18, SK_CARD, SK_ACC);
+        cv_text_cx(192, 3, &FONT_S, STYLE_NAME[g_mod.rand_style % SKR_NUM_STYLES], SK_ACC);
+
+        cv_pill(6, 24, 110, 28, SK_CARD, SK_ACC);
+        cv_text_cx(61, 29, &FONT_S, "W1-8:STYLES", SK_ACC);
+        cv_pill(124, 24, 110, 28, SK_CARD, SK_AMB);
+        cv_text_cx(179, 29, &FONT_S, "W9:RAND TGT", SK_AMB);
+        cv_pill(6, 56, 110, 28, SK_CARD, SK_RED);
+        cv_text_cx(61, 61, &FONT_S, "W10:CLR TGT", SK_RED);
+        cv_pill(124, 56, 110, 28, SK_RED, SK_RED);
+        cv_text_cx(179, 61, &FONT_S, "W11:CLR ALL", C_WHITE);
+
+        cv_text_cx(120, 89, &FONT_S, "W12:CP W13:REC W15:SYN W16:ALL", SK_DIM);
         cv_blit(0u, 32u);
         return;
     }
 
     /* Top Sequencer Header + Bank Tabs [A][B][C][D] */
-    cv_pill(4, 2, 46, 17, VCOL[trk], VCOL[trk]);
-    cv_text_cx(27, 2, &FONT_S, TRK_NAME[trk], SK_BG);
+    {
+        uint8_t hdr_len = (trk == 1u) ? g_mod.drm_len[seq_drum_lane % 6u] : g_mod.trk_len[trk & 3u];
+        uint8_t hdr_play = (trk == 1u) ? g_mod.drm_step[seq_drum_lane % 6u] : g_mod.trk_step[trk & 3u];
+        if (hdr_len < 1u || hdr_len > SKR_SEQ_STEPS) hdr_len = 16u;
+        cv_pill(4, 2, 46, 17, VCOL[trk], VCOL[trk]);
+        cv_text_cx(27, 2, &FONT_S, TRK_NAME[trk], SK_BG);
 
-    for (i = 0u; i < 4u; i++) {
-        int32_t bx = 54 + (int32_t)i * 20;
-        uint8_t in_len = (i * 16u < g_mod.pat_len) ? 1u : 0u;
-        uint8_t is_cur = (i == seq_bank) ? 1u : 0u;
-        uint8_t is_play_b = (g_mod.seq_playing && ((g_mod.seq_step >> 4) & 3u) == i) ? 1u : 0u;
-        char bk[2];
-        bk[0] = (char)('A' + i); bk[1] = 0;
-        cv_pill(bx, 2, 18, 17, is_cur ? SK_CYA : (in_len ? SK_CARD : SK_BG), is_cur ? SK_CYA : SK_BDR);
-        cv_text_cx(bx + 9, 2, &FONT_S, bk, is_cur ? SK_BG : (in_len ? SK_TXT : SK_DIM));
-        if (is_play_b) cv_rect(bx + 6, 2, 6, 2, C_WHITE);
+        for (i = 0u; i < 4u; i++) {
+            int32_t bx = 54 + (int32_t)i * 20;
+            uint8_t in_len = (i * 16u < hdr_len) ? 1u : 0u;
+            uint8_t is_cur = (i == seq_bank) ? 1u : 0u;
+            uint8_t is_play_b = (g_mod.seq_playing && ((hdr_play >> 4) & 3u) == i) ? 1u : 0u;
+            char bk[2];
+            bk[0] = (char)('A' + i); bk[1] = 0;
+            cv_pill(bx, 2, 18, 17, is_cur ? SK_CYA : (in_len ? SK_CARD : SK_BG), is_cur ? SK_CYA : SK_BDR);
+            cv_text_cx(bx + 9, 2, &FONT_S, bk, is_cur ? SK_BG : (in_len ? SK_TXT : SK_DIM));
+            if (is_play_b) cv_rect(bx + 6, 2, 6, 2, C_WHITE);
+        }
     }
 
     if (trk == 1u) {
-        /* 6-Lane Genuine Drum Piano Roll (BD..PC x 16 steps) */
+        /* 6-Lane Polymetric Drum Piano Roll (BD..PC x 16 steps + per-lane len) */
         const char *dfx = drm_fx_label(g_drums.live_fx_mask);
         uint32_t lane;
         if (dfx) {
             cv_pill(138, 2, 96, 17, SK_RED, SK_RED);
             cv_text_cx(186, 2, &FONT_S, dfx, C_WHITE);
         } else {
-            p = put_str(b, LANE_NAME[seq_drum_lane % 6u]);
-            p = put_str(p, " S"); put_u32(p, cur_idx + 1u);
+            uint8_t ln = (uint8_t)(seq_drum_lane % DRM_NUM_VOICES);
+            p = put_str(b, LANE_NAME[ln]);
+            p = put_str(p, " S"); p = put_u32(p, cur_idx + 1u);
+            p = put_str(p, "/"); put_u32(p, g_mod.drm_len[ln]);
             cv_pill(138, 2, 96, 17, SK_CARD, SK_AMB);
             cv_text_cx(186, 2, &FONT_S, b, SK_AMB);
         }
@@ -1791,16 +2160,20 @@ static void draw_seq_stage(void)
             int32_t ry = 22 + (int32_t)lane * 13;
             uint8_t sel_l = (lane == (seq_drum_lane % 6u)) ? 1u : 0u;
             uint8_t muted = (uint8_t)((g_drums.mute_mask >> lane) & 1u);
+            uint8_t llen = g_mod.drm_len[lane];
+            uint8_t lplay = g_mod.drm_step[lane] & 63u;
+            if (llen < 1u || llen > SKR_SEQ_STEPS) llen = 16u;
             if (sel_l) cv_rect(2, ry, 234, 12, SK_PANEL);
             cv_text_over(4, ry - 1, &FONT_S, LANE_NAME[lane], muted ? SK_RED : (sel_l ? SK_AMB : SK_DIM));
+            if (g_mod.eucl[lane].enabled) cv_rect(20, ry + 4, 2, 4, SK_CYA);
             for (i = 0u; i < 16u; i++) {
                 uint32_t abs_s = bank_ofs + i;
                 int32_t cx = 24 + (int32_t)i * 13;
                 uint8_t dm = g_mod.drum_steps[abs_s];
                 uint8_t on = (dm >> lane) & 1u;
                 uint8_t acc = (dm & DRM_BIT_ACC) ? 1u : 0u;
-                uint8_t is_play = (g_mod.seq_playing && abs_s == g_mod.seq_step) ? 1u : 0u;
-                uint8_t in_len = (abs_s < g_mod.pat_len) ? 1u : 0u;
+                uint8_t is_play = (g_mod.seq_playing && abs_s == lplay) ? 1u : 0u;
+                uint8_t in_len = (abs_s < llen) ? 1u : 0u;
                 uint16_t cell_c = is_play ? (on ? C_WHITE : SK_CARD) :
                                   !in_len ? SK_BG :
                                   on ? (sel_l ? SK_AMB : SK_ACC) : ((i & 3u) == 0u ? SK_CARD : SK_PANEL);
@@ -1810,13 +2183,17 @@ static void draw_seq_stage(void)
                 } else {
                     cv_rect(cx + 1, ry + 2, 9, 8, cell_c);
                 }
-                if (on && acc && !is_play) cv_rect(cx + 4, ry + 4, 3, 2, C_WHITE);
+                if (in_len && abs_s + 1u == llen) cv_rect(cx + 11, ry + 1, 1, 10, SK_AMB);
+                if (on && in_len && acc && !is_play) cv_rect(cx + 4, ry + 4, 3, 2, C_WHITE);
             }
         }
     } else {
-        /* 16-Column Melodic Piano Roll (SKRW / BASS / LEAD) */
+        /* 16-Column Polymetric Melodic Piano Roll (SKRW / BASS / LEAD) */
         const char *sfx = syn_fx_label(g_syn.live_fx_mask);
+        uint8_t tlen = g_mod.trk_len[trk & 3u];
+        uint8_t tplay = g_mod.trk_step[trk & 3u] & 63u;
         int32_t prev_py = -1;
+        if (tlen < 1u || tlen > SKR_SEQ_STEPS) tlen = 32u;
         if (trk != 0u && sfx) {
             cv_pill(138, 2, 96, 17, SK_RED, SK_RED);
             cv_text_cx(186, 2, &FONT_S, sfx, C_WHITE);
@@ -1854,8 +2231,8 @@ static void draw_seq_stage(void)
             int32_t cx = 8 + (int32_t)i * 14;
             uint8_t is_act = 0u, is_sp = 0u, is_chd = 0u;
             int32_t note_v = 0, py;
-            uint8_t is_play = (g_mod.seq_playing && abs_s == g_mod.seq_step) ? 1u : 0u;
-            uint8_t in_len = (abs_s < g_mod.pat_len) ? 1u : 0u;
+            uint8_t is_play = (g_mod.seq_playing && abs_s == tplay) ? 1u : 0u;
+            uint8_t in_len = (abs_s < tlen) ? 1u : 0u;
 
             if (trk == 0u) {
                 is_act = g_mod.steps[abs_s].active;
@@ -1874,6 +2251,8 @@ static void draw_seq_stage(void)
             }
 
             if ((i & 3u) == 0u) cv_rect(cx - 1, 23, 1, 66, SK_CARD);
+            if (!in_len)         cv_rect(cx, 23, 12, 66, SK_BG);
+            if (in_len && abs_s + 1u == tlen) cv_rect(cx + 12, 23, 2, 66, SK_AMB);
             if (is_play)         cv_rect(cx, 23, 12, 66, SK_CARD);
             if (i == seq_step_ofs) {
                 cv_rect(cx, 23, 12, 2, C_WHITE);
@@ -1899,7 +2278,7 @@ static void draw_seq_stage(void)
                 prev_py = -1;
             }
         }
-        cv_text_cx(120, 91, &FONT_S, "W:STEP  B1-4:PITCH  B5-6:MOD", SK_DIM);
+        cv_text_cx(120, 91, &FONT_S, "W:STEP HOLD-W:P-LOCK B1-4:PTCH", SK_DIM);
     }
 
     cv_blit(0u, 32u);
@@ -1932,31 +2311,31 @@ static void draw_help_overlay(void)
 
     if (hp == 0u) {
         cv_begin(240u, 96u, SK_BG);
-        draw_help_row(6,  "HOME 1-4", "PRF/MIX/MSTR/MRPH", SK_CYA);
+        draw_help_row(6,  "HOME 1-4", "SEL=VIZ HM+SEL=FULL", SK_CYA);
         draw_help_row(28, "HM+W1-4",  "QUICK MUTE ANYWHER", SK_AMB);
-        draw_help_row(50, "SEL@HM1",  "FULLSCREEN VIZ", SK_ACC);
-        draw_help_row(72, "ARP 2-4",  "B:SEL/DFX W:PADS", SK_ACC);
+        draw_help_row(50, "ARP 2-5",  "DRM VOICE/STYL/EUC", SK_ACC);
+        draw_help_row(72, "ENV 3-6",  "BASS+POLY LEAD", SK_ACC);
         cv_blit(0u, 28u);
 
         cv_begin(240u, 96u, SK_BG);
-        draw_help_row(4,  "ENV 3-6",  "BASS+POLY LEAD", SK_TXT);
-        draw_help_row(26, "EDIT 1-3", "BARS/MUTE/TOPO(4)", SK_TXT);
-        draw_help_row(48, "GLO 1-3",  "BPM+SYN/THM/FLASH", SK_AMB);
+        draw_help_row(4,  "SEQ 1-4",  "POLYMETRIC ROLLS", SK_TXT);
+        draw_help_row(26, "SEQ 5/6",  "EUCLID ENGINE/VOICE", SK_TXT);
+        draw_help_row(48, "SEQ 6/6",  "RAND/STYLES/TOOLS", SK_AMB);
         draw_help_row(70, "HOLD HM",  "RELEASE TO EXIT", SK_DIM);
         cv_blit(0u, 124u);
     } else if (hp == 1u) {
         cv_begin(240u, 96u, SK_BG);
-        draw_help_row(6,  "SEQ 1-4",  "W1-16=STEP + ROLL", SK_CYA);
-        draw_help_row(28, "SQ2 DRUM", "B1-6=LN B7-11=DFX", SK_AMB);
-        draw_help_row(50, "SQ NOTE",  "B1-4=PTCH B5-6=MOD", SK_TXT);
-        draw_help_row(72, "SEQ 5/5",  "W1-4:GEN/CPY/CLR/R", SK_ACC);
+        draw_help_row(6,  "SEQ 1-4",  "W1-16=STEP B1-6=ED", SK_CYA);
+        draw_help_row(28, "SQ2 DRUM", "K4=LANE LEN 1..64", SK_AMB);
+        draw_help_row(50, "SQ5 EUCL", "B1-9=SLT B10=RND", SK_TXT);
+        draw_help_row(72, "SQ6 TOOL", "W1:RND W2:STYL W8", SK_ACC);
         cv_blit(0u, 28u);
 
         cv_begin(240u, 96u, SK_BG);
         draw_help_row(4,  "OCT-/+",   "BANK A / B / C / D", SK_TXT);
         draw_help_row(26, "HOME 2/4", "W1-4=MUT B1-4=SOLO", SK_TXT);
         draw_help_row(48, "REC BTN",  "OVERDUB / GEN / TP", SK_TXT);
-        draw_help_row(70, "HM+W7",    "TOGGLE FULLSCREEN", SK_DIM);
+        draw_help_row(70, "ARP W15",  "W15:RND LN W16:ALL", SK_DIM);
         cv_blit(0u, 124u);
     } else {
         cv_begin(240u, 96u, SK_BG);
@@ -1986,8 +2365,11 @@ static void draw_page_dock(void)
 
     if (page == PAGE_HOME) {
         if (sp == 0u) {
-            p = put_str(st, "HOME 1/4 TR:"); p = put_i32(p, g_eng.patch.transpose_st);
-            p = put_str(p, " SEL=FULL "); put_str(p, LIVE_NAME[g_fx.live_mode & 7u]);
+            if (g_fx.live_mode > 0u) {
+                p = put_str(st, "HOME 1/4 FX:"); put_str(p, LIVE_NAME[g_fx.live_mode & 7u]);
+            } else {
+                put_str(st, "HOME 1/4 SEL:VIZ HM+SEL:FL");
+            }
             dock_card_t c[4] = {
                 {"PTCH", g_eng.patch.macro_pitch,  0, 1023, 0, 0u},
                 {"CUT",  g_eng.patch.macro_cutoff, 0, 1023, 0, 0u},
@@ -2043,58 +2425,111 @@ static void draw_page_dock(void)
         }
     } else if (page == PAGE_SEQ) {
         uint32_t abs_s = seq_bank * 16u + seq_step_ofs;
-        if (sp == 0u) {
+        if (seq_hold_edit && seq_hold_wi >= 0 && sp < 4u) {
+            uint32_t hs = seq_bank * 16u + (uint32_t)seq_hold_wi;
+            p = put_str(st, "P-LOCK "); p = put_str(p, TRK_NAME[sp]); p = put_str(p, " S"); put_u32(p, hs + 1u);
+            if (sp == 0u) {
+                const skr_seq_step_t *sq = &g_mod.steps[hs];
+                dock_card_t c[4] = {
+                    {"NOTE", sq->note_offset, -24, 24, 0, 0u},
+                    {"GATE", sq->gate,          0,  5, SK_GATE_NAME[sq->gate % 6u], 1u},
+                    {"FLOW", sq->flow_lock,    -1, 1023, sq->flow_lock < 0 ? "OFF" : 0, 0u},
+                    {"STUT", sq->stutter_lock,  0,  4, LIVE_NAME[sq->stutter_lock % 5u], 0u},
+                };
+                draw_dock_cards(st, c);
+            } else if (sp == 1u) {
+                const skr_drum_plock_t *dp = &g_mod.drum_plock[hs];
+                dock_card_t c[4] = {
+                    {"VEL",  dp->vel,     0,  3, VEL_NAME[dp->vel & 3u], 1u},
+                    {"RATC", dp->ratchet + 1u, 1, 4, 0, dp->ratchet ? 1u : 0u},
+                    {"PTCH", dp->pitch, -12, 12, 0, 0u},
+                    {"PROB", dp->prob,    0, 10, dp->prob ? 0 : "GLB", 0u},
+                };
+                draw_dock_cards(st, c);
+            } else if (sp == 2u) {
+                const skr_bass_step_t *bs = &g_mod.bass_steps[hs];
+                uint8_t bm = (uint8_t)(((bs->flags & STEP_BASS_SLIDE) ? 1u : 0u) | ((bs->flags & STEP_BASS_ACC) ? 2u : 0u));
+                dock_card_t c[4] = {
+                    {"NOTE", bs->note, -12, 24, 0, 0u},
+                    {"GATE", bs->gate,   0,  5, SY_GATE_NAME[bs->gate % 6u], 1u},
+                    {"MODE", bm,         0,  3, BMODE_NAME[bm], 0u},
+                    {"PROB", bs->prob,   0, 10, bs->prob ? 0 : "GLB", 0u},
+                };
+                draw_dock_cards(st, c);
+            } else {
+                const skr_lead_step_t *ls = &g_mod.lead_steps[hs];
+                uint8_t chd = (ls->flags & STEP_LEAD_CHORD) ? 1u : 0u;
+                dock_card_t c[4] = {
+                    {"NOTE", ls->note, -12, 24, 0, 0u},
+                    {"GATE", ls->gate,   0,  5, SY_GATE_NAME[ls->gate % 6u], 1u},
+                    {"CHRD", chd,        0,  1, chd ? "TRIAD" : "MONO", chd},
+                    {"PROB", ls->prob,   0, 10, ls->prob ? 0 : "GLB", 0u},
+                };
+                draw_dock_cards(st, c);
+            }
+        } else if (sp == 0u) {
             const skr_seq_step_t *sq = &g_mod.steps[abs_s];
             dock_card_t c[4] = {
-                {"ACT",  sq->active,       0, 1, sq->active ? "ON" : "OFF", sq->active},
+                {"ACT",  sq->active,        0, 1, sq->active ? "ON" : "OFF", sq->active},
                 {"NOTE", sq->note_offset, -12, 12, 0, 0u},
-                {"FLOW", sq->flow_lock,   -1, 1023, sq->flow_lock < 0 ? "OFF" : 0, 0u},
-                {"STUT", sq->stutter_lock, 0, 4, LIVE_NAME[sq->stutter_lock & 7u], 0u},
+                {"FLOW", sq->flow_lock,    -1, 1023, sq->flow_lock < 0 ? "OFF" : 0, 0u},
+                {"TLEN", g_mod.trk_len[0],  1, 64, 0, 0u},
             };
-            draw_dock_cards("SEQ 1/5 SKRW (REC=GEN)", c);
+            draw_dock_cards("SEQ 1/6 SKRW (REC=RAND)", c);
         } else if (sp == 1u) {
+            uint8_t ln = (uint8_t)(seq_drum_lane % DRM_NUM_VOICES);
             uint8_t dm = g_mod.drum_steps[abs_s];
-            uint8_t hit = (dm >> seq_drum_lane) & 1u;
+            uint8_t hit = (dm >> ln) & 1u;
             uint8_t acc = (dm >> 6) & 1u;
-            p = put_str(st, "SEQ 2/5 DRUM "); put_str(p, LANE_NAME[seq_drum_lane % 6u]);
+            p = put_str(st, "SEQ 2/6 DRUM "); put_str(p, LANE_NAME[ln]);
             dock_card_t c[4] = {
-                {"LANE", seq_drum_lane,    0, 5, LANE_NAME[seq_drum_lane % 6u], 0u},
-                {"HIT",  hit,              0, 1, hit ? "ON" : "OFF", hit},
-                {"ACC",  acc,              0, 1, acc ? "ON" : "OFF", acc},
-                {"MUT",  g_drums.mute_mask,0, 63, 0, 0u},
+                {"LANE", ln,                 0, 5, LANE_NAME[ln], 0u},
+                {"HIT",  hit,                0, 1, hit ? "ON" : "OFF", hit},
+                {"ACC",  acc,                0, 1, acc ? "ON" : "OFF", acc},
+                {"LLEN", g_mod.drm_len[ln],  1, 64, 0, 1u},
             };
             draw_dock_cards(st, c);
         } else if (sp == 2u) {
             const skr_bass_step_t *bs = &g_mod.bass_steps[abs_s];
             uint8_t act = (bs->flags & STEP_BASS_ACT) ? 1u : 0u;
             uint8_t sld = (bs->flags & STEP_BASS_SLIDE) ? 1u : 0u;
-            uint8_t acc = (bs->flags & STEP_BASS_ACC) ? 1u : 0u;
             dock_card_t c[4] = {
-                {"ACT",  act,      0, 1, act ? "ON" : "OFF", act},
-                {"NOTE", bs->note,-12, 24, 0, 0u},
-                {"SLID", sld,      0, 1, sld ? "ON" : "OFF", sld},
-                {"ACC",  acc,      0, 1, acc ? "ON" : "OFF", acc},
+                {"ACT",  act,              0, 1, act ? "ON" : "OFF", act},
+                {"NOTE", bs->note,       -12, 24, 0, 0u},
+                {"SLID", sld,              0, 1, sld ? "ON" : "OFF", sld},
+                {"TLEN", g_mod.trk_len[2], 1, 64, 0, 1u},
             };
-            draw_dock_cards("SEQ 3/5 BASS (REC=GEN)", c);
+            draw_dock_cards("SEQ 3/6 BASS (REC=RAND)", c);
         } else if (sp == 3u) {
             const skr_lead_step_t *ls = &g_mod.lead_steps[abs_s];
             uint8_t act = (ls->flags & STEP_LEAD_ACT) ? 1u : 0u;
             uint8_t chd = (ls->flags & STEP_LEAD_CHORD) ? 1u : 0u;
             dock_card_t c[4] = {
-                {"ACT",  act,           0, 1, act ? "ON" : "OFF", act},
-                {"NOTE", ls->note,     -12, 24, 0, 0u},
-                {"CHRD", chd,           0, 1, chd ? "ON" : "OFF", chd},
-                {"PLEN", g_mod.pat_len, 16, 64, 0, 0u},
+                {"ACT",  act,              0, 1, act ? "ON" : "OFF", act},
+                {"NOTE", ls->note,       -12, 24, 0, 0u},
+                {"CHRD", chd,              0, 1, chd ? "ON" : "OFF", chd},
+                {"TLEN", g_mod.trk_len[3], 1, 64, 0, 1u},
             };
-            draw_dock_cards("SEQ 4/5 LEAD (REC=GEN)", c);
-        } else {
+            draw_dock_cards("SEQ 4/6 LEAD (REC=RAND)", c);
+        } else if (sp == 4u) {
+            const skr_euclid_t *eq = &g_mod.eucl[eucl_slot % SKR_EUCL_SLOTS];
+            p = put_str(st, "SEQ 5/6 EUCLID "); put_str(p, EUCL_NAME[eucl_slot % SKR_EUCL_SLOTS]);
             dock_card_t c[4] = {
-                {"LREC", g_mod.live_rec,    0, 1, g_mod.live_rec ? "ON" : "OFF", g_mod.live_rec},
-                {"TRK",  seq_tool_trk,      0, 4, TRK_NAME[seq_tool_trk % 5u], 1u},
-                {"PLEN", g_mod.pat_len,     16, 64, 0, 0u},
-                {"BFOL", g_mod.bank_follow, 0, 1, g_mod.bank_follow ? "ON" : "OFF", g_mod.bank_follow},
+                {"EUCL", eq->enabled, 0, 1, eq->enabled ? "ON" : "OFF", eq->enabled},
+                {"PULS", eq->pulses,  0, (int32_t)eq->steps, 0, 0u},
+                {"STPS", eq->steps,   1, 64, 0, 0u},
+                {"ROT",  eq->rot,     0, (int32_t)(eq->steps > 1u ? eq->steps - 1u : 0u), 0, 0u},
             };
-            draw_dock_cards("SEQ 5/5 TOOLS (W1-4 B1-5)", c);
+            draw_dock_cards(st, c);
+        } else {
+            const char *tgt_str = (seq_tool_tgt == 0u) ? LANE_NAME[seq_drum_lane % 6u] : TOOL_TGT_NAME[seq_tool_tgt % 6u];
+            dock_card_t c[4] = {
+                {"TGT",  seq_tool_tgt,      0, 5, tgt_str, 1u},
+                {"DENS", g_mod.rand_density,10, 100, 0, 0u},
+                {"STYL", g_mod.rand_style,  0, (int32_t)SKR_NUM_STYLES - 1, STYLE_NAME[g_mod.rand_style % SKR_NUM_STYLES], 1u},
+                {"GLEN", g_mod.pat_len,     16, 64, 0, 0u},
+            };
+            draw_dock_cards("SEQ 6/6 RAND & STYLES", c);
         }
     } else if (page == PAGE_FX) {
         if (sp == 0u) {
@@ -2168,28 +2603,29 @@ static void draw_page_dock(void)
             draw_dock_cards("ENV 2/6 SUS, TRIG & FLOW", c);
         } else if (sp == 2u) {
             dock_card_t c[4] = {
-                {"WAVE", g_syn.bass_wave,     0, 4, BWAVE_NAME[g_syn.bass_wave % SYN_NUM_BWAVES], 1u},
-                {"CUT",  g_syn.bass_cut,      0, 1023, 0, 0u},
-                {"RES",  g_syn.bass_res,      0, 1023, 0, 0u},
-                {"FENV", g_syn.bass_fenv_amt, 0, 1023, 0, 0u},
+                {"PRST", g_syn.bass_preset, 0, (int32_t)SYN_NUM_BPRESETS - 1, BPRST_NAME[g_syn.bass_preset % SYN_NUM_BPRESETS], 1u},
+                {"WAVE", g_syn.bass_wave,   0, (int32_t)SYN_NUM_BWAVES - 1,   BWAVE_NAME[g_syn.bass_wave % SYN_NUM_BWAVES], 0u},
+                {"CUT",  g_syn.bass_cut,    0, 1023, 0, 0u},
+                {"RES",  g_syn.bass_res,    0, 1023, 0, 0u},
             };
-            draw_dock_cards("ENV 3/6 BASS TONE (W:PLAY)", c);
+            draw_dock_cards("ENV 3/6 BASS (SEL=RND SND)", c);
         } else if (sp == 3u) {
-            draw_dock("ENV 4/6 BASS ADSR & SUB", "B.AT", g_syn.bass_atk, "B.DC", g_syn.bass_dec,
-                      "B.SU", g_syn.bass_sus, "SUB", g_syn.bass_sub, 1023);
+            draw_dock("ENV 4/6 BASS ENV (B6=ATK)", "FENV", g_syn.bass_fenv_amt, "DEC", g_syn.bass_dec,
+                      "SUS", g_syn.bass_sus, "SUB", g_syn.bass_sub, 1023);
         } else if (sp == 4u) {
             dock_card_t c[4] = {
-                {"PTCH", g_syn.lead_wave,     0, 5, LWAVE_NAME[g_syn.lead_wave % SYN_NUM_LWAVES], 1u},
-                {"CUT",  g_syn.lead_cut,      0, 1023, 0, 0u},
-                {"RES",  g_syn.lead_res,      0, 1023, 0, 0u},
-                {"DET",  g_syn.lead_det,      0, 1023, 0, 0u},
+                {"PRST", g_syn.lead_preset, 0, (int32_t)SYN_NUM_LPRESETS - 1, LPRST_NAME[g_syn.lead_preset % SYN_NUM_LPRESETS], 1u},
+                {"WAVE", g_syn.lead_wave,   0, (int32_t)SYN_NUM_LWAVES - 1,   LWAVE_NAME[g_syn.lead_wave % SYN_NUM_LWAVES], 0u},
+                {"CUT",  g_syn.lead_cut,    0, 1023, 0, 0u},
+                {"RES",  g_syn.lead_res,    0, 1023, 0, 0u},
             };
-            draw_dock_cards("ENV 5/6 LEAD TONE (SEL:CHD)", c);
+            draw_dock_cards("ENV 5/6 LEAD (SEL=RND SND)", c);
         } else {
-            draw_dock("ENV 6/6 LEAD ENV & MIX", "L.AT", g_syn.lead_atk, "L.RL", g_syn.lead_rel,
-                      "L.FE", g_syn.lead_fenv_amt, "L.LV", g_syn.lead_lvl, 1023);
+            draw_dock("ENV 6/6 LEAD ENV (B6=CHD)", "DET", g_syn.lead_det, "ATK", g_syn.lead_atk,
+                      "REL", g_syn.lead_rel, "FENV", g_syn.lead_fenv_amt, 1023);
         }
     } else if (page == PAGE_ARP) {
+        uint8_t ln = (uint8_t)(seq_drum_lane % DRM_NUM_VOICES);
         if (sp == 0u) {
             dock_card_t c[4] = {
                 {"MODE", g_mod.arp.mode,    0, 5, ARP_MNAME[g_mod.arp.mode % 6u], g_mod.arp.mode ? 1u : 0u},
@@ -2197,21 +2633,42 @@ static void draw_page_dock(void)
                 {"OCT",  g_mod.arp.octaves, 1, 3, 0, 0u},
                 {"SCAL", g_mod.scale_id,    0, 6, SCALE_NAME[g_mod.scale_id % 7u], 0u},
             };
-            draw_dock_cards("ARP 1/4 QUANTIZER", c);
+            draw_dock_cards("ARP 1/5 QUANTIZER", c);
         } else if (sp == 1u) {
             dock_card_t c[4] = {
-                {"KIT",  g_drums.kit_id,   0, (int32_t)DRM_NUM_KITS - 1, KIT_NAME[g_drums.kit_id % DRM_NUM_KITS], 1u},
-                {"PAD",  seq_drum_lane,    0, 5, LANE_NAME[seq_drum_lane % 6u], 0u},
-                {"BD.P", g_drums.bd_punch, 0, 1023, 0, 0u},
-                {"BD.D", g_drums.bd_decay, 0, 1023, 0, 0u},
+                {"KIT",  g_drums.kit_id,     0, (int32_t)DRM_NUM_KITS - 1, KIT_NAME[g_drums.kit_id % DRM_NUM_KITS], 1u},
+                {"VOZ",  ln,                 0, 5, LANE_NAME[ln], 0u},
+                {"LLEN", g_mod.drm_len[ln],  1, 64, 0, 0u},
+                {"D.LV", g_drums.master_lvl, 0, 1023, 0, 0u},
             };
-            draw_dock_cards("ARP 2/4 KIT (W:PAD B1-6:SEL)", c);
+            draw_dock_cards("ARP 2/5 KIT (W15/16=RND SND)", c);
         } else if (sp == 2u) {
-            draw_dock("ARP 3/4 MIX (B7-11:DRUM FX)", "BD.L", g_drums.bd_lvl, "SD.L", g_drums.sd_lvl,
-                      "HT.L", g_drums.hat_lvl, "PC.L", g_drums.perc_lvl, 1023);
+            p = put_str(st, "ARP 3/5 EDIT "); put_str(p, LANE_NAME[ln]);
+            dock_card_t c[4] = {
+                {"TUNE", g_drums.v_tune[ln],  0, 1023, 0, 0u},
+                {"DCAY", g_drums.v_decay[ln], 0, 1023, 0, 0u},
+                {"TONE", g_drums.v_tone[ln],  0, 1023, 0, 0u},
+                {"LVL",  g_drums.v_lvl[ln],   0, 1023, 0, 1u},
+            };
+            draw_dock_cards(st, c);
+        } else if (sp == 3u) {
+            dock_card_t c[4] = {
+                {"GL.T", g_drums.tune,      0, 1023, 0, 0u},
+                {"DRV",  g_drums.drive,     0, 1023, 0, 0u},
+                {"SC.D", g_drums.sidechain, 0, 1023, 0, 0u},
+                {"D>FX", g_drums.to_fx,     0, 1, g_drums.to_fx ? "PRE" : "POST", g_drums.to_fx},
+            };
+            draw_dock_cards("ARP 4/5 DRUM BUS & FX", c);
         } else {
-            draw_dock("ARP 4/4 DRUM TONE & BUS", "SD.S", g_drums.sd_snap, "HT.T", g_drums.hat_tone,
-                      "D.DV", g_drums.drive, "D.LV", g_drums.master_lvl, 1023);
+            const skr_euclid_t *eq = &g_mod.eucl[ln];
+            p = put_str(st, "ARP 5/5 EUCL "); put_str(p, LANE_NAME[ln]);
+            dock_card_t c[4] = {
+                {"EUCL", eq->enabled, 0, 1, eq->enabled ? "ON" : "OFF", eq->enabled},
+                {"PULS", eq->pulses,  0, (int32_t)eq->steps, 0, 0u},
+                {"STPS", eq->steps,   1, 64, 0, 0u},
+                {"ROT",  eq->rot,     0, (int32_t)(eq->steps > 1u ? eq->steps - 1u : 0u), 0, 0u},
+            };
+            draw_dock_cards(st, c);
         }
     } else {
         if (sp == 0u) {
@@ -2258,9 +2715,88 @@ static void draw_active_stage(void)
     else draw_visualizer_stage();
 }
 
+static char name_char_step(char c, int32_t d)
+{
+    static const char ALPH[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_ ";
+    int32_t n = (int32_t)(sizeof(ALPH) - 1u), idx = n - 1, i;
+    for (i = 0; i < n; i++) if (ALPH[i] == c) { idx = i; break; }
+    idx = (idx + d) % n;
+    if (idx < 0) idx += n;
+    return ALPH[idx];
+}
+
+static void draw_save_screen(void)
+{
+    char b[32], *p;
+    uint32_t i;
+    if (save_menu_mode == 1u) {
+        cv_begin(240u, 32u, SK_HDR);
+        cv_pill(4, 4, 88, 20, SK_CYA, SK_CYA);
+        cv_text_cx(48, 5, &FONT_S, "SAVE MGR", SK_BG);
+        p = put_str(b, "CUR:"); put_str(p, cur_proj_name);
+        cv_text_over(98, 6, &FONT_S, b, SK_TXT);
+        cv_rect(0, 31, 240, 1, SK_BDR);
+        cv_blit(0u, 0u);
+
+        cv_begin(240u, 112u, SK_BG);
+        for (i = 0u; i < 8u; i++) {
+            int32_t x = ((i & 1u) ? 122 : 6);
+            int32_t y = 4 + (int32_t)(i >> 1) * 26;
+            uint8_t sel = (i == save_sel_slot) ? 1u : 0u;
+            cv_pill(x, y, 112, 22, sel ? SK_CYA : SK_CARD, sel ? C_WHITE : (slot_used[i] ? SK_ACC : SK_BDR));
+            p = put_str(b, "0"); p = put_u32(p, i + 1u); *p++ = ':'; put_str(p, slot_names[i]);
+            cv_text_over(x + 5, y + 3, &FONT_S, b, sel ? SK_BG : (slot_used[i] ? SK_TXT : SK_DIM));
+        }
+        cv_blit(0u, 32u);
+
+        cv_begin(240u, 96u, SK_BG);
+        draw_reticle_box(4, 2, 232, 88);
+        cv_pill(10, 8,  68, 22, SK_CARD, SK_ACC);  cv_text_cx(44,  10, &FONT_S, "W1:LOAD", SK_ACC);
+        cv_pill(86, 8,  68, 22, SK_CARD, SK_CYA);  cv_text_cx(120, 10, &FONT_S, "W2:SAVE", SK_CYA);
+        cv_pill(162, 8, 68, 22, SK_CARD, SK_AMB);  cv_text_cx(196, 10, &FONT_S, "W3:NEW",  SK_AMB);
+        cv_pill(10, 36, 68, 22, SK_CARD, SK_PNK);  cv_text_cx(44,  38, &FONT_S, "W4:NAME", SK_PNK);
+        cv_pill(86, 36, 68, 22, save_del_arm ? SK_RED : SK_CARD, SK_RED);
+        cv_text_cx(120, 38, &FONT_S, save_del_arm ? "DEL?!" : "W5:DEL", save_del_arm ? C_WHITE : SK_RED);
+        cv_pill(162, 36, 68, 22, SK_CARD, SK_DIM); cv_text_cx(196, 38, &FONT_S, "W6:EXIT", SK_TXT);
+        cv_text_cx(120, 68, &FONT_S, "SEL/K1:SLOT  TAP SAVE:SAVE", SK_DIM);
+        cv_blit(0u, 144u);
+    } else {
+        cv_begin(240u, 32u, SK_HDR);
+        cv_pill(4, 4, 118, 20, SK_CYA, SK_CYA);
+        cv_text_cx(63, 5, &FONT_S, save_rename_only ? "RENAME PROJ" : "NAME & SAVE", SK_BG);
+        p = put_str(b, "SLOT 0"); put_u32(p, (uint32_t)save_sel_slot + 1u);
+        cv_text_over(134, 6, &FONT_S, b, SK_AMB);
+        cv_rect(0, 31, 240, 1, SK_BDR);
+        cv_blit(0u, 0u);
+
+        cv_begin(240u, 112u, SK_BG);
+        draw_reticle_box(8, 10, 224, 92);
+        cv_text_cx(120, 18, &FONT_S, "PROJECT NAME (8 CHARS)", SK_DIM);
+        for (i = 0u; i < 8u; i++) {
+            int32_t cx = 18 + (int32_t)i * 26;
+            uint8_t cur = (i == name_cur) ? 1u : 0u;
+            char chs[2]; chs[0] = edit_name[i]; chs[1] = 0;
+            cv_pill(cx, 38, 22, 34, cur ? SK_CYA : SK_CARD, cur ? C_WHITE : SK_BDR);
+            cv_text_cx(cx + 11, 43, &FONT_L, chs, cur ? SK_BG : SK_TXT);
+        }
+        cv_text_cx(120, 82, &FONT_S, "SEL/K1:CHAR  K2/OCT:POS", SK_ACC);
+        cv_blit(0u, 32u);
+
+        cv_begin(240u, 96u, SK_BG);
+        cv_pill(8,  6, 108, 24, SK_CARD, SK_ACC); cv_text_cx(62,  9, &FONT_S, "W1:SPACE",  SK_ACC);
+        cv_pill(124,6, 108, 24, SK_CARD, SK_AMB); cv_text_cx(178, 9, &FONT_S, "W2:PRESET", SK_AMB);
+        cv_pill(8, 36, 108, 24, SK_CYA,  SK_CYA); cv_text_cx(62, 39, &FONT_S, "SAVE/SEL:OK", SK_BG);
+        cv_pill(124,36,108, 24, SK_CARD, SK_RED); cv_text_cx(178,39, &FONT_S, "HOME:BACK", SK_RED);
+        cv_text_cx(120, 70, &FONT_S, "FLASH SECTOR 4K SAFE WRITE", SK_DIM);
+        cv_blit(0u, 144u);
+    }
+}
+
 static void draw_screen_full(void)
 {
-    if (viz_fullscreen) {
+    if (save_menu_mode > 0u) {
+        draw_save_screen();
+    } else if (viz_fullscreen) {
         draw_visualizer_fullscreen();
     } else {
         draw_header();
@@ -2323,9 +2859,13 @@ static void app_main(void)
     uint32_t prev_keys = 0u, k, last_viz = 0u, last_hdr = 0u, tap_prev = 0u;
     uint32_t home_down_ms = 0u, help_active = 0u, save_combo_used = 0u, sel_combo_used = 0u;
     uint32_t fx_combo_used = 0u, edit_combo_used = 0u, home_combo_used = 0u, syn_held_mask = 0u;
-    uint8_t prev_seq_step = 255u, prev_seq_play = 0u, had_banner = 0u, prev_live = 0u;
+    uint32_t prev_step_count = 0xFFFFFFFFu;
+    uint8_t prev_seq_play = 0u, had_banner = 0u, prev_live = 0u;
     uint8_t prev_sub = 0u;
+    uint8_t prev_kled[27];
     int32_t e;
+
+    memset(prev_kled, 0xFFu, sizeof(prev_kled));
 
     apply_theme(0u);
     audio_ready = 0u;
@@ -2337,6 +2877,7 @@ static void app_main(void)
     skr_synth_init(&g_syn);
     skr_mod_init(&g_mod, 0x9E3779B9u);
 
+    scan_flash_slots();
     if (settings_load(&g_set, sizeof(g_set)) == 0 && g_set.ver == SKR_SAVE_VER) {
         if (g_set.ch > 16u) g_set.ch = 0u;
         if ((int8_t)g_set.oct < -2 || (int8_t)g_set.oct > 2) g_set.oct = 0u;
@@ -2346,8 +2887,8 @@ static void app_main(void)
         apply_theme(ui_theme);
         cur_preset = g_set.preset % SKR_NUM_PRESETS;
         skr_load_preset(&g_eng, cur_preset);
-        safe_load_user(g_set.user_slot);
     }
+    /* Boot with clean blank piano rolls ready for user composition (load slots via SAVE menu) */
     midi_ch = g_set.ch;
     clk_tempo = g_mod.bpm;
 
@@ -2399,10 +2940,19 @@ static void app_main(void)
             help_active = 0u;
             home_combo_used = 0u;
         }
+        if (home_held && (b & (1u << BTN_SEL))) {
+            home_combo_used = 1u;
+            sel_combo_used = 1u;
+            help_active = 0u;
+            viz_fullscreen ^= 1u;
+            viz_hud_ms = fm1_ms;
+            lcd_fill(0u, 0u, 240u, 240u, SK_BG);
+            dirty_hdr = dirty_stage = dirty_dock = 1u;
+        }
         if (home_held && down && !help_active) {
             for (k = 0u; k < 27u; k++) {
                 if ((down >> k) & 1u) {
-                    int32_t wi = key_to_white(k);
+                    int32_t wi = key_to_white(k), bi = key_to_black(k);
                     if (wi >= 0 && wi < 4) {
                         uint8_t bit = (uint8_t)(1u << (uint32_t)wi);
                         char msg[24], *p;
@@ -2425,6 +2975,15 @@ static void app_main(void)
                         viz_hud_ms = fm1_ms;
                         lcd_fill(0u, 0u, 240u, 240u, SK_BG);
                         home_combo_used = 1u;
+                    } else if (bi == 9) {
+                        uint32_t c_trk = (page == PAGE_SEQ && sub[PAGE_SEQ] < 4u) ? (sub[PAGE_SEQ] & 3u) : seq_last_trk;
+                        skr_mod_clear_track(&g_mod, c_trk);
+                        set_banner("TRACK CLEARED");
+                        home_combo_used = 1u;
+                    } else if (bi == 10) {
+                        skr_mod_clear_all(&g_mod);
+                        set_banner("ALL PATTERNS CLEARED");
+                        home_combo_used = 1u;
                     }
                     dirty_hdr = dirty_stage = dirty_dock = 1u;
                 }
@@ -2437,6 +2996,11 @@ static void app_main(void)
         if ((rel >> BTN_HOME) & 1u) {
             if (help_active) {
                 help_active = 0u;
+                lcd_fill(0u, 0u, 240u, 240u, SK_BG);
+                dirty_hdr = dirty_stage = dirty_dock = 1u;
+            } else if (save_menu_mode > 0u) {
+                save_menu_mode = (save_menu_mode == 2u) ? 1u : 0u;
+                save_del_arm = 0u;
                 lcd_fill(0u, 0u, 240u, 240u, SK_BG);
                 dirty_hdr = dirty_stage = dirty_dock = 1u;
             } else if (!home_combo_used) {
@@ -2454,6 +3018,138 @@ static void app_main(void)
         }
 
         if (b & (1u << BTN_SAVE)) save_combo_used = 0u;
+
+        /* Modal SAVE Project Manager & 8-Char User Name Editor */
+        if (save_menu_mode > 0u && !help_active && !home_held) {
+            uint8_t kled[27];
+            memset(kled, 0, sizeof(kled));
+            if ((b & (1u << BTN_PLAY))) {
+                if (g_mod.seq_playing) { g_mod.seq_playing = 0u; clock_stop(); }
+                else { skr_mod_start_seq(&g_mod); clock_start(); }
+            }
+            if (save_menu_mode == 1u) {
+                int32_t ke = fm1_enc_take(ENC_SELECT) + fm1_enc_take(ENC_KNOB1);
+                int32_t k2 = fm1_enc_take(ENC_KNOB2);
+                if (ke) {
+                    int32_t ns = ((int32_t)save_sel_slot + ke) & 7;
+                    save_sel_slot = (uint8_t)ns;
+                    save_del_arm = 0u;
+                    dirty_stage = 1u;
+                }
+                if (b & (1u << BTN_OCT_DOWN)) { save_sel_slot = (save_sel_slot + 7u) & 7u; save_del_arm = 0u; dirty_stage = 1u; }
+                if (b & (1u << BTN_OCT_UP))   { save_sel_slot = (save_sel_slot + 1u) & 7u; save_del_arm = 0u; dirty_stage = 1u; }
+                if (((down >> WHITE_KEYS[0]) & 1u) || k2 > 0) {
+                    if (safe_load_user(save_sel_slot)) {
+                        save_menu_mode = 0u;
+                        lcd_fill(0u, 0u, 240u, 240u, SK_BG);
+                        set_banner("PROJECT LOADED");
+                    } else {
+                        set_banner("SLOT IS EMPTY");
+                    }
+                    dirty_hdr = dirty_stage = dirty_dock = 1u;
+                } else if (((down >> WHITE_KEYS[1]) & 1u) || ((rel >> BTN_SAVE) & 1u) || ((rel >> BTN_SEL) & 1u)) {
+                    save_rename_only = 0u;
+                    save_del_arm = 0u;
+                    sanitize_name(edit_name, slot_used[save_sel_slot] ? slot_names[save_sel_slot] : cur_proj_name);
+                    name_cur = 0u;
+                    save_menu_mode = 2u;
+                    lcd_fill(0u, 0u, 240u, 240u, SK_BG);
+                    dirty_stage = 1u;
+                } else if ((down >> WHITE_KEYS[2]) & 1u) {
+                    init_new_project();
+                    save_menu_mode = 0u;
+                    lcd_fill(0u, 0u, 240u, 240u, SK_BG);
+                    set_banner("NEW BLANK PROJECT");
+                    dirty_hdr = dirty_stage = dirty_dock = 1u;
+                } else if ((down >> WHITE_KEYS[3]) & 1u) {
+                    save_rename_only = 1u;
+                    save_del_arm = 0u;
+                    sanitize_name(edit_name, cur_proj_name);
+                    name_cur = 0u;
+                    save_menu_mode = 2u;
+                    lcd_fill(0u, 0u, 240u, 240u, SK_BG);
+                    dirty_stage = 1u;
+                } else if ((down >> WHITE_KEYS[4]) & 1u) {
+                    if (!slot_used[save_sel_slot]) {
+                        set_banner("SLOT EMPTY");
+                    } else if (!save_del_arm) {
+                        save_del_arm = 1u;
+                        dirty_stage = 1u;
+                    } else {
+                        safe_delete_user(save_sel_slot);
+                        save_del_arm = 0u;
+                        dirty_stage = 1u;
+                    }
+                } else if ((down >> WHITE_KEYS[5]) & 1u) {
+                    save_menu_mode = 0u;
+                    save_del_arm = 0u;
+                    lcd_fill(0u, 0u, 240u, 240u, SK_BG);
+                    dirty_hdr = dirty_stage = dirty_dock = 1u;
+                }
+                for (k = 0u; k < 6u; k++) kled[WHITE_KEYS[k]] = 1u;
+                kled[WHITE_KEYS[4]] = save_del_arm ? 2u : 1u;
+            } else {
+                static const char *const TPL_NAMES[8] = {
+                    "GOM_01  ", "MINIMAL ", "DRKTECH ", "ACIDLAB ",
+                    "DUB_01  ", "IDM_01  ", "AMBIENT ", "LIVE_01 "
+                };
+                int32_t kc = fm1_enc_take(ENC_SELECT) + fm1_enc_take(ENC_KNOB1);
+                int32_t kp = fm1_enc_take(ENC_KNOB2);
+                if (kc) {
+                    edit_name[name_cur] = name_char_step(edit_name[name_cur], kc);
+                    dirty_stage = 1u;
+                }
+                if (kp) {
+                    int32_t np = ((int32_t)name_cur + (kp > 0 ? 1 : -1)) & 7;
+                    name_cur = (uint8_t)np;
+                    dirty_stage = 1u;
+                }
+                if (b & (1u << BTN_OCT_DOWN)) { name_cur = (name_cur + 7u) & 7u; dirty_stage = 1u; }
+                if (b & (1u << BTN_OCT_UP))   { name_cur = (name_cur + 1u) & 7u; dirty_stage = 1u; }
+                if ((down >> WHITE_KEYS[0]) & 1u) {
+                    edit_name[name_cur] = ' ';
+                    name_cur = (name_cur + 1u) & 7u;
+                    dirty_stage = 1u;
+                } else if ((down >> WHITE_KEYS[1]) & 1u) {
+                    name_tpl_idx = (uint8_t)((name_tpl_idx + 1u) & 7u);
+                    sanitize_name(edit_name, TPL_NAMES[name_tpl_idx]);
+                    dirty_stage = 1u;
+                } else if (((down >> WHITE_KEYS[15]) & 1u) || ((rel >> BTN_SAVE) & 1u) || ((rel >> BTN_SEL) & 1u)) {
+                    char msg[24], *mp;
+                    sanitize_name(cur_proj_name, edit_name);
+                    if (!save_rename_only) {
+                        safe_save_user(save_sel_slot);
+                        mp = put_str(msg, "SAVED ");
+                    } else {
+                        mp = put_str(msg, "NAME ");
+                    }
+                    put_str(mp, cur_proj_name);
+                    save_menu_mode = 0u;
+                    lcd_fill(0u, 0u, 240u, 240u, SK_BG);
+                    set_banner(msg);
+                    dirty_hdr = dirty_stage = dirty_dock = 1u;
+                }
+                kled[WHITE_KEYS[0]]  = 1u;
+                kled[WHITE_KEYS[1]]  = 1u;
+                kled[WHITE_KEYS[15]] = 2u;
+            }
+            fm1_led_key(BTN_SAVE, 1u);
+            fm1_led_key(BTN_HOME, 1u);
+            for (k = 0u; k < 27u; k++) {
+                if (kled[k] != prev_kled[k]) {
+                    set_key_led(KEY_LED(k), kled[k]);
+                    prev_kled[k] = kled[k];
+                }
+            }
+            if (save_menu_mode > 0u && (dirty_hdr || dirty_stage || dirty_dock)) {
+                draw_save_screen();
+                dirty_hdr = dirty_stage = dirty_dock = 0u;
+            } else if (save_menu_mode == 0u) {
+                draw_screen_full();
+                dirty_hdr = dirty_stage = dirty_dock = 0u;
+            }
+            continue;
+        }
         if (b & (1u << BTN_SEL))  sel_combo_used = 0u;
         if (b & (1u << BTN_FX))   fx_combo_used = 0u;
         if (b & (1u << BTN_EDIT)) edit_combo_used = 0u;
@@ -2588,7 +3284,7 @@ static void app_main(void)
             if ((down >> WHITE_KEYS[5]) & 1u) { g_mod.fill_active = 1u; dirty_stage = dirty_dock = 1u; }
             if ((up >> WHITE_KEYS[5]) & 1u)   { g_mod.fill_active = 0u; dirty_stage = dirty_dock = 1u; }
         } else if (!viz_fullscreen && page == PAGE_ARP && sub[PAGE_ARP] >= 1u && !fx_held && (down || up)) {
-            /* Drum Machine (FM-1 standard): B1-6=Select BD..PC, B7-11=Live FX, W1-6=Hit, W7-12=Acc, W13-16=Util */
+            /* Drum Machine (FM-1 standard): B1-6=Select BD..PC, B7-11=Live FX, W1-6=Hit, W7-12=Acc, W13-16=Mut/Sol/RndLn/RndKit */
             if (down) {
                 uint8_t mask = 0u, acc = 0u;
                 for (k = 0u; k < 27u; k++) {
@@ -2596,15 +3292,18 @@ static void app_main(void)
                         int32_t wi = key_to_white(k), bi = key_to_black(k);
                         if (bi >= 0 && bi < 6) {
                             seq_drum_lane = (uint8_t)bi;
+                            eucl_slot = (uint8_t)bi;
                             req_drum((uint8_t)(1u << bi), 0u);
                             dirty_stage = dirty_dock = 1u;
                         } else if (wi >= 0 && wi < 6) {
                             mask |= (uint8_t)(1u << (uint32_t)wi);
                             seq_drum_lane = (uint8_t)wi;
+                            eucl_slot = (uint8_t)wi;
                         } else if (wi >= 6 && wi < 12) {
                             uint32_t ln = (uint32_t)(wi - 6);
                             mask |= (uint8_t)(1u << ln); acc = 1u;
                             seq_drum_lane = (uint8_t)ln;
+                            eucl_slot = (uint8_t)ln;
                         } else if (wi == 12) {
                             g_drums.mute_mask ^= (uint8_t)(1u << seq_drum_lane);
                             dirty_stage = dirty_dock = 1u;
@@ -2618,13 +3317,16 @@ static void app_main(void)
                             }
                             dirty_stage = dirty_dock = 1u;
                         } else if (wi == 14) {
-                            g_drums.kit_id = (uint8_t)((g_drums.kit_id + 1u) % DRM_NUM_KITS);
+                            char msg[24], *mp = put_str(msg, "RND SND ");
+                            skr_drums_rand_voice(&g_drums, seq_drum_lane);
                             req_drum((uint8_t)(1u << seq_drum_lane), 0u);
-                            set_banner(KIT_NAME[g_drums.kit_id]);
+                            put_str(mp, LANE_NAME[seq_drum_lane % 6u]);
+                            set_banner(msg);
                             dirty_stage = dirty_dock = 1u;
                         } else if (wi == 15) {
-                            skr_mod_gen_track(&g_mod, 1u);
-                            set_banner("DRUM BEAT GEN!");
+                            skr_drums_rand_kit(&g_drums);
+                            req_drum((uint8_t)(1u << seq_drum_lane), 0u);
+                            set_banner("RANDOM KIT SOUND!");
                             dirty_stage = dirty_dock = 1u;
                         }
                     }
@@ -2632,38 +3334,38 @@ static void app_main(void)
                 if (mask) {
                     req_drum(mask, acc);
                     if (g_mod.live_rec && g_mod.seq_playing) {
-                        g_mod.drum_steps[g_mod.seq_step] |= (uint8_t)(mask | (acc ? DRM_BIT_ACC : 0u));
+                        uint8_t lbit;
+                        for (lbit = 0u; lbit < DRM_NUM_VOICES; lbit++) {
+                            if ((mask >> lbit) & 1u) {
+                                g_mod.drum_steps[g_mod.drm_step[lbit] & 63u] |= (uint8_t)((1u << lbit) | (acc ? DRM_BIT_ACC : 0u));
+                            }
+                        }
                     }
                     dirty_stage = dirty_dock = 1u;
                 }
             }
         } else if (!viz_fullscreen && page == PAGE_ENV && sub[PAGE_ENV] >= 2u && !fx_held && (down || up)) {
             /* Companion Synths (ENV 3..4 = Bass, ENV 5..6 = 3-Voice Poly Lead):
-             *   Bass: B1-5=Wave, B6=Acc Lock, B7-11=Live FX, W1-16=Gate/Slide Play
-             *   Lead: B1-6=Patch (SUPRSW..ORGAN), SEL=Chord Lock, B7-11=Live FX, W1-16=Poly Play */
+             *   Bass: B1-6=Wave (0..5), SEL=Rand Sound, B7-11=Live FX, W1-16=Gate/Slide Play
+             *   Lead: B1-6=Wave (0..5), SEL=Rand Sound, B7-11=Live FX, W1-16=Poly Play */
             uint8_t is_lead = (sub[PAGE_ENV] >= 4u) ? 1u : 0u;
-            uint8_t max_blk = is_lead ? 6 : 5;
             if (down) {
                 for (k = 0u; k < 27u; k++) {
                     if ((down >> k) & 1u) {
                         int32_t wi = key_to_white(k), bi = key_to_black(k);
-                        if (bi >= 0 && bi < max_blk) {
+                        if (bi >= 0 && bi < 6) {
                             if (!is_lead) {
                                 int32_t bn = 41 + (int32_t)g_eng.patch.transpose_st;
                                 if (bn < 24) bn = 24; else if (bn > 84) bn = 84;
-                                g_syn.bass_wave = (uint8_t)bi;
+                                g_syn.bass_wave = (uint8_t)(bi % SYN_NUM_BWAVES);
                                 req_bass_aud((uint8_t)bn, syn_acc_lock, 0u);
                             } else {
                                 int32_t ln = 65 + (int32_t)g_eng.patch.transpose_st;
                                 if (ln < 36) ln = 36; else if (ln > 100) ln = 100;
-                                g_syn.lead_wave = (uint8_t)bi;
+                                g_syn.lead_wave = (uint8_t)(bi % SYN_NUM_LWAVES);
                                 req_lead_aud((uint8_t)ln, syn_acc_lock);
                             }
                             dirty_stage = dirty_dock = 1u;
-                        } else if (!is_lead && bi == 5) {
-                            syn_acc_lock ^= 1u;
-                            set_banner(syn_acc_lock ? "BASS ACCENT ON" : "BASS ACCENT OFF");
-                            dirty_stage = 1u;
                         } else if (wi >= 0) {
                             int8_t q = scale_degree_semitone(wi - 7, g_mod.scale_id);
                             uint8_t had_prev = (syn_held_mask != 0u) ? 1u : 0u;
@@ -2676,8 +3378,9 @@ static void app_main(void)
                                 if (bn < 24) bn = 24; else if (bn > 84) bn = 84;
                                 req_bass((uint8_t)bn, syn_acc_lock, had_prev);
                                 if (g_mod.live_rec && g_mod.seq_playing) {
-                                    g_mod.bass_steps[g_mod.seq_step].note = q;
-                                    g_mod.bass_steps[g_mod.seq_step].flags = (uint8_t)(STEP_BASS_ACT | (syn_acc_lock ? STEP_BASS_ACC : 0u) | (had_prev ? STEP_BASS_SLIDE : 0u));
+                                    uint8_t bs_idx = g_mod.trk_step[2] & 63u;
+                                    g_mod.bass_steps[bs_idx].note = q;
+                                    g_mod.bass_steps[bs_idx].flags = (uint8_t)(STEP_BASS_ACT | (syn_acc_lock ? STEP_BASS_ACC : 0u) | (had_prev ? STEP_BASS_SLIDE : 0u));
                                 }
                             } else {
                                 int32_t ln = 65 + (int32_t)g_eng.patch.transpose_st + (int32_t)q;
@@ -2685,8 +3388,9 @@ static void app_main(void)
                                 lead_key_note[k] = (uint8_t)ln;
                                 req_lead((uint8_t)ln, syn_acc_lock);
                                 if (g_mod.live_rec && g_mod.seq_playing) {
-                                    g_mod.lead_steps[g_mod.seq_step].note = q;
-                                    g_mod.lead_steps[g_mod.seq_step].flags = (uint8_t)(STEP_LEAD_ACT | (syn_acc_lock ? STEP_LEAD_CHORD : 0u));
+                                    uint8_t ls_idx = g_mod.trk_step[3] & 63u;
+                                    g_mod.lead_steps[ls_idx].note = q;
+                                    g_mod.lead_steps[ls_idx].flags = (uint8_t)(STEP_LEAD_ACT | (syn_acc_lock ? STEP_LEAD_CHORD : 0u));
                                 }
                             }
                             dirty_stage = 1u;
@@ -2713,85 +3417,186 @@ static void app_main(void)
                     }
                 }
             }
-        } else if (!viz_fullscreen && page == PAGE_SEQ && !fx_held && (down || up)) {
-            if (sub[PAGE_SEQ] < 4u && down) {
+        } else if (!viz_fullscreen && page == PAGE_SEQ && !fx_held) {
+            if (sub[PAGE_SEQ] < 4u) {
                 uint32_t trk = sub[PAGE_SEQ] & 3u;
                 uint32_t bank_ofs = seq_bank * 16u;
                 seq_last_trk = (uint8_t)trk;
+                if (seq_hold_wi >= 0) {
+                    if (!((keys >> WHITE_KEYS[(uint32_t)seq_hold_wi]) & 1u)) {
+                        uint32_t h_abs = bank_ofs + (uint32_t)seq_hold_wi;
+                        if (!seq_hold_edit && seq_hold_was_act) {
+                            if (trk == 0u)      g_mod.steps[h_abs].active = 0u;
+                            else if (trk == 1u) g_mod.drum_steps[h_abs] &= (uint8_t)~(1u << seq_drum_lane);
+                            else if (trk == 2u) g_mod.bass_steps[h_abs].flags &= (uint8_t)~STEP_BASS_ACT;
+                            else                g_mod.lead_steps[h_abs].flags &= (uint8_t)~STEP_LEAD_ACT;
+                        }
+                        seq_hold_wi = -1;
+                        seq_hold_edit = 0u;
+                        dirty_stage = dirty_dock = 1u;
+                    } else if (!seq_hold_edit && (fm1_ms - seq_hold_ms >= 220u)) {
+                        seq_hold_edit = 1u;
+                        dirty_stage = dirty_dock = 1u;
+                    }
+                }
+                if (down) {
+                    for (k = 0u; k < 27u; k++) {
+                        if ((down >> k) & 1u) {
+                            int32_t wi = key_to_white(k), bi = key_to_black(k);
+                            if (wi >= 0) {
+                                uint32_t abs_s = bank_ofs + (uint32_t)wi;
+                                uint8_t cur_on = 0u;
+                                seq_step_ofs = (uint32_t)wi;
+                                if (trk == 0u)      cur_on = g_mod.steps[abs_s].active;
+                                else if (trk == 1u) cur_on = (uint8_t)((g_mod.drum_steps[abs_s] >> seq_drum_lane) & 1u);
+                                else if (trk == 2u) cur_on = (uint8_t)((g_mod.bass_steps[abs_s].flags & STEP_BASS_ACT) ? 1u : 0u);
+                                else                cur_on = (uint8_t)((g_mod.lead_steps[abs_s].flags & STEP_LEAD_ACT) ? 1u : 0u);
+
+                                seq_hold_wi = (int8_t)wi;
+                                seq_hold_ms = fm1_ms;
+                                seq_hold_edit = 0u;
+                                seq_hold_was_act = cur_on;
+                                if (!cur_on) {
+                                    if (trk == 0u)      g_mod.steps[abs_s].active = 1u;
+                                    else if (trk == 1u) g_mod.drum_steps[abs_s] |= (uint8_t)(1u << seq_drum_lane);
+                                    else if (trk == 2u) g_mod.bass_steps[abs_s].flags |= STEP_BASS_ACT;
+                                    else                g_mod.lead_steps[abs_s].flags |= STEP_LEAD_ACT;
+                                    audition_seq_step(trk, abs_s);
+                                }
+                                dirty_stage = dirty_dock = 1u;
+                            } else if (trk == 1u && bi >= 0 && bi < 6) {
+                                seq_drum_lane = (uint8_t)bi;
+                                eucl_slot = (uint8_t)bi;
+                                req_drum((uint8_t)(1u << (uint32_t)bi), 0u);
+                                dirty_stage = dirty_dock = 1u;
+                            } else if (trk != 1u && bi >= 0 && bi < 6) {
+                                uint32_t abs_s = bank_ofs + seq_step_ofs;
+                                static const int8_t PDELTA[4] = {-1, 1, -12, 12};
+                                if (bi < 4) {
+                                    int32_t dp = PDELTA[bi];
+                                    if (trk == 0u) {
+                                        int32_t nv = (int32_t)g_mod.steps[abs_s].note_offset + dp;
+                                        g_mod.steps[abs_s].note_offset = (int8_t)(nv < -24 ? -24 : (nv > 24 ? 24 : nv));
+                                        g_mod.steps[abs_s].active = 1u;
+                                    } else if (trk == 2u) {
+                                        int32_t nv = (int32_t)g_mod.bass_steps[abs_s].note + dp;
+                                        g_mod.bass_steps[abs_s].note = (int8_t)(nv < -12 ? -12 : (nv > 24 ? 24 : nv));
+                                        g_mod.bass_steps[abs_s].flags |= STEP_BASS_ACT;
+                                    } else {
+                                        int32_t nv = (int32_t)g_mod.lead_steps[abs_s].note + dp;
+                                        g_mod.lead_steps[abs_s].note = (int8_t)(nv < -12 ? -12 : (nv > 24 ? 24 : nv));
+                                        g_mod.lead_steps[abs_s].flags |= STEP_LEAD_ACT;
+                                    }
+                                    audition_seq_step(trk, abs_s);
+                                } else if (bi == 4) {
+                                    if (trk == 0u && seq_hold_edit) {
+                                        g_mod.steps[abs_s].prob = (uint8_t)((g_mod.steps[abs_s].prob + 1u) % 11u);
+                                    } else if (trk == 0u) g_mod.steps[abs_s].accent ^= 1u;
+                                    else if (trk == 2u) g_mod.bass_steps[abs_s].flags ^= STEP_BASS_SLIDE;
+                                    else                g_mod.lead_steps[abs_s].flags ^= STEP_LEAD_CHORD;
+                                    audition_seq_step(trk, abs_s);
+                                } else {
+                                    if (trk == 0u)      g_mod.steps[abs_s].stutter_lock = (uint8_t)((g_mod.steps[abs_s].stutter_lock + 1u) % 5u);
+                                    else if (trk == 2u) g_mod.bass_steps[abs_s].flags ^= STEP_BASS_ACC;
+                                    else                g_syn.lead_wave = (uint8_t)((g_syn.lead_wave + 1u) % SYN_NUM_LWAVES);
+                                    audition_seq_step(trk, abs_s);
+                                }
+                                dirty_stage = dirty_dock = 1u;
+                            }
+                        }
+                    }
+                }
+            } else if (sub[PAGE_SEQ] == 4u && down) {
+                /* SEQ 5/6 Euclid: B1-6=BD..PC, B7-9=SKRW/BASS/LEAD, B10=Rand Slot, B11=Clear Slot, W1-16=Manual Step */
+                uint32_t bank_ofs = seq_bank * 16u;
                 for (k = 0u; k < 27u; k++) {
                     if ((down >> k) & 1u) {
                         int32_t wi = key_to_white(k), bi = key_to_black(k);
-                        if (wi >= 0) {
+                        if (bi >= 0 && bi < (int32_t)SKR_EUCL_SLOTS) {
+                            eucl_slot = (uint8_t)bi;
+                            if (bi < 6) seq_drum_lane = (uint8_t)bi;
+                            eucl_slot_audition(eucl_slot);
+                            dirty_stage = dirty_dock = 1u;
+                        } else if (bi == 9) {
+                            char msg[24], *mp = put_str(msg, "RAND ");
+                            if (eucl_slot < 6u) skr_mod_rand_drum_lane(&g_mod, eucl_slot, g_mod.rand_density);
+                            else skr_mod_gen_track(&g_mod, (eucl_slot == 6u) ? 0u : ((eucl_slot == 7u) ? 2u : 3u));
+                            put_str(mp, EUCL_NAME[eucl_slot % SKR_EUCL_SLOTS]);
+                            set_banner(msg);
+                            dirty_stage = dirty_dock = 1u;
+                        } else if (bi == 10) {
+                            char msg[24], *mp = put_str(msg, "CLR ");
+                            if (eucl_slot < 6u) skr_mod_clear_drum_lane(&g_mod, eucl_slot);
+                            else skr_mod_clear_track(&g_mod, (eucl_slot == 6u) ? 0u : ((eucl_slot == 7u) ? 2u : 3u));
+                            g_mod.eucl[eucl_slot].enabled = 0u;
+                            put_str(mp, EUCL_NAME[eucl_slot % SKR_EUCL_SLOTS]);
+                            set_banner(msg);
+                            dirty_stage = dirty_dock = 1u;
+                        } else if (wi >= 0) {
                             uint32_t abs_s = bank_ofs + (uint32_t)wi;
-                            seq_step_ofs = (uint32_t)wi;
-                            if (trk == 0u)      g_mod.steps[abs_s].active ^= 1u;
-                            else if (trk == 1u) g_mod.drum_steps[abs_s] ^= (uint8_t)(1u << seq_drum_lane);
-                            else if (trk == 2u) g_mod.bass_steps[abs_s].flags ^= STEP_BASS_ACT;
-                            else                g_mod.lead_steps[abs_s].flags ^= STEP_LEAD_ACT;
-                            audition_seq_step(trk, abs_s);
-                            dirty_stage = dirty_dock = 1u;
-                        } else if (trk == 1u && bi >= 0 && bi < 6) {
-                            seq_drum_lane = (uint8_t)bi;
-                            req_drum((uint8_t)(1u << (uint32_t)bi), 0u);
-                            dirty_stage = dirty_dock = 1u;
-                        } else if (trk != 1u && bi >= 0 && bi < 6) {
-                            uint32_t abs_s = bank_ofs + seq_step_ofs;
-                            static const int8_t PDELTA[4] = {-1, 1, -12, 12};
-                            if (bi < 4) {
-                                int32_t dp = PDELTA[bi];
-                                if (trk == 0u) {
-                                    int32_t nv = (int32_t)g_mod.steps[abs_s].note_offset + dp;
-                                    g_mod.steps[abs_s].note_offset = (int8_t)(nv < -12 ? -12 : (nv > 12 ? 12 : nv));
-                                    g_mod.steps[abs_s].active = 1u;
-                                } else if (trk == 2u) {
-                                    int32_t nv = (int32_t)g_mod.bass_steps[abs_s].note + dp;
-                                    g_mod.bass_steps[abs_s].note = (int8_t)(nv < -12 ? -12 : (nv > 24 ? 24 : nv));
-                                    g_mod.bass_steps[abs_s].flags |= STEP_BASS_ACT;
-                                } else {
-                                    int32_t nv = (int32_t)g_mod.lead_steps[abs_s].note + dp;
-                                    g_mod.lead_steps[abs_s].note = (int8_t)(nv < -12 ? -12 : (nv > 24 ? 24 : nv));
-                                    g_mod.lead_steps[abs_s].flags |= STEP_LEAD_ACT;
-                                }
-                                audition_seq_step(trk, abs_s);
-                            } else if (bi == 4) {
-                                if (trk == 0u)      g_mod.steps[abs_s].accent ^= 1u;
-                                else if (trk == 2u) g_mod.bass_steps[abs_s].flags ^= STEP_BASS_SLIDE;
-                                else                g_mod.lead_steps[abs_s].flags ^= STEP_LEAD_CHORD;
-                                audition_seq_step(trk, abs_s);
-                            } else {
-                                if (trk == 0u)      g_mod.steps[abs_s].stutter_lock = (uint8_t)((g_mod.steps[abs_s].stutter_lock + 1u) % 5u);
-                                else if (trk == 2u) g_mod.bass_steps[abs_s].flags ^= STEP_BASS_ACC;
-                                else                g_syn.lead_wave = (uint8_t)((g_syn.lead_wave + 1u) % SYN_NUM_LWAVES);
-                                audition_seq_step(trk, abs_s);
-                            }
+                            g_mod.eucl[eucl_slot].enabled = 0u;
+                            if (eucl_slot < DRM_NUM_VOICES)      g_mod.drum_steps[abs_s] ^= (uint8_t)(1u << eucl_slot);
+                            else if (eucl_slot == 6u)            g_mod.steps[abs_s].active ^= 1u;
+                            else if (eucl_slot == 7u)            g_mod.bass_steps[abs_s].flags ^= STEP_BASS_ACT;
+                            else                                 g_mod.lead_steps[abs_s].flags ^= STEP_LEAD_ACT;
+                            if (eucl_slot_active(eucl_slot, abs_s)) eucl_slot_audition(eucl_slot);
                             dirty_stage = dirty_dock = 1u;
                         }
                     }
                 }
-            } else if (sub[PAGE_SEQ] >= 4u && down) {
-                /* SEQ 5/5 Tools: W1-4 actions, B1-5 target track SKRW/DRUM/BASS/LEAD/ALL */
+            } else if (sub[PAGE_SEQ] >= 5u && down) {
+                /* SEQ 6/6 Tools & Styles: B1-6=DR.LN, B7-11=SKRW/DRUM/BASS/LEAD/ALL, W1-8=Load Style, W9-16 Tools */
                 for (k = 0u; k < 27u; k++) {
                     if ((down >> k) & 1u) {
                         int32_t wi = key_to_white(k), bi = key_to_black(k);
-                        if (bi >= 0 && bi < 5) {
-                            seq_tool_trk = (uint8_t)bi;
+                        if (bi >= 0 && bi < 6) {
+                            seq_tool_tgt = 0u;
+                            seq_drum_lane = (uint8_t)bi;
+                            eucl_slot = (uint8_t)bi;
+                            req_drum((uint8_t)(1u << (uint32_t)bi), 0u);
                             dirty_stage = dirty_dock = 1u;
-                        } else if (wi == 0) {
-                            skr_mod_gen_track(&g_mod, seq_tool_trk);
-                            set_banner("PATTERN GENERATED!");
+                        } else if (bi >= 6 && bi < 11) {
+                            seq_tool_tgt = (uint8_t)(1 + (bi - 6));
                             dirty_stage = dirty_dock = 1u;
-                        } else if (wi == 1) {
-                            skr_mod_copy_bank(&g_mod, seq_tool_trk, seq_bank, -1);
-                            set_banner("BANK COPIED TO A..D");
+                        } else if (wi >= 0 && wi < 8) {
+                            skr_mod_load_style(&g_mod, &g_drums, (uint8_t)wi, 4u);
+                            set_banner(STYLE_NAME[wi % SKR_NUM_STYLES]);
                             dirty_stage = dirty_dock = 1u;
-                        } else if (wi == 2) {
-                            skr_mod_clear_track(&g_mod, seq_tool_trk);
-                            set_banner("TRACK CLEARED");
+                        } else if (wi == 8) {
+                            if (seq_tool_tgt == 0u) skr_mod_rand_drum_lane(&g_mod, seq_drum_lane, g_mod.rand_density);
+                            else skr_mod_gen_track(&g_mod, (uint32_t)(seq_tool_tgt - 1u));
+                            set_banner("PATTERN RANDOMIZED");
                             dirty_stage = dirty_dock = 1u;
-                        } else if (wi == 3) {
+                        } else if (wi == 9) {
+                            if (seq_tool_tgt == 0u) skr_mod_clear_drum_lane(&g_mod, seq_drum_lane);
+                            else skr_mod_clear_track(&g_mod, (uint32_t)(seq_tool_tgt - 1u));
+                            set_banner("CLEARED TARGET");
+                            dirty_stage = dirty_dock = 1u;
+                        } else if (wi == 10) {
+                            skr_mod_clear_all(&g_mod);
+                            set_banner("ALL PATTERNS CLEARED");
+                            dirty_stage = dirty_dock = 1u;
+                        } else if (wi == 11) {
+                            uint32_t cp_t = (seq_tool_tgt == 0u) ? 1u : (uint32_t)(seq_tool_tgt - 1u);
+                            skr_mod_copy_bank(&g_mod, cp_t, seq_bank, -1);
+                            set_banner("BANK COPIED A..D");
+                            dirty_stage = dirty_dock = 1u;
+                        } else if (wi == 12) {
                             g_mod.live_rec ^= 1u;
                             set_banner(g_mod.live_rec ? "LIVE OVERDUB ON" : "LIVE OVERDUB OFF");
                             dirty_hdr = dirty_stage = dirty_dock = 1u;
+                        } else if (wi == 13) {
+                            g_mod.bank_follow ^= 1u;
+                            set_banner(g_mod.bank_follow ? "BANK FOLLOW ON" : "BANK FOLLOW OFF");
+                            dirty_stage = dirty_dock = 1u;
+                        } else if (wi == 14) {
+                            skr_mod_sync_lengths(&g_mod, g_mod.pat_len);
+                            set_banner("SYNCED ALL LENGTHS");
+                            dirty_stage = dirty_dock = 1u;
+                        } else if (wi == 15) {
+                            skr_mod_gen_track(&g_mod, 4u);
+                            set_banner("FULL GROOVE RAND!");
+                            dirty_stage = dirty_dock = 1u;
                         }
                     }
                 }
@@ -2883,14 +3688,28 @@ static void app_main(void)
                 dirty_stage = dirty_dock = 1u;
             } else if ((page == PAGE_ARP && sub[PAGE_ARP] >= 1u) ||
                        (page == PAGE_ENV && sub[PAGE_ENV] >= 2u) ||
-                       (page == PAGE_SEQ && sub[PAGE_SEQ] == 4u)) {
+                       (page == PAGE_SEQ && sub[PAGE_SEQ] >= 5u)) {
                 g_mod.live_rec ^= 1u;
                 set_banner(g_mod.live_rec ? "LIVE OVERDUB ON" : "LIVE OVERDUB OFF");
                 dirty_hdr = dirty_stage = dirty_dock = 1u;
+            } else if (page == PAGE_SEQ && sub[PAGE_SEQ] == 4u) {
+                char msg[24], *mp = put_str(msg, "RAND ");
+                if (eucl_slot < 6u) skr_mod_rand_drum_lane(&g_mod, eucl_slot, g_mod.rand_density);
+                else skr_mod_gen_track(&g_mod, (eucl_slot == 6u) ? 0u : ((eucl_slot == 7u) ? 2u : 3u));
+                put_str(mp, EUCL_NAME[eucl_slot % SKR_EUCL_SLOTS]);
+                set_banner(msg);
+                dirty_stage = dirty_dock = 1u;
             } else if (page == PAGE_SEQ) {
                 uint32_t trk = sub[PAGE_SEQ] & 3u;
-                skr_mod_gen_track(&g_mod, trk);
-                set_banner("TRACK PATTERN GEN!");
+                if (trk == 1u) {
+                    char msg[24], *mp = put_str(msg, "RAND ");
+                    skr_mod_rand_drum_lane(&g_mod, seq_drum_lane, g_mod.rand_density);
+                    put_str(mp, LANE_NAME[seq_drum_lane % 6u]);
+                    set_banner(msg);
+                } else {
+                    skr_mod_gen_track(&g_mod, trk);
+                    set_banner("TRACK PATTERN GEN!");
+                }
                 dirty_stage = dirty_dock = 1u;
             } else {
                 g_eng.morph_active ^= 1u;
@@ -2899,18 +3718,14 @@ static void app_main(void)
             }
         }
         if (((rel >> BTN_SEL) & 1u) && !sel_combo_used) {
-            if (viz_fullscreen) {
-                viz_fullscreen = 0u;
-                lcd_fill(0u, 0u, 240u, 240u, SK_BG);
-            } else if (page == PAGE_HOME && sub[PAGE_HOME] == 0u) {
-                viz_fullscreen = 1u;
-                viz_hud_ms = fm1_ms;
-                lcd_fill(0u, 0u, 240u, 240u, SK_BG);
+            if (viz_fullscreen || (page == PAGE_HOME && sub[PAGE_HOME] != 3u)) {
+                char msg[20], *mp = put_str(msg, "VIZ: ");
+                g_set.viz_mode = (uint8_t)((g_set.viz_mode + 1u) % VIZ_COUNT);
+                put_str(mp, VIZ_NAME[g_set.viz_mode % VIZ_COUNT]);
+                set_banner(msg);
             } else if (page == PAGE_HOME && sub[PAGE_HOME] == 3u) {
                 skr_randomize(&g_eng, (int)edit_fn);
                 set_banner("BAR RANDOMIZED");
-            } else if (page == PAGE_HOME) {
-                g_set.viz_mode = (uint8_t)((g_set.viz_mode + 1u) % VIZ_COUNT);
             } else if (page == PAGE_ARP) {
                 if (sub[PAGE_ARP] == 0u) {
                     chord_latch ^= 1u;
@@ -2919,6 +3734,17 @@ static void app_main(void)
                         sync_held_mask();
                     }
                     set_banner(chord_latch ? "CHORD LATCH ON" : "CHORD LATCH OFF");
+                } else if (sub[PAGE_ARP] == 1u) {
+                    req_drum((uint8_t)(1u << seq_drum_lane), 0u);
+                } else if (sub[PAGE_ARP] == 2u) {
+                    skr_drums_rand_voice(&g_drums, seq_drum_lane);
+                    req_drum((uint8_t)(1u << seq_drum_lane), 0u);
+                    set_banner("RND VOICE SOUND");
+                } else if (sub[PAGE_ARP] == 4u) {
+                    uint8_t ln = (uint8_t)(seq_drum_lane % DRM_NUM_VOICES);
+                    g_mod.eucl[ln].enabled ^= 1u;
+                    if (g_mod.eucl[ln].enabled) skr_euclid_apply(&g_mod, ln);
+                    set_banner(g_mod.eucl[ln].enabled ? "EUCLID ON" : "EUCLID OFF");
                 } else {
                     req_drum((uint8_t)(1u << seq_drum_lane), 0u);
                 }
@@ -2930,20 +3756,43 @@ static void app_main(void)
             } else if (page == PAGE_LFO) {
                 sub[PAGE_LFO] = (uint8_t)((sub[PAGE_LFO] + 1u) % SUB_COUNT[PAGE_LFO]);
             } else if (page == PAGE_ENV) {
-                if (sub[PAGE_ENV] == 2u || sub[PAGE_ENV] == 3u) {
+                if (sub[PAGE_ENV] == 2u) {
+                    int32_t bn = 41 + (int32_t)g_eng.patch.transpose_st;
+                    if (bn < 24) bn = 24; else if (bn > 84) bn = 84;
+                    skr_synth_rand_bass(&g_syn);
+                    req_bass_aud((uint8_t)bn, syn_acc_lock, 0u);
+                    set_banner("RND BASS SOUND!");
+                } else if (sub[PAGE_ENV] == 3u) {
                     syn_acc_lock ^= 1u;
                     set_banner(syn_acc_lock ? "BASS ACCENT ON" : "BASS ACCENT OFF");
-                } else if (sub[PAGE_ENV] >= 4u) {
+                } else if (sub[PAGE_ENV] == 4u) {
+                    int32_t ln = 65 + (int32_t)g_eng.patch.transpose_st;
+                    if (ln < 36) ln = 36; else if (ln > 100) ln = 100;
+                    skr_synth_rand_lead(&g_syn);
+                    req_lead_aud((uint8_t)ln, syn_acc_lock);
+                    set_banner("RND LEAD SOUND!");
+                } else if (sub[PAGE_ENV] >= 5u) {
                     syn_acc_lock ^= 1u;
                     set_banner(syn_acc_lock ? "LEAD CHORD ON" : "LEAD CHORD OFF");
                 } else {
                     sub[PAGE_ENV] = (uint8_t)((sub[PAGE_ENV] + 1u) % SUB_COUNT[PAGE_ENV]);
                 }
             } else if (page == PAGE_SEQ) {
-                if (sub[PAGE_SEQ] == 4u) {
-                    seq_tool_trk = (uint8_t)((seq_tool_trk + 1u) % 5u);
+                if (seq_hold_edit && seq_hold_wi >= 0 && sub[PAGE_SEQ] < 4u) {
+                    uint32_t hs = seq_bank * 16u + (uint32_t)seq_hold_wi;
+                    if (sub[PAGE_SEQ] == 0u) g_mod.steps[hs].accent ^= 1u;
+                    else if (sub[PAGE_SEQ] == 1u) g_mod.drum_plock[hs].prob = 0u;
+                    else if (sub[PAGE_SEQ] == 2u) g_mod.bass_steps[hs].prob = 0u;
+                    else g_mod.lead_steps[hs].prob = 0u;
+                } else if (sub[PAGE_SEQ] == 4u) {
+                    g_mod.eucl[eucl_slot].enabled ^= 1u;
+                    if (g_mod.eucl[eucl_slot].enabled) skr_euclid_apply(&g_mod, eucl_slot);
+                    set_banner(g_mod.eucl[eucl_slot].enabled ? "EUCLID ON" : "EUCLID OFF");
+                } else if (sub[PAGE_SEQ] >= 5u) {
+                    seq_tool_tgt = (uint8_t)((seq_tool_tgt + 1u) % 6u);
                 } else if ((sub[PAGE_SEQ] & 3u) == 1u) {
                     seq_drum_lane = (uint8_t)((seq_drum_lane + 1u) % DRM_NUM_VOICES);
+                    eucl_slot = seq_drum_lane;
                     req_drum((uint8_t)(1u << seq_drum_lane), 0u);
                 } else if ((sub[PAGE_SEQ] & 3u) == 0u) {
                     g_mod.steps[seq_bank * 16u + seq_step_ofs].accent ^= 1u;
@@ -2957,8 +3806,13 @@ static void app_main(void)
             dirty_hdr = dirty_stage = dirty_dock = 1u;
         }
         if (((rel >> BTN_SAVE) & 1u) && !save_combo_used) {
-            safe_save_user(g_set.user_slot);
-            set_banner("SAVED TO FLASH!");
+            save_sel_slot = g_set.user_slot & 7u;
+            save_del_arm = 0u;
+            save_menu_mode = 1u;
+            lcd_fill(0u, 0u, 240u, 240u, SK_BG);
+            draw_save_screen();
+            dirty_hdr = dirty_stage = dirty_dock = 0u;
+            continue;
         }
 
         /* Encoders */
@@ -2992,16 +3846,13 @@ static void app_main(void)
             } else if (page == PAGE_SEQ && sub[PAGE_SEQ] < 4u) {
                 seq_step_ofs = (uint32_t)(((int32_t)seq_step_ofs + e + 16) & 15);
                 dirty_stage = dirty_dock = 1u;
-            } else if (page == PAGE_SEQ && sub[PAGE_SEQ] >= 4u) {
-                seq_tool_trk = (uint8_t)enc_step(seq_tool_trk, e, 1, 0, 4);
+            } else if (page == PAGE_SEQ && sub[PAGE_SEQ] == 4u) {
+                eucl_slot = (uint8_t)(((int32_t)eucl_slot + e + (int32_t)SKR_EUCL_SLOTS) % (int32_t)SKR_EUCL_SLOTS);
+                if (eucl_slot < DRM_NUM_VOICES) seq_drum_lane = eucl_slot;
                 dirty_stage = dirty_dock = 1u;
-            } else if (page == PAGE_ARP && sub[PAGE_ARP] >= 1u) {
-                seq_drum_lane = (uint8_t)enc_step(seq_drum_lane, e, 1, 0, (int32_t)DRM_NUM_VOICES - 1);
-                req_drum((uint8_t)(1u << seq_drum_lane), 0u);
+            } else if (page == PAGE_SEQ && sub[PAGE_SEQ] >= 5u) {
+                seq_tool_tgt = (uint8_t)(((int32_t)seq_tool_tgt + e + 6) % 6);
                 dirty_stage = dirty_dock = 1u;
-            } else if (page == PAGE_HOME && sub[PAGE_HOME] == 0u) {
-                g_set.viz_mode = (uint8_t)(((int32_t)g_set.viz_mode + e + (int32_t)VIZ_COUNT) % (int32_t)VIZ_COUNT);
-                dirty_stage = 1u;
             } else {
                 int32_t ns = ((int32_t)sub[page] + e) % (int32_t)SUB_COUNT[page];
                 if (ns < 0) ns += (int32_t)SUB_COUNT[page];
@@ -3128,35 +3979,48 @@ static void app_main(void)
                     } else if (sp == 2u) {
                         if (k1) {
                             int32_t bn = 41 + (int32_t)g_eng.patch.transpose_st;
+                            uint8_t bp = (uint8_t)enc_step(g_syn.bass_preset, k1, 1, 0, (int32_t)SYN_NUM_BPRESETS - 1);
                             if (bn < 24) bn = 24; else if (bn > 84) bn = 84;
-                            g_syn.bass_wave = (uint8_t)enc_step(g_syn.bass_wave, k1, 1, 0, (int32_t)SYN_NUM_BWAVES - 1);
-                            req_bass_aud((uint8_t)bn, 0u, 0u);
+                            skr_synth_load_bass_preset(&g_syn, bp);
+                            req_bass_aud((uint8_t)bn, syn_acc_lock, 0u);
                         }
-                        g_syn.bass_cut      = (uint16_t)enc_step(g_syn.bass_cut,      k2, 20, 0, 1023);
-                        g_syn.bass_res      = (uint16_t)enc_step(g_syn.bass_res,      k3, 20, 0, 1023);
-                        g_syn.bass_fenv_amt = (uint16_t)enc_step(g_syn.bass_fenv_amt, k4, 24, 0, 1023);
+                        if (k2) {
+                            int32_t bn = 41 + (int32_t)g_eng.patch.transpose_st;
+                            if (bn < 24) bn = 24; else if (bn > 84) bn = 84;
+                            g_syn.bass_wave = (uint8_t)enc_step(g_syn.bass_wave, k2, 1, 0, (int32_t)SYN_NUM_BWAVES - 1);
+                            req_bass_aud((uint8_t)bn, syn_acc_lock, 0u);
+                        }
+                        g_syn.bass_cut = (uint16_t)enc_step(g_syn.bass_cut, k3, 20, 0, 1023);
+                        g_syn.bass_res = (uint16_t)enc_step(g_syn.bass_res, k4, 20, 0, 1023);
                     } else if (sp == 3u) {
-                        g_syn.bass_atk = (uint16_t)enc_step(g_syn.bass_atk, k1, 20, 0, 1023);
-                        g_syn.bass_dec = (uint16_t)enc_step(g_syn.bass_dec, k2, 20, 0, 1023);
-                        g_syn.bass_sus = (uint16_t)enc_step(g_syn.bass_sus, k3, 20, 0, 1023);
-                        g_syn.bass_sub = (uint16_t)enc_step(g_syn.bass_sub, k4, 24, 0, 1023);
+                        g_syn.bass_fenv_amt = (uint16_t)enc_step(g_syn.bass_fenv_amt, k1, 24, 0, 1023);
+                        g_syn.bass_dec      = (uint16_t)enc_step(g_syn.bass_dec,      k2, 20, 0, 1023);
+                        g_syn.bass_sus      = (uint16_t)enc_step(g_syn.bass_sus,      k3, 20, 0, 1023);
+                        g_syn.bass_sub      = (uint16_t)enc_step(g_syn.bass_sub,      k4, 24, 0, 1023);
                     } else if (sp == 4u) {
                         if (k1) {
                             int32_t ln = 65 + (int32_t)g_eng.patch.transpose_st;
+                            uint8_t lp = (uint8_t)enc_step(g_syn.lead_preset, k1, 1, 0, (int32_t)SYN_NUM_LPRESETS - 1);
                             if (ln < 36) ln = 36; else if (ln > 100) ln = 100;
-                            g_syn.lead_wave = (uint8_t)enc_step(g_syn.lead_wave, k1, 1, 0, (int32_t)SYN_NUM_LWAVES - 1);
+                            skr_synth_load_lead_preset(&g_syn, lp);
                             req_lead_aud((uint8_t)ln, syn_acc_lock);
                         }
-                        g_syn.lead_cut = (uint16_t)enc_step(g_syn.lead_cut, k2, 20, 0, 1023);
-                        g_syn.lead_res = (uint16_t)enc_step(g_syn.lead_res, k3, 20, 0, 1023);
-                        g_syn.lead_det = (uint16_t)enc_step(g_syn.lead_det, k4, 20, 0, 1023);
+                        if (k2) {
+                            int32_t ln = 65 + (int32_t)g_eng.patch.transpose_st;
+                            if (ln < 36) ln = 36; else if (ln > 100) ln = 100;
+                            g_syn.lead_wave = (uint8_t)enc_step(g_syn.lead_wave, k2, 1, 0, (int32_t)SYN_NUM_LWAVES - 1);
+                            req_lead_aud((uint8_t)ln, syn_acc_lock);
+                        }
+                        g_syn.lead_cut = (uint16_t)enc_step(g_syn.lead_cut, k3, 20, 0, 1023);
+                        g_syn.lead_res = (uint16_t)enc_step(g_syn.lead_res, k4, 20, 0, 1023);
                     } else {
-                        g_syn.lead_atk      = (uint16_t)enc_step(g_syn.lead_atk,      k1, 20, 0, 1023);
-                        g_syn.lead_rel      = (uint16_t)enc_step(g_syn.lead_rel,      k2, 20, 0, 1023);
-                        g_syn.lead_fenv_amt = (uint16_t)enc_step(g_syn.lead_fenv_amt, k3, 24, 0, 1023);
-                        g_syn.lead_lvl      = (uint16_t)enc_step(g_syn.lead_lvl,      k4, 24, 0, 1023);
+                        g_syn.lead_det      = (uint16_t)enc_step(g_syn.lead_det,      k1, 20, 0, 1023);
+                        g_syn.lead_atk      = (uint16_t)enc_step(g_syn.lead_atk,      k2, 20, 0, 1023);
+                        g_syn.lead_rel      = (uint16_t)enc_step(g_syn.lead_rel,      k3, 20, 0, 1023);
+                        g_syn.lead_fenv_amt = (uint16_t)enc_step(g_syn.lead_fenv_amt, k4, 24, 0, 1023);
                     }
                 } else if (page == PAGE_ARP) {
+                    uint8_t ln = (uint8_t)(seq_drum_lane % DRM_NUM_VOICES);
                     if (sp == 0u) {
                         g_mod.arp.mode    = (uint8_t)enc_step(g_mod.arp.mode,    k1, 1, 0, 5);
                         g_mod.arp.div_idx = (uint8_t)enc_step(g_mod.arp.div_idx, k2, 1, 0, 3);
@@ -3165,54 +4029,121 @@ static void app_main(void)
                         g_set.scale_id    = g_mod.scale_id;
                     } else if (sp == 1u) {
                         if (k1) {
-                            g_drums.kit_id = (uint8_t)enc_step(g_drums.kit_id, k1, 1, 0, (int32_t)DRM_NUM_KITS - 1);
-                            req_drum((uint8_t)(1u << seq_drum_lane), 0u);
+                            uint8_t nk = (uint8_t)enc_step(g_drums.kit_id, k1, 1, 0, (int32_t)DRM_NUM_KITS - 1);
+                            skr_drums_load_kit(&g_drums, nk);
+                            req_drum((uint8_t)(1u << ln), 0u);
                         }
                         if (k2) {
                             seq_drum_lane = (uint8_t)enc_step(seq_drum_lane, k2, 1, 0, 5);
-                            req_drum((uint8_t)(1u << seq_drum_lane), 0u);
+                            eucl_slot = seq_drum_lane;
+                            ln = seq_drum_lane;
+                            req_drum((uint8_t)(1u << ln), 0u);
                         }
-                        g_drums.bd_punch = (uint16_t)enc_step(g_drums.bd_punch, k3, 24, 0, 1023);
-                        g_drums.bd_decay = (uint16_t)enc_step(g_drums.bd_decay, k4, 24, 0, 1023);
-                    } else if (sp == 2u) {
-                        g_drums.bd_lvl   = (uint16_t)enc_step(g_drums.bd_lvl,   k1, 24, 0, 1023);
-                        g_drums.sd_lvl   = (uint16_t)enc_step(g_drums.sd_lvl,   k2, 24, 0, 1023);
-                        g_drums.hat_lvl  = (uint16_t)enc_step(g_drums.hat_lvl,  k3, 24, 0, 1023);
-                        g_drums.perc_lvl = (uint16_t)enc_step(g_drums.perc_lvl, k4, 24, 0, 1023);
-                    } else {
-                        g_drums.sd_snap    = (uint16_t)enc_step(g_drums.sd_snap,    k1, 24, 0, 1023);
-                        g_drums.hat_tone   = (uint16_t)enc_step(g_drums.hat_tone,   k2, 24, 0, 1023);
-                        g_drums.drive      = (uint16_t)enc_step(g_drums.drive,      k3, 24, 0, 1023);
+                        g_mod.drm_len[ln]  = (uint8_t)enc_step(g_mod.drm_len[ln],  k3, 1, 1, 64);
+                        g_mod.eucl[ln].steps = g_mod.drm_len[ln];
                         g_drums.master_lvl = (uint16_t)enc_step(g_drums.master_lvl, k4, 24, 0, 1023);
+                    } else if (sp == 2u) {
+                        g_drums.v_tune[ln]  = (uint16_t)enc_step(g_drums.v_tune[ln],  k1, 24, 0, 1023);
+                        g_drums.v_decay[ln] = (uint16_t)enc_step(g_drums.v_decay[ln], k2, 24, 0, 1023);
+                        g_drums.v_tone[ln]  = (uint16_t)enc_step(g_drums.v_tone[ln],  k3, 24, 0, 1023);
+                        g_drums.v_lvl[ln]   = (uint16_t)enc_step(g_drums.v_lvl[ln],   k4, 24, 0, 1023);
+                    } else if (sp == 3u) {
+                        g_drums.tune      = (uint16_t)enc_step(g_drums.tune,      k1, 24, 0, 1023);
+                        g_drums.drive     = (uint16_t)enc_step(g_drums.drive,     k2, 24, 0, 1023);
+                        g_drums.sidechain = (uint16_t)enc_step(g_drums.sidechain, k3, 24, 0, 1023);
+                        g_drums.to_fx     = (uint8_t)enc_step(g_drums.to_fx,      k4, 1, 0, 1);
+                    } else {
+                        skr_euclid_t *eq = &g_mod.eucl[ln];
+                        if (k1) {
+                            eq->enabled = (uint8_t)enc_step(eq->enabled, k1, 1, 0, 1);
+                            if (eq->enabled) skr_euclid_apply(&g_mod, ln);
+                        }
+                        if (k2 || k3 || k4) {
+                            eq->steps  = (uint8_t)enc_step(eq->steps,  k3, 1, 1, 64);
+                            eq->pulses = (uint8_t)enc_step(eq->pulses, k2, 1, 0, (int32_t)eq->steps);
+                            if (eq->pulses > eq->steps) eq->pulses = eq->steps;
+                            eq->rot    = (uint8_t)enc_step(eq->rot,    k4, 1, 0, (int32_t)(eq->steps > 1u ? eq->steps - 1u : 0u));
+                            eq->enabled = 1u;
+                            skr_euclid_apply(&g_mod, ln);
+                        }
                     }
                 } else if (page == PAGE_SEQ) {
                     uint32_t abs_s = seq_bank * 16u + seq_step_ofs;
                     if (sp < 4u) seq_last_trk = sp;
-                    if (sp == 0u) {
+                    if (sp < 4u && seq_hold_wi >= 0) {
+                        uint32_t hs = seq_bank * 16u + (uint32_t)seq_hold_wi;
+                        seq_hold_edit = 1u;
+                        if (sp == 0u) {
+                            skr_seq_step_t *sq = &g_mod.steps[hs];
+                            sq->active       = 1u;
+                            sq->note_offset  = (int8_t)enc_step(sq->note_offset,  k1, 1, -24, 24);
+                            sq->gate         = (uint8_t)enc_step(sq->gate,        k2, 1, 0, 5);
+                            sq->flow_lock    = (int16_t)enc_step(sq->flow_lock,   k3, 32, -1, 1023);
+                            sq->stutter_lock = (uint8_t)enc_step(sq->stutter_lock,k4, 1, 0, 4);
+                        } else if (sp == 1u) {
+                            skr_drum_plock_t *dp = &g_mod.drum_plock[hs];
+                            dp->vel     = (uint8_t)enc_step(dp->vel,     k1, 1, 0, 3);
+                            dp->ratchet = (uint8_t)enc_step(dp->ratchet, k2, 1, 0, 3);
+                            dp->pitch   = (int8_t)enc_step(dp->pitch,    k3, 1, -12, 12);
+                            dp->prob    = (uint8_t)enc_step(dp->prob,    k4, 1, 0, 10);
+                            if (k1 || k3) {
+                                uint8_t dmask = g_mod.drum_steps[hs] ? g_mod.drum_steps[hs] : (uint8_t)(1u << (seq_drum_lane % 6u));
+                                req_drum_plock(dmask, dp->vel, dp->pitch);
+                            }
+                        } else if (sp == 2u) {
+                            skr_bass_step_t *bs = &g_mod.bass_steps[hs];
+                            bs->flags |= STEP_BASS_ACT;
+                            bs->note = (int8_t)enc_step(bs->note, k1, 1, -12, 24);
+                            bs->gate = (uint8_t)enc_step(bs->gate, k2, 1, 0, 5);
+                            if (k3) {
+                                uint8_t bm = (uint8_t)(((bs->flags & STEP_BASS_SLIDE) ? 1u : 0u) | ((bs->flags & STEP_BASS_ACC) ? 2u : 0u));
+                                bm = (uint8_t)enc_step(bm, k3, 1, 0, 3);
+                                bs->flags = (uint8_t)((bs->flags & ~(STEP_BASS_SLIDE | STEP_BASS_ACC)) |
+                                            ((bm & 1u) ? STEP_BASS_SLIDE : 0u) | ((bm & 2u) ? STEP_BASS_ACC : 0u));
+                            }
+                            bs->prob = (uint8_t)enc_step(bs->prob, k4, 1, 0, 10);
+                            if (k1 || k3) audition_seq_step(2u, hs);
+                        } else {
+                            skr_lead_step_t *ls = &g_mod.lead_steps[hs];
+                            ls->flags |= STEP_LEAD_ACT;
+                            ls->note = (int8_t)enc_step(ls->note, k1, 1, -12, 24);
+                            ls->gate = (uint8_t)enc_step(ls->gate, k2, 1, 0, 5);
+                            if (k3) {
+                                if (enc_step((ls->flags & STEP_LEAD_CHORD) ? 1 : 0, k3, 1, 0, 1)) ls->flags |= STEP_LEAD_CHORD;
+                                else ls->flags &= (uint8_t)~STEP_LEAD_CHORD;
+                            }
+                            ls->prob = (uint8_t)enc_step(ls->prob, k4, 1, 0, 10);
+                            if (k1 || k3) audition_seq_step(3u, hs);
+                        }
+                    } else if (sp == 0u) {
                         skr_seq_step_t *st = &g_mod.steps[abs_s];
                         if (k1) {
                             int32_t nv = enc_step(st->active, k1, 1, 0, 1);
                             st->active = (uint8_t)nv;
                             if (nv) { trig_env_req = 1u; RING_PUBLISH(); }
                         }
-                        st->note_offset  = (int8_t)enc_step(st->note_offset,   k2, 1, -12, 12);
-                        st->flow_lock    = (int16_t)enc_step(st->flow_lock,    k3, 32, -1, 1023);
-                        st->stutter_lock = (uint8_t)enc_step(st->stutter_lock, k4, 1, 0, 4);
+                        st->note_offset = (int8_t)enc_step(st->note_offset, k2, 1, -12, 12);
+                        st->flow_lock   = (int16_t)enc_step(st->flow_lock,  k3, 32, -1, 1023);
+                        g_mod.trk_len[0] = (uint8_t)enc_step(g_mod.trk_len[0], k4, 1, 1, 64);
                     } else if (sp == 1u) {
+                        uint8_t ln;
                         if (k1) {
                             seq_drum_lane = (uint8_t)enc_step(seq_drum_lane, k1, 1, 0, 5);
+                            eucl_slot = seq_drum_lane;
                             req_drum((uint8_t)(1u << seq_drum_lane), 0u);
                         }
+                        ln = (uint8_t)(seq_drum_lane % DRM_NUM_VOICES);
                         if (k2 > 0) {
-                            g_mod.drum_steps[abs_s] |= (uint8_t)(1u << seq_drum_lane);
-                            req_drum((uint8_t)(1u << seq_drum_lane),
+                            g_mod.drum_steps[abs_s] |= (uint8_t)(1u << ln);
+                            req_drum((uint8_t)(1u << ln),
                                      (uint8_t)((g_mod.drum_steps[abs_s] & DRM_BIT_ACC) ? 1u : 0u));
                         } else if (k2 < 0) {
-                            g_mod.drum_steps[abs_s] &= (uint8_t)~(1u << seq_drum_lane);
+                            g_mod.drum_steps[abs_s] &= (uint8_t)~(1u << ln);
                         }
                         if (k3 > 0)      g_mod.drum_steps[abs_s] |= (uint8_t)DRM_BIT_ACC;
                         else if (k3 < 0) g_mod.drum_steps[abs_s] &= (uint8_t)~DRM_BIT_ACC;
-                        if (k4)          g_drums.mute_mask = (uint8_t)enc_step(g_drums.mute_mask, k4, 1, 0, 63);
+                        g_mod.drm_len[ln] = (uint8_t)enc_step(g_mod.drm_len[ln], k4, 1, 1, 64);
+                        g_mod.eucl[ln].steps = g_mod.drm_len[ln];
                     } else if (sp == 2u) {
                         skr_bass_step_t *bs = &g_mod.bass_steps[abs_s];
                         if (k1 > 0)      bs->flags |= STEP_BASS_ACT;
@@ -3220,13 +4151,12 @@ static void app_main(void)
                         bs->note = (int8_t)enc_step(bs->note, k2, 1, -12, 24);
                         if (k3 > 0)      bs->flags |= STEP_BASS_SLIDE;
                         else if (k3 < 0) bs->flags &= (uint8_t)~STEP_BASS_SLIDE;
-                        if (k4 > 0)      bs->flags |= STEP_BASS_ACC;
-                        else if (k4 < 0) bs->flags &= (uint8_t)~STEP_BASS_ACC;
+                        g_mod.trk_len[2] = (uint8_t)enc_step(g_mod.trk_len[2], k4, 1, 1, 64);
                         if ((k1 > 0 || k2) && (bs->flags & STEP_BASS_ACT)) {
                             int32_t bn = 41 + (int32_t)g_eng.patch.transpose_st + (int32_t)bs->note;
                             if (bn < 24) bn = 24; else if (bn > 84) bn = 84;
-                            req_bass((uint8_t)bn, (uint8_t)((bs->flags & STEP_BASS_ACC) ? 1u : 0u),
-                                     (uint8_t)((bs->flags & STEP_BASS_SLIDE) ? 1u : 0u));
+                            req_bass_aud((uint8_t)bn, (uint8_t)((bs->flags & STEP_BASS_ACC) ? 1u : 0u),
+                                         (uint8_t)((bs->flags & STEP_BASS_SLIDE) ? 1u : 0u));
                         }
                     } else if (sp == 3u) {
                         skr_lead_step_t *ls = &g_mod.lead_steps[abs_s];
@@ -3235,17 +4165,34 @@ static void app_main(void)
                         ls->note = (int8_t)enc_step(ls->note, k2, 1, -12, 24);
                         if (k3 > 0)      ls->flags |= STEP_LEAD_CHORD;
                         else if (k3 < 0) ls->flags &= (uint8_t)~STEP_LEAD_CHORD;
-                        if (k4) g_mod.pat_len = (uint8_t)(enc_step((int32_t)(g_mod.pat_len >> 4), k4, 1, 1, 4) << 4);
+                        g_mod.trk_len[3] = (uint8_t)enc_step(g_mod.trk_len[3], k4, 1, 1, 64);
                         if ((k1 > 0 || k2) && (ls->flags & STEP_LEAD_ACT)) {
                             int32_t ln = 65 + (int32_t)g_eng.patch.transpose_st + (int32_t)ls->note;
                             if (ln < 36) ln = 36; else if (ln > 100) ln = 100;
-                            req_lead((uint8_t)ln, (uint8_t)((ls->flags & STEP_LEAD_CHORD) ? 1u : 0u));
+                            req_lead_aud((uint8_t)ln, (uint8_t)((ls->flags & STEP_LEAD_CHORD) ? 1u : 0u));
+                        }
+                    } else if (sp == 4u) {
+                        skr_euclid_t *eq = &g_mod.eucl[eucl_slot % SKR_EUCL_SLOTS];
+                        if (k1) {
+                            eq->enabled = (uint8_t)enc_step(eq->enabled, k1, 1, 0, 1);
+                            if (eq->enabled) skr_euclid_apply(&g_mod, eucl_slot);
+                        }
+                        if (k2 || k3 || k4) {
+                            eq->steps  = (uint8_t)enc_step(eq->steps,  k3, 1, 1, 64);
+                            eq->pulses = (uint8_t)enc_step(eq->pulses, k2, 1, 0, (int32_t)eq->steps);
+                            if (eq->pulses > eq->steps) eq->pulses = eq->steps;
+                            eq->rot    = (uint8_t)enc_step(eq->rot,    k4, 1, 0, (int32_t)(eq->steps > 1u ? eq->steps - 1u : 0u));
+                            eq->enabled = 1u;
+                            skr_euclid_apply(&g_mod, eucl_slot);
                         }
                     } else {
-                        if (k1) { g_mod.live_rec = (uint8_t)enc_step(g_mod.live_rec, k1, 1, 0, 1); dirty_hdr = 1u; }
-                        seq_tool_trk      = (uint8_t)enc_step(seq_tool_trk, k2, 1, 0, 4);
-                        if (k3) g_mod.pat_len = (uint8_t)(enc_step((int32_t)(g_mod.pat_len >> 4), k3, 1, 1, 4) << 4);
-                        g_mod.bank_follow = (uint8_t)enc_step(g_mod.bank_follow, k4, 1, 0, 1);
+                        seq_tool_tgt       = (uint8_t)enc_step(seq_tool_tgt,       k1, 1, 0, 5);
+                        g_mod.rand_density = (uint8_t)enc_step(g_mod.rand_density, k2, 5, 10, 100);
+                        g_mod.rand_style   = (uint8_t)enc_step(g_mod.rand_style,   k3, 1, 0, (int32_t)SKR_NUM_STYLES - 1);
+                        if (k4) {
+                            uint8_t glen = (uint8_t)(enc_step((int32_t)(g_mod.pat_len >> 4), k4, 1, 1, 4) << 4);
+                            skr_mod_sync_lengths(&g_mod, glen);
+                        }
                     }
                 } else if (page == PAGE_GLO) {
                     if (sp == 0u) {
@@ -3274,7 +4221,7 @@ static void app_main(void)
             }
         }
 
-        /* Hardware LEDs (2-Level Dim/Bright White+Black Key Awareness) */
+        /* Hardware LEDs (Diff-Only Zero-Flicker 2-Level Dim/Bright Matrix) */
         fm1_led_key(BTN_HOME, page == PAGE_HOME || help_active || viz_fullscreen);
         fm1_led_key(BTN_EDIT, page == PAGE_EDIT && !viz_fullscreen);
         fm1_led_key(BTN_FX,   (!viz_fullscreen && page == PAGE_FX) || g_fx.live_mode > 0u || g_fx.perf_flags || perf_keys_mode);
@@ -3286,89 +4233,128 @@ static void app_main(void)
         fm1_led_key(BTN_PLAY, g_mod.seq_playing && ((g_mod.seq_step & 3u) != 0u));
         fm1_led_key(BTN_REC,  (page == PAGE_ARP && sub[PAGE_ARP] >= 1u) ||
                               (page == PAGE_ENV && sub[PAGE_ENV] >= 2u) ||
-                              (page == PAGE_SEQ && sub[PAGE_SEQ] == 4u)
+                              (page == PAGE_SEQ && sub[PAGE_SEQ] >= 5u)
                               ? g_mod.live_rec : g_eng.morph_active);
-        for (k = 0u; k < 27u; k++) set_key_led(KEY_LED(k), 0u);
-        if (!viz_fullscreen && page == PAGE_SEQ) {
-            uint32_t trk = sub[PAGE_SEQ] & 3u;
-            uint32_t bank_ofs = seq_bank * 16u;
-            fm1_led_key(BTN_OCT_DOWN, seq_bank > 0u);
-            fm1_led_key(BTN_OCT_UP,   seq_bank < 3u);
-            if (sub[PAGE_SEQ] < 4u) {
-                for (k = 0u; k < 16u; k++) {
-                    uint32_t abs_s = bank_ofs + k;
-                    uint8_t on = 0u, m;
-                    if (trk == 0u)      on = g_mod.steps[abs_s].active;
-                    else if (trk == 1u) on = (g_mod.drum_steps[abs_s] >> seq_drum_lane) & 1u;
-                    else if (trk == 2u) on = (g_mod.bass_steps[abs_s].flags & STEP_BASS_ACT) ? 1u : 0u;
-                    else                on = (g_mod.lead_steps[abs_s].flags & STEP_LEAD_ACT) ? 1u : 0u;
-                    if (g_mod.seq_playing && abs_s == g_mod.seq_step)      m = 2u;
-                    else if (k == seq_step_ofs)                            m = 2u;
-                    else if (on)                                           m = 2u;
-                    else if ((k & 3u) == 0u && abs_s < g_mod.pat_len)      m = 1u;
-                    else                                                   m = 0u;
-                    set_key_led(KEY_LED(WHITE_KEYS[k]), m);
-                }
-                if (trk == 1u) {
-                    for (k = 0u; k < 6u; k++) set_key_led(KEY_LED(BLACK_KEYS[k]), (k == seq_drum_lane) ? 2u : 1u);
-                    for (k = 0u; k < 5u; k++) set_key_led(KEY_LED(BLACK_KEYS[6u + k]), ((g_drums.live_fx_mask >> k) & 1u) ? 2u : 1u);
+        {
+            uint8_t kled[27];
+            uint8_t blink = (uint8_t)((fm1_ms >> 8) & 1u);
+            memset(kled, 0, sizeof(kled));
+            if (!viz_fullscreen && page == PAGE_SEQ) {
+                uint32_t trk = sub[PAGE_SEQ] & 3u;
+                uint32_t bank_ofs = seq_bank * 16u;
+                fm1_led_key(BTN_OCT_DOWN, seq_bank > 0u);
+                fm1_led_key(BTN_OCT_UP,   seq_bank < 3u);
+                if (sub[PAGE_SEQ] < 4u) {
+                    uint8_t cur_len  = (trk == 1u) ? g_mod.drm_len[seq_drum_lane % 6u] : g_mod.trk_len[trk & 3u];
+                    uint8_t cur_play = (trk == 1u) ? g_mod.drm_step[seq_drum_lane % 6u] : g_mod.trk_step[trk & 3u];
+                    if (cur_len < 1u || cur_len > SKR_SEQ_STEPS) cur_len = 16u;
+                    for (k = 0u; k < 16u; k++) {
+                        uint32_t abs_s = bank_ofs + k;
+                        uint8_t in_len = (abs_s < cur_len) ? 1u : 0u;
+                        uint8_t on = 0u, m = 0u;
+                        if (trk == 0u)      on = g_mod.steps[abs_s].active;
+                        else if (trk == 1u) on = (g_mod.drum_steps[abs_s] >> seq_drum_lane) & 1u;
+                        else if (trk == 2u) on = (g_mod.bass_steps[abs_s].flags & STEP_BASS_ACT) ? 1u : 0u;
+                        else                on = (g_mod.lead_steps[abs_s].flags & STEP_LEAD_ACT) ? 1u : 0u;
+                        if (g_mod.seq_playing && in_len && abs_s == cur_play) m = on ? 0u : 2u;
+                        else if (on && in_len)                                m = 2u;
+                        else if (k == seq_step_ofs)                           m = blink ? 1u : 0u;
+                        else if ((k & 3u) == 0u && in_len)                    m = 1u;
+                        kled[WHITE_KEYS[k]] = m;
+                    }
+                    if (trk == 1u) {
+                        for (k = 0u; k < 6u; k++) kled[BLACK_KEYS[k]] = (k == seq_drum_lane) ? 2u : 1u;
+                        for (k = 0u; k < 5u; k++) kled[BLACK_KEYS[6u + k]] = ((g_drums.live_fx_mask >> k) & 1u) ? 2u : 1u;
+                    } else {
+                        for (k = 0u; k < 6u; k++) kled[BLACK_KEYS[k]] = 1u;
+                        for (k = 0u; k < 5u; k++) kled[BLACK_KEYS[6u + k]] = (trk != 0u && ((g_syn.live_fx_mask >> k) & 1u)) ? 2u : (trk != 0u ? 1u : 0u);
+                    }
+                } else if (sub[PAGE_SEQ] == 4u) {
+                    uint8_t cur_len  = eucl_slot_len(eucl_slot);
+                    uint8_t cur_play = eucl_slot_play(eucl_slot);
+                    for (k = 0u; k < 16u; k++) {
+                        uint32_t abs_s = bank_ofs + k;
+                        uint8_t in_len = (abs_s < cur_len) ? 1u : 0u;
+                        uint8_t on = in_len ? eucl_slot_active(eucl_slot, abs_s) : 0u;
+                        uint8_t m = 0u;
+                        if (g_mod.seq_playing && in_len && abs_s == cur_play) m = on ? 0u : 2u;
+                        else if (on)                                          m = 2u;
+                        else if ((k & 3u) == 0u && in_len)                    m = 1u;
+                        kled[WHITE_KEYS[k]] = m;
+                    }
+                    for (k = 0u; k < SKR_EUCL_SLOTS; k++) kled[BLACK_KEYS[k]] = (k == eucl_slot) ? 2u : 1u;
+                    kled[BLACK_KEYS[9]]  = 1u;
+                    kled[BLACK_KEYS[10]] = 1u;
                 } else {
-                    for (k = 0u; k < 6u; k++) set_key_led(KEY_LED(BLACK_KEYS[k]), 1u);
-                    for (k = 0u; k < 5u; k++) set_key_led(KEY_LED(BLACK_KEYS[6u + k]), (trk != 0u && ((g_syn.live_fx_mask >> k) & 1u)) ? 2u : (trk != 0u ? 1u : 0u));
+                    for (k = 0u; k < 8u; k++)  kled[WHITE_KEYS[k]] = (k == (g_mod.rand_style % SKR_NUM_STYLES)) ? 2u : 1u;
+                    for (k = 8u; k < 16u; k++) kled[WHITE_KEYS[k]] = 1u;
+                    kled[WHITE_KEYS[12]] = g_mod.live_rec ? 2u : 1u;
+                    kled[WHITE_KEYS[13]] = g_mod.bank_follow ? 2u : 1u;
+                    for (k = 0u; k < 6u; k++) kled[BLACK_KEYS[k]] = (seq_tool_tgt == 0u && k == seq_drum_lane) ? 2u : 1u;
+                    for (k = 0u; k < 5u; k++) kled[BLACK_KEYS[6u + k]] = (seq_tool_tgt == 1u + k) ? 2u : 1u;
                 }
+            } else if (!viz_fullscreen && page == PAGE_HOME && sub[PAGE_HOME] == 1u) {
+                fm1_led_key(BTN_OCT_DOWN, (int8_t)g_set.oct < 0);
+                fm1_led_key(BTN_OCT_UP,   (int8_t)g_set.oct > 0);
+                for (k = 0u; k < 4u; k++) {
+                    kled[WHITE_KEYS[k]] = ((g_mod.track_mute_mask >> k) & 1u) ? 0u : 2u;
+                    kled[BLACK_KEYS[k]] = ((solo_track_mask >> k) & 1u) ? 2u : 1u;
+                }
+                kled[WHITE_KEYS[4]] = 1u;
+                kled[WHITE_KEYS[5]] = g_mod.fill_active ? 2u : 1u;
+                kled[WHITE_KEYS[6]] = g_eng.comb_freeze ? 2u : 1u;
+                kled[WHITE_KEYS[7]] = 1u;
+            } else if (!viz_fullscreen && page == PAGE_ARP && sub[PAGE_ARP] >= 1u) {
+                int32_t envs[6];
+                envs[0] = g_drums.bd_env;
+                envs[1] = g_drums.sd_env > g_drums.sd_n_env ? g_drums.sd_env : g_drums.sd_n_env;
+                envs[2] = g_drums.ch_env;
+                envs[3] = g_drums.oh_env;
+                envs[4] = g_drums.cp_env;
+                envs[5] = g_drums.pc_env;
+                fm1_led_key(BTN_OCT_DOWN, (int8_t)g_set.oct < 0);
+                fm1_led_key(BTN_OCT_UP,   (int8_t)g_set.oct > 0);
+                for (k = 0u; k < 6u; k++) {
+                    uint8_t mut = (uint8_t)((g_drums.mute_mask >> k) & 1u);
+                    kled[BLACK_KEYS[k]] = mut ? 0u : ((k == seq_drum_lane) ? 2u : 1u);
+                    kled[WHITE_KEYS[k]] = mut ? 0u : ((envs[k] > 1500 || k == seq_drum_lane) ? 2u : 1u);
+                    kled[WHITE_KEYS[6u + k]] = mut ? 0u : 1u;
+                }
+                kled[WHITE_KEYS[12]] = ((g_drums.mute_mask >> seq_drum_lane) & 1u) ? 2u : 1u;
+                kled[WHITE_KEYS[13]] = (g_drums.mute_mask != 0u) ? 2u : 1u;
+                kled[WHITE_KEYS[14]] = 1u;
+                kled[WHITE_KEYS[15]] = 1u;
+                for (k = 0u; k < 5u; k++) kled[BLACK_KEYS[6u + k]] = ((g_drums.live_fx_mask >> k) & 1u) ? 2u : 1u;
+            } else if (!viz_fullscreen && page == PAGE_ENV && sub[PAGE_ENV] >= 2u) {
+                uint8_t is_lead = (sub[PAGE_ENV] >= 4u) ? 1u : 0u;
+                uint8_t cur_w = is_lead ? (g_syn.lead_wave % SYN_NUM_LWAVES) : (g_syn.bass_wave % SYN_NUM_BWAVES);
+                fm1_led_key(BTN_OCT_DOWN, (int8_t)g_set.oct < 0);
+                fm1_led_key(BTN_OCT_UP,   (int8_t)g_set.oct > 0);
+                for (k = 0u; k < 16u; k++) {
+                    uint8_t held = (uint8_t)((syn_held_mask >> WHITE_KEYS[k]) & 1u);
+                    kled[WHITE_KEYS[k]] = held ? 2u : ((k == 0u || k == 7u || k == 14u) ? 1u : 0u);
+                }
+                for (k = 0u; k < 6u; k++) kled[BLACK_KEYS[k]] = (k == cur_w) ? 2u : 1u;
+                for (k = 0u; k < 5u; k++) kled[BLACK_KEYS[6u + k]] = ((g_syn.live_fx_mask >> k) & 1u) ? 2u : 1u;
             } else {
-                for (k = 0u; k < 3u; k++) set_key_led(KEY_LED(WHITE_KEYS[k]), 1u);
-                set_key_led(KEY_LED(WHITE_KEYS[3]), g_mod.live_rec ? 2u : 1u);
-                for (k = 0u; k < 5u; k++) set_key_led(KEY_LED(BLACK_KEYS[k]), (k == seq_tool_trk) ? 2u : 1u);
+                fm1_led_key(BTN_OCT_DOWN, (int8_t)g_set.oct < 0);
+                fm1_led_key(BTN_OCT_UP,   (int8_t)g_set.oct > 0);
+                for (k = 0u; k < 27u; k++) {
+                    kled[k] = ((g_mod.held_mask >> k) & 1u) ? 2u : 0u;
+                }
             }
-        } else if (!viz_fullscreen && page == PAGE_HOME && sub[PAGE_HOME] == 1u) {
-            fm1_led_key(BTN_OCT_DOWN, (int8_t)g_set.oct < 0);
-            fm1_led_key(BTN_OCT_UP,   (int8_t)g_set.oct > 0);
-            for (k = 0u; k < 4u; k++) {
-                set_key_led(KEY_LED(WHITE_KEYS[k]), ((g_mod.track_mute_mask >> k) & 1u) ? 0u : 2u);
-                set_key_led(KEY_LED(BLACK_KEYS[k]), ((solo_track_mask >> k) & 1u) ? 2u : 1u);
-            }
-            set_key_led(KEY_LED(WHITE_KEYS[4]), 1u);
-            set_key_led(KEY_LED(WHITE_KEYS[5]), g_mod.fill_active ? 2u : 1u);
-            set_key_led(KEY_LED(WHITE_KEYS[6]), g_eng.comb_freeze ? 2u : 1u);
-            set_key_led(KEY_LED(WHITE_KEYS[7]), 1u);
-        } else if (!viz_fullscreen && page == PAGE_ARP && sub[PAGE_ARP] >= 1u) {
-            fm1_led_key(BTN_OCT_DOWN, (int8_t)g_set.oct < 0);
-            fm1_led_key(BTN_OCT_UP,   (int8_t)g_set.oct > 0);
-            for (k = 0u; k < 6u; k++) {
-                set_key_led(KEY_LED(BLACK_KEYS[k]), (k == seq_drum_lane) ? 2u : 1u);
-                set_key_led(KEY_LED(WHITE_KEYS[k]), ((g_drums.mute_mask >> k) & 1u) ? 0u : (k == seq_drum_lane ? 2u : 1u));
-                set_key_led(KEY_LED(WHITE_KEYS[6u + k]), ((g_drums.mute_mask >> k) & 1u) ? 0u : 1u);
-            }
-            set_key_led(KEY_LED(WHITE_KEYS[12]), ((g_drums.mute_mask >> seq_drum_lane) & 1u) ? 2u : 1u);
-            for (k = 13u; k < 16u; k++) set_key_led(KEY_LED(WHITE_KEYS[k]), 1u);
-            for (k = 0u; k < 5u; k++) set_key_led(KEY_LED(BLACK_KEYS[6u + k]), ((g_drums.live_fx_mask >> k) & 1u) ? 2u : 1u);
-        } else if (!viz_fullscreen && page == PAGE_ENV && sub[PAGE_ENV] >= 2u) {
-            uint8_t is_lead = (sub[PAGE_ENV] >= 4u) ? 1u : 0u;
-            uint8_t cur_w = is_lead ? (g_syn.lead_wave % SYN_NUM_LWAVES) : (g_syn.bass_wave % SYN_NUM_BWAVES);
-            fm1_led_key(BTN_OCT_DOWN, (int8_t)g_set.oct < 0);
-            fm1_led_key(BTN_OCT_UP,   (int8_t)g_set.oct > 0);
-            for (k = 0u; k < 16u; k++) {
-                uint8_t held = (uint8_t)((syn_held_mask >> WHITE_KEYS[k]) & 1u);
-                set_key_led(KEY_LED(WHITE_KEYS[k]), held ? 2u : (k == 7u ? 2u : 1u));
-            }
-            if (is_lead) {
-                for (k = 0u; k < 6u; k++) set_key_led(KEY_LED(BLACK_KEYS[k]), (k == cur_w) ? 2u : 1u);
-            } else {
-                for (k = 0u; k < 5u; k++) set_key_led(KEY_LED(BLACK_KEYS[k]), (k == cur_w) ? 2u : 1u);
-                set_key_led(KEY_LED(BLACK_KEYS[5]), syn_acc_lock ? 2u : 1u);
-            }
-            for (k = 0u; k < 5u; k++) set_key_led(KEY_LED(BLACK_KEYS[6u + k]), ((g_syn.live_fx_mask >> k) & 1u) ? 2u : 1u);
-        } else {
-            fm1_led_key(BTN_OCT_DOWN, (int8_t)g_set.oct < 0);
-            fm1_led_key(BTN_OCT_UP,   (int8_t)g_set.oct > 0);
             for (k = 0u; k < 27u; k++) {
-                set_key_led(KEY_LED(k), ((g_mod.held_mask >> k) & 1u) ? 2u : 0u);
+                if (kled[k] != prev_kled[k]) {
+                    set_key_led(KEY_LED(k), kled[k]);
+                    prev_kled[k] = kled[k];
+                }
             }
         }
 
         /* Dirty-Region Split-HUD Refresh (or Fullscreen 240x240 strips) */
         if (page != prev_page || sub[page & 7u] != prev_sub) {
+            seq_hold_wi = -1;
+            seq_hold_edit = 0u;
             if (prev_page == PAGE_ENV && (page != PAGE_ENV || sub[PAGE_ENV] < 2u)) {
                 req_bass_rel();
                 req_lead_rel(0xFFu);
@@ -3385,12 +4371,15 @@ static void app_main(void)
             had_banner = cur_banner;
             if (cur_live != prev_live) { prev_live = cur_live; dirty_hdr = dirty_dock = 1u; }
         }
-        if (g_mod.seq_playing != prev_seq_play || g_mod.seq_step != prev_seq_step) {
+        if (g_mod.seq_playing != prev_seq_play || g_mod.step_count != prev_step_count) {
             prev_seq_play = g_mod.seq_playing;
-            prev_seq_step = g_mod.seq_step;
+            prev_step_count = g_mod.step_count;
             if (page == PAGE_SEQ && !viz_fullscreen) {
                 if (g_mod.bank_follow && g_mod.seq_playing) {
-                    seq_bank = (g_mod.seq_step >> 4) & 3u;
+                    uint8_t fol_s = (sub[PAGE_SEQ] == 4u) ? eucl_slot_play(eucl_slot)
+                                  : ((sub[PAGE_SEQ] == 1u) ? g_mod.drm_step[seq_drum_lane % 6u]
+                                  : ((sub[PAGE_SEQ] < 4u) ? g_mod.trk_step[sub[PAGE_SEQ] & 3u] : g_mod.seq_step));
+                    seq_bank = (fol_s >> 4) & 3u;
                 }
                 dirty_stage = 1u;
             }

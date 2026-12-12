@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
-/* Skrewell-FM1: Dual LFO, ADSR/Drone Envelope, Chaos Arp & 64-Step 4-Track Groovebox Sequencer.
+/* Skrewell-FM1: Dual LFO, ADSR/Drone Envelope, Chaos Arp & Polymetric 64-Step 4-Track Sequencer.
+ * Per-lane/track lengths, 9-slot Euclidean generator, 8 electronic styles, structured randomizers.
  * 100% pure integer fixed-point C. */
 #pragma once
 #include "skrewell_dsp.h"
@@ -7,8 +8,10 @@
 #include "skrewell_drums.h"
 #include "skrewell_synth.h"
 
-#define SKR_NUM_LFOS  2u
-#define SKR_SEQ_STEPS 64u
+#define SKR_NUM_LFOS   2u
+#define SKR_SEQ_STEPS  64u
+#define SKR_EUCL_SLOTS 9u  /* 0..5=BD..PC, 6=SKRW, 7=BASS, 8=LEAD */
+#define SKR_NUM_STYLES 8u
 
 enum {
     LFO_WAVE_SINE  = 0,
@@ -76,6 +79,13 @@ enum {
 };
 
 typedef struct {
+    uint8_t enabled;        /* 0/1 */
+    uint8_t pulses;         /* 0..steps */
+    uint8_t steps;          /* 1..64 (also sets independent length when applied) */
+    uint8_t rot;            /* 0..63 */
+} skr_euclid_t;
+
+typedef struct {
     uint8_t wave;           /* LFO_WAVE_* */
     uint8_t dst;            /* MOD_DST_* */
     uint16_t rate;          /* 0..1023 (~0.05 Hz .. 20 Hz) */
@@ -109,20 +119,33 @@ typedef struct {
 
 typedef struct {
     uint8_t active;         /* 0 or 1 */
-    int8_t  note_offset;    /* -12..+12 semitones */
+    int8_t  note_offset;    /* -24..+24 semitones */
     int16_t flow_lock;      /* -1 = unlocked, 0..1023 = locked Flow */
     uint8_t stutter_lock;   /* 0 = none, 1..4 = FX_LIVE_STUT_4..32 */
     uint8_t accent;         /* 0 or 1 */
+    uint8_t gate;           /* 0=AUTO(75%), 1=25%, 2=50%, 3=100%, 4=2-ST, 5=TIE */
+    uint8_t prob;           /* 0=global, 1..10 = 10..100% */
 } skr_seq_step_t;
+
+typedef struct {
+    uint8_t vel;            /* 0=NORM, 1=GHOST, 2=ACC, 3=HARD */
+    uint8_t ratchet;        /* 0=1X, 1=2X, 2=3X, 3=4X hits per step */
+    int8_t  pitch;          /* -12..+12 semitone P-Lock */
+    uint8_t prob;           /* 0=global, 1..10 = 10..100% */
+} skr_drum_plock_t;
 
 typedef struct {
     uint8_t flags;          /* STEP_BASS_* */
     int8_t  note;           /* -12..+24 semitones relative to F2 */
+    uint8_t gate;           /* 0=AUTO, 1=25%, 2=50%, 3=95%, 4=2-ST, 5=4-ST */
+    uint8_t prob;           /* 0=global, 1..10 = 10..100% */
 } skr_bass_step_t;
 
 typedef struct {
     uint8_t flags;          /* STEP_LEAD_* */
     int8_t  note;           /* -12..+24 semitones relative to F4 */
+    uint8_t gate;           /* 0=AUTO, 1=25%, 2=50%, 3=100%, 4=2-ST, 5=4-ST */
+    uint8_t prob;           /* 0=global, 1..10 = 10..100% */
 } skr_lead_step_t;
 
 typedef struct {
@@ -130,24 +153,34 @@ typedef struct {
     skr_env_t env;
     skr_arp_t arp;
 
-    /* Transport & 64-step 4-track groovebox sequencer */
+    /* Transport & Polymetric 64-Step 4-Track Groovebox Sequencer */
     uint8_t  seq_playing;
     uint8_t  seq_enabled;   /* 1 = sequence modifies pitch/locks while playing */
     uint16_t bpm;           /* 40..240 */
-    uint8_t  seq_step;      /* 0..63 */
-    uint8_t  pat_len;       /* 16, 32, 48, or 64 */
+    uint8_t  seq_step;      /* 0..63 global UI playhead */
+    uint8_t  pat_len;       /* 16, 32, 48, or 64 global fallback */
     uint8_t  swing;         /* 0..50 % */
     uint8_t  step_prob;     /* 10..100 % */
     uint8_t  bank_follow;   /* 0/1: UI follows playing bank A..D */
     uint16_t chaos_drift;   /* 0..1023: slow organic bar mutation */
+    uint32_t step_count;    /* monotonic 16th counter for polymeter */
     uint32_t step_acc;      /* sample accumulator toward next step */
     uint32_t arp_acc;
     uint32_t drift_acc;
 
-    skr_seq_step_t  steps[SKR_SEQ_STEPS];
-    uint8_t         drum_steps[SKR_SEQ_STEPS];
-    skr_bass_step_t bass_steps[SKR_SEQ_STEPS];
-    skr_lead_step_t lead_steps[SKR_SEQ_STEPS];
+    uint8_t      drm_len[DRM_NUM_VOICES];   /* 1..64 independent step length per drum lane */
+    uint8_t      drm_step[DRM_NUM_VOICES];  /* live playhead per drum lane */
+    uint8_t      trk_len[4];                /* 1..64 independent length: SKRW/DRUM/BASS/LEAD */
+    uint8_t      trk_step[4];               /* live playhead per track */
+    skr_euclid_t eucl[SKR_EUCL_SLOTS];      /* independent Euclidean engine per voice/track */
+    uint8_t      rand_density;              /* 10..100 % randomizer density */
+    uint8_t      rand_style;                /* 0..7 preset style index */
+
+    skr_seq_step_t   steps[SKR_SEQ_STEPS];
+    uint8_t          drum_steps[SKR_SEQ_STEPS];
+    skr_drum_plock_t drum_plock[SKR_SEQ_STEPS];
+    skr_bass_step_t  bass_steps[SKR_SEQ_STEPS];
+    skr_lead_step_t  lead_steps[SKR_SEQ_STEPS];
 
     /* Live Groovebox & Clock Controls */
     uint8_t  scale_id;      /* SCALE_* quantizer */
@@ -161,19 +194,30 @@ typedef struct {
     uint8_t  ext_clk_active;/* 1 = external MIDI clock advances seq steps */
     volatile uint8_t ext_step_pulse; /* set every 6 MIDI clock ticks (1/16th) */
     uint8_t  arp_target;    /* 0 = SKRW, 1 = BASS, 2 = LEAD */
+    uint32_t skrw_gate_rem;
     uint32_t bass_gate_rem;
     uint32_t lead_gate_rem;
     uint32_t fill_acc;
+    uint32_t retrig_acc, retrig_div;
+    uint8_t  retrig_rem, retrig_mask, retrig_vel;
+    int8_t   retrig_pitch;
     uint32_t rng;
 } skr_mod_t;
 
 void skr_mod_init(skr_mod_t *m, uint32_t seed);
 void skr_mod_start_seq(skr_mod_t *m);
 void skr_mod_trigger_env(skr_mod_t *m);
+void skr_euclid_apply(skr_mod_t *m, uint8_t slot);
+void skr_mod_sync_lengths(skr_mod_t *m, uint8_t len);
+void skr_mod_rand_drum_lane(skr_mod_t *m, uint8_t lane, uint8_t density);
+void skr_mod_rand_drums_full(skr_mod_t *m, uint8_t density);
+void skr_mod_clear_drum_lane(skr_mod_t *m, uint8_t lane);
+void skr_mod_load_style(skr_mod_t *m, skr_drums_t *drums, uint8_t style_id, uint8_t target);
 void skr_mod_gen_track(skr_mod_t *m, uint32_t track_id);
 void skr_mod_gen_pattern(skr_mod_t *m);
 void skr_mod_copy_bank(skr_mod_t *m, uint32_t track_id, uint32_t src_bank, int dst_bank);
 void skr_mod_clear_track(skr_mod_t *m, uint32_t track_id);
+void skr_mod_clear_all(skr_mod_t *m);
 int8_t skr_quantize_st(int32_t st, uint8_t scale_id);
 void skr_mod_tick(skr_mod_t *m, skr_engine_t *e, skr_fx_t *fx,
                   skr_drums_t *drums, skr_synth_t *syn, uint32_t n_frames);

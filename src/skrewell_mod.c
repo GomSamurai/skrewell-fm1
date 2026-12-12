@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
-/* Skrewell-FM1 fixed-point modulation, Arp & 64-Step 4-Track Groovebox Sequencer.
+/* Skrewell-FM1 fixed-point modulation, Arp & Polymetric 64-Step 4-Track Sequencer.
  * Strict JieLi pi32v2 compliance: zero float/double, zero 64-bit div. */
 #include "skrewell_mod.h"
 #include "skrewell_tables.h"
@@ -54,20 +54,423 @@ int8_t skr_quantize_st(int32_t st, uint8_t scale_id)
     return (int8_t)(oct * 12 + best);
 }
 
+void skr_euclid_apply(skr_mod_t *m, uint8_t slot)
+{
+    uint8_t n, k, r, i;
+    if (!m || slot >= SKR_EUCL_SLOTS) return;
+    n = m->eucl[slot].steps;
+    if (n < 1u) n = 1u; else if (n > SKR_SEQ_STEPS) n = SKR_SEQ_STEPS;
+    k = m->eucl[slot].pulses;
+    if (k > n) k = n;
+    r = (uint8_t)(m->eucl[slot].rot % n);
+    m->eucl[slot].steps  = n;
+    m->eucl[slot].pulses = k;
+    m->eucl[slot].rot    = r;
+
+    if (slot < DRM_NUM_VOICES)      m->drm_len[slot] = n;
+    else if (slot == 6u)            m->trk_len[0] = n;
+    else if (slot == 7u)            m->trk_len[2] = n;
+    else                            m->trk_len[3] = n;
+
+    for (i = 0u; i < SKR_SEQ_STEPS; i++) {
+        uint8_t hit = 0u;
+        if (i < n && k > 0u) {
+            uint32_t pos = ((uint32_t)i + (uint32_t)n - (uint32_t)r) % (uint32_t)n;
+            if (((pos * (uint32_t)k) % (uint32_t)n) < (uint32_t)k) hit = 1u;
+        }
+        if (slot < DRM_NUM_VOICES) {
+            uint8_t bit = (uint8_t)(1u << slot);
+            if (hit) m->drum_steps[i] |= bit;
+            else     m->drum_steps[i] &= (uint8_t)~bit;
+        } else if (slot == 6u) {
+            m->steps[i].active = hit;
+        } else if (slot == 7u) {
+            if (hit) m->bass_steps[i].flags |= STEP_BASS_ACT;
+            else     m->bass_steps[i].flags &= (uint8_t)~STEP_BASS_ACT;
+        } else {
+            if (hit) m->lead_steps[i].flags |= STEP_LEAD_ACT;
+            else     m->lead_steps[i].flags &= (uint8_t)~STEP_LEAD_ACT;
+        }
+    }
+}
+
+void skr_mod_sync_lengths(skr_mod_t *m, uint8_t len)
+{
+    uint32_t i;
+    if (!m) return;
+    if (len < 1u) len = 1u; else if (len > SKR_SEQ_STEPS) len = SKR_SEQ_STEPS;
+    m->pat_len = (len >= 16u && (len & 15u) == 0u) ? len : 32u;
+    for (i = 0u; i < DRM_NUM_VOICES; i++) m->drm_len[i] = len;
+    for (i = 0u; i < 4u; i++)             m->trk_len[i] = len;
+    for (i = 0u; i < SKR_EUCL_SLOTS; i++) m->eucl[i].steps = len;
+}
+
+void skr_mod_clear_drum_lane(skr_mod_t *m, uint8_t lane)
+{
+    uint32_t i;
+    uint8_t bit;
+    if (!m || lane >= DRM_NUM_VOICES) return;
+    bit = (uint8_t)(1u << lane);
+    for (i = 0u; i < SKR_SEQ_STEPS; i++) m->drum_steps[i] &= (uint8_t)~bit;
+}
+
+void skr_mod_rand_drum_lane(skr_mod_t *m, uint8_t lane, uint8_t density)
+{
+    uint32_t i, len;
+    uint8_t bit, d;
+    if (!m || lane >= DRM_NUM_VOICES) return;
+    d = density < 10u ? 10u : (density > 100u ? 100u : density);
+    len = m->drm_len[lane];
+    if (len < 1u || len > SKR_SEQ_STEPS) len = 16u;
+    bit = (uint8_t)(1u << lane);
+    m->eucl[lane].enabled = 0u;
+
+    for (i = 0u; i < SKR_SEQ_STEPS; i++) {
+        uint32_t s = i & 15u;
+        uint32_t r = mod_rng(&m->rng);
+        uint32_t p = 0u;
+        uint8_t hit = 0u;
+        if (i < len) {
+            if (lane == 0u) {
+                /* BD: strong on quarter beats, dark syncopated offbeats on 3/6/10/14 */
+                if ((s & 3u) == 0u) p = 75u;
+                else if (s == 3u || s == 6u || s == 10u || s == 14u) p = 32u;
+                else p = 8u;
+            } else if (lane == 1u) {
+                /* SD: crisp 4 & 12 anchors + subtle ghost notes */
+                if (s == 4u || s == 12u) p = 82u;
+                else if (s == 7u || s == 9u || s == 15u) p = 28u;
+                else p = 6u;
+            } else if (lane == 2u) {
+                /* CH: rhythmic offbeats and crisp 16th pockets */
+                if ((s & 1u) == 1u) p = 68u;
+                else if ((s & 3u) == 2u) p = 52u;
+                else p = 24u;
+            } else if (lane == 3u) {
+                /* OH: driving offbeats (2, 6, 10, 14), avoids downbeat clutter */
+                if ((s & 3u) == 2u) p = 48u;
+                else p = 10u;
+            } else if (lane == 4u) {
+                /* CP: backbeat 4/12 + dub delayed hits */
+                if (s == 4u || s == 12u) p = 65u;
+                else if (s == 15u) p = 22u;
+                else p = 5u;
+            } else {
+                /* PC: polyrhythmic accents & syncopation */
+                if (s == 0u || s == 3u || s == 6u || s == 11u || s == 14u) p = 42u;
+                else p = 14u;
+            }
+            p = (p * (uint32_t)d) / 55u;
+            if (p > 96u) p = 96u;
+            hit = ((r % 100u) < p) ? 1u : 0u;
+            if (hit && lane == 0u && s == 0u) m->drum_steps[i] |= (uint8_t)DRM_BIT_ACC;
+        }
+        if (hit) {
+            m->drum_steps[i] |= bit;
+            if (((r >> 8) & 7u) == 0u) m->drum_steps[i] |= (uint8_t)DRM_BIT_ACC;
+        } else {
+            m->drum_steps[i] &= (uint8_t)~bit;
+        }
+    }
+    /* Guarantee kick or snare stays anchored if density >= 35 and lane is BD/SD */
+    if (lane == 0u && d >= 35u && !(m->drum_steps[0] & DRM_BIT_BD)) {
+        m->drum_steps[0] |= (uint8_t)(DRM_BIT_BD | DRM_BIT_ACC);
+    }
+}
+
+void skr_mod_rand_drums_full(skr_mod_t *m, uint8_t density)
+{
+    uint8_t l;
+    if (!m) return;
+    for (l = 0u; l < DRM_NUM_VOICES; l++) {
+        skr_mod_rand_drum_lane(m, l, density);
+    }
+    /* Keep CH from colliding with OH on the exact same step */
+    {
+        uint32_t i;
+        for (i = 0u; i < SKR_SEQ_STEPS; i++) {
+            if (m->drum_steps[i] & DRM_BIT_OH) m->drum_steps[i] &= (uint8_t)~DRM_BIT_CH;
+        }
+    }
+}
+
+void skr_mod_load_style(skr_mod_t *m, skr_drums_t *drums, uint8_t style_id, uint8_t target)
+{
+    /* target: 0=SKRW, 1=DRUM, 2=BASS, 3=LEAD, 4+=ALL */
+    uint32_t i;
+    uint8_t st = (uint8_t)(style_id % SKR_NUM_STYLES);
+    uint8_t kit = DRM_KIT_MINIMAL;
+    uint8_t dl[6] = {16u, 16u, 16u, 16u, 16u, 16u};
+    uint8_t tl[4] = {32u, 32u, 32u, 32u};
+    if (!m) return;
+    m->rand_style = st;
+
+    if (st == 0u) { kit = DRM_KIT_MINIMAL; dl[5] = 12u; }
+    else if (st == 1u) { kit = DRM_KIT_DRKTCH; dl[5] = 14u; }
+    else if (st == 2u) { kit = DRM_KIT_DNBBRK; }
+    else if (st == 3u) { kit = DRM_KIT_DUBTCH; dl[5] = 15u; }
+    else if (st == 4u) { kit = DRM_KIT_INDUS; }
+    else if (st == 5u) {
+        kit = DRM_KIT_IDMGLC;
+        dl[0] = 16u; dl[1] = 15u; dl[2] = 11u; dl[3] = 13u; dl[4] = 16u; dl[5] = 7u;
+        tl[0] = 14u; tl[1] = 16u; tl[2] = 14u; tl[3] = 12u;
+    } else if (st == 6u) {
+        kit = DRM_KIT_AMBNT;
+        dl[0] = 32u; dl[1] = 32u; dl[2] = 13u; dl[3] = 24u; dl[4] = 32u; dl[5] = 11u;
+        tl[0] = 32u; tl[1] = 32u; tl[2] = 32u; tl[3] = 24u;
+    } else {
+        kit = DRM_KIT_ACIDHR; dl[5] = 12u;
+    }
+
+    if (drums && (target == 1u || target >= 4u)) {
+        skr_drums_load_kit(drums, kit);
+    }
+
+    if (target == 0u || target >= 4u) {
+        static const int8_t SK_NOTES[8][16] = {
+            {0, 0, 7, 0, 3, 0, 12, 0, 0, 0, 7, 0, 5, 0, 10, 0},     /* MINIMAL */
+            {0, 0, 0, 1, 0, 0, 7, 0, 0, 1, 0, 3, 0, 0, 8, 7},       /* DRKTECH */
+            {0, 0, 7, 0, 10, 0, 3, 0, 0, 12, 7, 0, 5, 0, 1, 0},     /* DNB */
+            {0, 0, 3, 0, 0, 7, 0, 10, 0, 0, 3, 0, 0, -2, 0, 0},     /* DUBTECH */
+            {0, 0, 1, 0, 7, 0, 1, 0, 0, 0, 7, 1, 0, 12, 1, 0},      /* INDUS */
+            {0, 7, 3, 10, 0, 12, 5, 0, 1, 8, 3, 12, 7, 0, 5, 10},   /* IDM */
+            {0, 0, 0, 0, 7, 0, 0, 0, 3, 0, 0, 0, 10, 0, 0, 0},      /* AMBIENT */
+            {0, 12, 0, 3, 7, 0, 10, 0, 0, 12, 1, 0, 7, 3, 12, 0}    /* ACID */
+        };
+        m->trk_len[0] = tl[0];
+        m->eucl[6].enabled = (st == 5u) ? 1u : 0u;
+        for (i = 0u; i < SKR_SEQ_STEPS; i++) {
+            uint32_t s = i & 15u;
+            uint8_t act = 0u;
+            int8_t note = SK_NOTES[st][s];
+            if (st == 6u) act = (i == 0u || i == 12u || i == 20u) ? 1u : 0u;
+            else if (st == 3u) act = (s == 2u || s == 10u) ? 1u : 0u;
+            else if (st == 5u) act = (i < 14u && (i == 0u || i == 3u || i == 5u || i == 8u || i == 11u)) ? 1u : 0u;
+            else act = (s == 0u || s == 6u || s == 10u || (st == 4u && (s & 3u) == 0u)) ? 1u : 0u;
+            if ((i >> 4) == 1u && s >= 12u) note = (int8_t)(note + 5);
+            if ((i >> 4) == 3u && s >= 12u) note = (int8_t)(note + 7);
+            m->steps[i].active = act;
+            m->steps[i].note_offset = note;
+            m->steps[i].flow_lock = (st == 5u && (i & 3u) == 0u) ? (int16_t)(300 + ((i * 53u) & 511u)) : -1;
+            m->steps[i].stutter_lock = (st == 5u && i == 11u) ? 3u : 0u;
+            m->steps[i].accent = (s == 0u || s == 10u) ? 1u : 0u;
+        }
+    }
+
+    if (target == 1u || target >= 4u) {
+        m->trk_len[1] = tl[1];
+        for (i = 0u; i < DRM_NUM_VOICES; i++) {
+            m->drm_len[i] = dl[i];
+            m->eucl[i].enabled = 0u;
+            m->eucl[i].steps = dl[i];
+        }
+        if (st == 5u) {
+            /* IDM: genuine polymetric Euclidean groove across all 6 lanes */
+            static const uint8_t idm_k[6] = {5u, 4u, 7u, 3u, 2u, 3u};
+            static const uint8_t idm_r[6] = {0u, 3u, 0u, 2u, 4u, 1u};
+            for (i = 0u; i < DRM_NUM_VOICES; i++) {
+                m->eucl[i].enabled = 1u;
+                m->eucl[i].pulses  = idm_k[i];
+                m->eucl[i].steps   = dl[i];
+                m->eucl[i].rot     = idm_r[i];
+                skr_euclid_apply(m, (uint8_t)i);
+            }
+        } else {
+            for (i = 0u; i < SKR_SEQ_STEPS; i++) {
+                uint32_t s = i & 15u, bar = (i >> 4) & 3u;
+                uint8_t dm = 0u;
+                if (st == 0u) {
+                    /* MINIMAL: surgical 4/4 kick, micro ghost snares, clean clap, crisp CH + polymetric PC */
+                    if ((s & 3u) == 0u || (bar == 3u && s == 15u)) dm |= DRM_BIT_BD;
+                    if ((bar & 1u) && (s == 7u || s == 11u)) dm |= DRM_BIT_SD;
+                    if (bar == 3u && s == 14u) dm |= DRM_BIT_SD;
+                    if (s == 4u || s == 12u) dm |= DRM_BIT_CP;
+                    if ((s & 1u) == 1u || s == 2u || s == 10u) dm |= DRM_BIT_CH;
+                    if (s == 2u || s == 10u) dm = (uint8_t)((dm & ~DRM_BIT_CH) | DRM_BIT_OH);
+                    {
+                        uint32_t ps = i % dl[5];
+                        if (ps == 0u || ps == 3u || ps == 7u || ps == 10u) dm |= DRM_BIT_PC;
+                    }
+                    if (s == 0u || s == 12u) dm |= DRM_BIT_ACC;
+                } else if (st == 1u) {
+                    /* DRKTECH: warehouse 4/4 thump, driving offbeat OH, rolling CH, polymetric clang */
+                    if ((s & 3u) == 0u || (bar == 3u && s == 3u)) dm |= DRM_BIT_BD;
+                    if (s == 4u || s == 12u || ((bar & 1u) && s == 9u)) dm |= DRM_BIT_SD;
+                    if ((s & 1u) == 1u) dm |= DRM_BIT_CH;
+                    if ((s & 3u) == 2u) dm |= DRM_BIT_OH;
+                    if (s == 4u || s == 12u || (bar == 3u && s == 15u)) dm |= DRM_BIT_CP;
+                    {
+                        uint32_t ps = i % dl[5];
+                        if (ps == 0u || ps == 5u || ps == 10u) dm |= DRM_BIT_PC;
+                    }
+                    if (s == 0u || s == 8u || s == 12u) dm |= DRM_BIT_ACC;
+                } else if (st == 2u) {
+                    /* DNB: crisp two-step break + ghost snares + rolling 16th hats */
+                    if (s == 0u || s == 10u || ((bar & 1u) && s == 6u) || (bar == 3u && s == 14u)) dm |= DRM_BIT_BD;
+                    if (s == 4u || s == 12u || s == 7u || s == 9u || s == 15u) dm |= DRM_BIT_SD;
+                    if (s != 4u && s != 12u && s != 7u) dm |= DRM_BIT_CH;
+                    if (s == 2u || s == 8u) dm = (uint8_t)((dm & ~DRM_BIT_CH) | DRM_BIT_OH);
+                    if (s == 12u) dm |= DRM_BIT_CP;
+                    if ((bar & 1u) && (s == 14u || s == 15u)) dm |= DRM_BIT_PC;
+                    if (s == 0u || s == 4u || s == 12u) dm |= DRM_BIT_ACC;
+                } else if (st == 3u) {
+                    /* DUBTECH: cavernous sub space + dub rim polymeter */
+                    if (s == 0u || s == 10u || ((bar & 1u) && s == 6u)) dm |= DRM_BIT_BD;
+                    if (s == 12u || ((bar & 1u) && s == 4u)) dm |= DRM_BIT_SD;
+                    if (s == 2u || s == 5u || s == 7u || s == 10u || s == 13u || s == 15u) dm |= DRM_BIT_CH;
+                    if (s == 6u || s == 14u) dm = (uint8_t)((dm & ~DRM_BIT_CH) | DRM_BIT_OH);
+                    if (s == 12u) dm |= DRM_BIT_CP;
+                    {
+                        uint32_t ps = i % dl[5];
+                        if (ps == 0u || ps == 3u || ps == 8u || ps == 11u) dm |= DRM_BIT_PC;
+                    }
+                    if (s == 0u) dm |= DRM_BIT_ACC;
+                } else if (st == 4u) {
+                    /* INDUS: cold stomping EBM */
+                    if ((s & 3u) == 0u || (bar == 3u && (s == 14u || s == 15u))) dm |= DRM_BIT_BD;
+                    if (s == 4u || s == 12u || s == 11u) dm |= DRM_BIT_SD;
+                    if ((s & 1u) == 0u) dm |= DRM_BIT_CH;
+                    if (s == 2u || s == 10u) dm = (uint8_t)((dm & ~DRM_BIT_CH) | DRM_BIT_OH);
+                    if (s == 4u || s == 12u || s == 15u) dm |= DRM_BIT_CP;
+                    if (s == 0u || s == 3u || s == 6u || s == 8u || s == 11u || s == 14u) dm |= DRM_BIT_PC;
+                    if ((s & 3u) == 0u) dm |= DRM_BIT_ACC;
+                } else if (st == 6u) {
+                    /* AMBIENT: ultra-sparse deep pulses & distant clicks */
+                    if (i == 0u || i == 18u) dm |= (DRM_BIT_BD | DRM_BIT_ACC);
+                    if (i == 12u || i == 28u) dm |= DRM_BIT_SD;
+                    {
+                        uint32_t c = i % dl[2], p = i % dl[5];
+                        if (c == 0u || c == 5u || c == 9u) dm |= DRM_BIT_CH;
+                        if (i == 8u || i == 20u) dm = (uint8_t)((dm & ~DRM_BIT_CH) | DRM_BIT_OH);
+                        if (p == 0u || p == 7u) dm |= DRM_BIT_PC;
+                    }
+                } else {
+                    /* ACID: syncopated electro breakbeat */
+                    if (s == 0u || s == 6u || s == 10u || (bar == 3u && s == 14u)) dm |= DRM_BIT_BD;
+                    if (s == 4u || s == 12u) dm |= (DRM_BIT_SD | DRM_BIT_CP);
+                    if (s == 2u || s == 5u || s == 7u || s == 9u || s == 11u || s == 13u || s == 15u) dm |= DRM_BIT_CH;
+                    if (s == 2u || s == 10u) dm = (uint8_t)((dm & ~DRM_BIT_CH) | DRM_BIT_OH);
+                    {
+                        uint32_t ps = i % dl[5];
+                        if (ps == 3u || ps == 8u || ps == 11u) dm |= DRM_BIT_PC;
+                    }
+                    if (s == 0u || s == 10u) dm |= DRM_BIT_ACC;
+                }
+                m->drum_steps[i] = dm;
+            }
+        }
+    }
+
+    if (target == 2u || target >= 4u) {
+        static const int8_t BS_NOTES[8][16] = {
+            {0, 0, 0, 0, 0, 0, 12, 0, 0, 0, 3, 0, 0, 7, 0, 10},       /* MINIMAL */
+            {0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 3, 0, 0, 0, 1, 0},         /* DRKTECH */
+            {0, 0, 0, 3, 0, 1, 0, 0, 0, 0, 5, 3, 0, -2, 0, 1},        /* DNB */
+            {0, 0, 0, 7, 0, 0, 3, 0, 0, 0, 0, 5, 0, -2, 0, 0},        /* DUBTECH */
+            {0, 0, 12, 0, 0, 12, 1, 0, 0, 0, 12, 0, 3, 0, 7, 1},      /* INDUS */
+            {0, 3, 7, 12, 1, 0, 10, 5, 0, -2, 3, 8, 7, 0, 0, 0},      /* IDM */
+            {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},         /* AMBIENT */
+            {0, 12, 0, 0, 3, 12, 7, 0, 0, 10, 0, 12, 1, 0, -2, 7}     /* ACID */
+        };
+        static const uint16_t BS_ACT_MASK[8] = {
+            0x5455u, /* MINIMAL: 0,2,4,6,10,12,14 */
+            0xD77Fu, /* DRKTECH: rolling 16th rumble */
+            0x2D37u, /* DNB: heavy neuro bass phrasing */
+            0x2449u, /* DUBTECH: sparse deep 808 drops */
+            0xFFFFu, /* INDUS: machine 16ths */
+            0x35B5u, /* IDM: clipped odd-length bass */
+            0x0101u, /* AMBIENT: ultra-slow root drones */
+            0xB6DBu  /* ACID: squelchy 303 phrasing */
+        };
+        static const uint16_t BS_SLD_MASK[8] = {
+            0x4040u, 0x0420u, 0x0822u, 0x0040u, 0x0000u, 0x0410u, 0x0000u, 0x2424u
+        };
+        static const uint16_t BS_ACC_MASK[8] = {
+            0x0041u, 0x0401u, 0x0401u, 0x0041u, 0x1111u, 0x0809u, 0x0001u, 0x1421u
+        };
+        m->trk_len[2] = tl[2];
+        m->eucl[7].enabled = 0u;
+        for (i = 0u; i < SKR_SEQ_STEPS; i++) {
+            uint32_t s = i & 15u;
+            uint8_t fl = ((BS_ACT_MASK[st] >> s) & 1u) ? (uint8_t)STEP_BASS_ACT : 0u;
+            if (st == 6u) fl = (i == 0u || i == 16u) ? (uint8_t)STEP_BASS_ACT : 0u;
+            if (fl && ((BS_SLD_MASK[st] >> s) & 1u)) fl |= STEP_BASS_SLIDE;
+            if (fl && ((BS_ACC_MASK[st] >> s) & 1u)) fl |= STEP_BASS_ACC;
+            m->bass_steps[i].flags = fl;
+            m->bass_steps[i].note  = BS_NOTES[st][s];
+        }
+    }
+
+    if (target == 3u || target >= 4u) {
+        m->trk_len[3] = tl[3];
+        m->eucl[8].enabled = 0u;
+        for (i = 0u; i < SKR_SEQ_STEPS; i++) {
+            uint32_t s = i & 15u;
+            uint8_t fl = 0u;
+            int8_t note = 0;
+            if (st == 0u || st == 3u) {
+                /* Dub minor chord stabs on offbeats */
+                if ((i == 2u || i == 10u || i == 18u || i == 26u || i == 34u || i == 42u || i == 50u || i == 58u)) {
+                    fl = STEP_LEAD_ACT | STEP_LEAD_CHORD;
+                    note = (s == 10u) ? 5 : 0;
+                }
+            } else if (st == 1u || st == 4u) {
+                if (s == 0u || s == 10u) {
+                    fl = STEP_LEAD_ACT | STEP_LEAD_CHORD;
+                    note = (s == 10u) ? 1 : 0;
+                }
+            } else if (st == 2u) {
+                if (i == 0u || i == 26u || i == 32u || i == 58u) {
+                    fl = STEP_LEAD_ACT | STEP_LEAD_CHORD;
+                    note = (i >= 32u) ? 3 : 0;
+                }
+            } else if (st == 5u) {
+                uint32_t ls = i % tl[3];
+                if (ls == 0u || ls == 3u || ls == 7u || ls == 10u) {
+                    fl = STEP_LEAD_ACT | (ls == 0u ? STEP_LEAD_CHORD : 0u);
+                    note = (ls == 3u) ? 7 : ((ls == 7u) ? 10 : ((ls == 10u) ? 3 : 0));
+                }
+            } else if (st == 6u) {
+                if (i == 0u || i == 12u) {
+                    fl = STEP_LEAD_ACT | STEP_LEAD_CHORD;
+                    note = (i == 12u) ? 3 : 0;
+                }
+            } else {
+                if (s == 2u || s == 14u) {
+                    fl = STEP_LEAD_ACT | STEP_LEAD_CHORD;
+                    note = (s == 14u) ? 7 : 0;
+                }
+            }
+            m->lead_steps[i].flags = fl;
+            m->lead_steps[i].note  = note;
+        }
+    }
+}
+
 void skr_mod_init(skr_mod_t *m, uint32_t seed)
 {
     uint32_t i;
-    static const int8_t pat_sk[16]   = {0, 0, 7, 0, 3, 0, 12, -5, 0, 5, 7, 10, 0, -2, 3, 7};
-    static const int8_t pat_bass[16] = {0, 0, 12, 0, 3, 0, 7, 5, 0, 0, 10, 7, -2, 0, 3, 5};
-    static const uint8_t b_act[16]   = {1, 0, 1, 1, 1, 0, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1};
+    static const uint8_t DEF_PULSES[SKR_EUCL_SLOTS] = {4u, 2u, 8u, 2u, 2u, 3u, 6u, 7u, 3u};
     memset(m, 0, sizeof(*m));
     m->rng = seed ? seed : 0xA5A55A5Au;
     m->bpm = 120u;
-    m->pat_len = 32u;
+    m->pat_len = 16u;
     m->swing = 0u;
     m->step_prob = 100u;
     m->bank_follow = 0u;
     m->chaos_drift = 0u;
+    m->scale_id = SCALE_MINOR;
+    m->rand_density = 50u;
+    m->rand_style = 0u;
+
+    for (i = 0u; i < DRM_NUM_VOICES; i++) m->drm_len[i] = 16u;
+    for (i = 0u; i < 4u; i++)             m->trk_len[i] = 16u;
+    for (i = 0u; i < SKR_EUCL_SLOTS; i++) {
+        m->eucl[i].enabled = 0u;
+        m->eucl[i].pulses  = DEF_PULSES[i];
+        m->eucl[i].steps   = 16u;
+        m->eucl[i].rot     = 0u;
+    }
 
     /* Default LFO 1 & 2 */
     m->lfo[0].wave = LFO_WAVE_SINE;
@@ -95,50 +498,26 @@ void skr_mod_init(skr_mod_t *m, uint32_t seed)
     m->arp.octaves = 1u;
     m->arp.dir = 1;
 
-    /* Preload 64-step 4-track pattern with phrasing variations across bars 1..4 */
-    for (i = 0; i < SKR_SEQ_STEPS; i++) {
-        uint32_t s = i & 15u;
-        uint8_t dm = 0u;
-        int8_t note = pat_sk[s];
-        if ((i >> 4) == 1u && s >= 12u) note = (int8_t)(note + 5);
-        if ((i >> 4) == 3u && s >= 12u) note = (int8_t)(note + 7);
-
-        m->steps[i].active = (s % 2u == 0u || s == 7u || s == 11u || s == 15u) ? 1u : 0u;
-        m->steps[i].note_offset = note;
-        m->steps[i].flow_lock = -1;
-        m->steps[i].stutter_lock = 0u;
-        m->steps[i].accent = (s % 4u == 0u) ? 1u : 0u;
-
-        /* Drums: 4-on-the-floor kick, snare+clap on 4&12, offbeat hats, bar-end fills */
-        if ((s & 3u) == 0u) dm |= (uint8_t)DRM_BIT_BD;
-        if (s == 4u || s == 12u) dm |= (uint8_t)(DRM_BIT_SD | DRM_BIT_CP);
-        if ((s & 3u) == 2u) dm |= (uint8_t)DRM_BIT_CH;
-        else if ((s & 1u) == 1u) dm |= (uint8_t)DRM_BIT_CH;
-        if (s == 10u) dm |= (uint8_t)DRM_BIT_OH;
-        if (s == 14u) dm |= (uint8_t)DRM_BIT_PC;
-        if (i == 30u || i == 31u || i >= 61u) dm |= (uint8_t)(DRM_BIT_SD | DRM_BIT_PC | DRM_BIT_ACC);
-        if (s == 0u || s == 12u) dm |= (uint8_t)DRM_BIT_ACC;
-        m->drum_steps[i] = dm;
-
-        /* Bass: Acid/Sub quantized line */
-        m->bass_steps[i].flags = b_act[s] ? (uint8_t)STEP_BASS_ACT : 0u;
-        if (s == 6u || s == 14u) m->bass_steps[i].flags |= (uint8_t)STEP_BASS_SLIDE;
-        if (s == 0u || s == 10u) m->bass_steps[i].flags |= (uint8_t)STEP_BASS_ACC;
-        m->bass_steps[i].note = pat_bass[s];
-
-        /* Lead / Chords: atmospheric sparse stabs */
-        m->lead_steps[i].flags = (s == 0u || s == 6u || s == 12u) ? (uint8_t)(STEP_LEAD_ACT | STEP_LEAD_CHORD) : 0u;
-        m->lead_steps[i].note = (s == 6u) ? 7 : ((s == 12u) ? 3 : 0);
-    }
+    skr_mod_clear_all(m); /* Clean blank piano rolls on boot */
     m->seq_enabled = 1u;
 }
 
 void skr_mod_start_seq(skr_mod_t *m)
 {
+    uint32_t i;
     uint8_t safe_len;
     if (!m) return;
     safe_len = (m->pat_len >= 16u && m->pat_len <= SKR_SEQ_STEPS) ? m->pat_len : 32u;
+    m->step_count = 0xFFFFFFFFu;
     m->seq_step = (uint8_t)(safe_len - 1u);
+    for (i = 0u; i < DRM_NUM_VOICES; i++) {
+        uint8_t dl = (m->drm_len[i] >= 1u && m->drm_len[i] <= SKR_SEQ_STEPS) ? m->drm_len[i] : 16u;
+        m->drm_step[i] = (uint8_t)(dl - 1u);
+    }
+    for (i = 0u; i < 4u; i++) {
+        uint8_t tl = (m->trk_len[i] >= 1u && m->trk_len[i] <= SKR_SEQ_STEPS) ? m->trk_len[i] : safe_len;
+        m->trk_step[i] = (uint8_t)(tl - 1u);
+    }
     m->step_acc = 100000u;
     m->seq_playing = 1u;
 }
@@ -153,68 +532,70 @@ void skr_mod_gen_track(skr_mod_t *m, uint32_t track_id)
 {
     uint32_t i;
     uint8_t sc = m->scale_id ? m->scale_id : (uint8_t)SCALE_MINOR;
+    uint8_t dens = (m->rand_density >= 10u && m->rand_density <= 100u) ? m->rand_density : 55u;
 
     if (track_id == 0u || track_id >= 4u) {
-        uint32_t pulses = 6u + (mod_rng(&m->rng) % 6u);
-        uint32_t rot = mod_rng(&m->rng) & 15u;
+        uint32_t slen = (m->trk_len[0] >= 1u && m->trk_len[0] <= SKR_SEQ_STEPS) ? m->trk_len[0] : 16u;
+        uint32_t pulses = 2u + ((slen * (uint32_t)dens) / 150u);
+        uint32_t rot = mod_rng(&m->rng) % slen;
         uint32_t bucket = 0u;
-        for (i = 0; i < SKR_SEQ_STEPS; i++) {
-            uint32_t idx = (i + rot) & 63u;
+        if (pulses > slen) pulses = slen;
+        m->eucl[6].enabled = 0u;
+        for (i = 0u; i < SKR_SEQ_STEPS; i++) {
             uint32_t r = mod_rng(&m->rng);
-            bucket += pulses;
-            if (bucket >= 16u) {
-                bucket -= 16u;
-                m->steps[idx].active = 1u;
+            if (i < slen) {
+                uint32_t idx = (i + rot) % slen;
+                bucket += pulses;
+                if (bucket >= slen) { bucket -= slen; m->steps[idx].active = 1u; }
+                else                 { m->steps[idx].active = 0u; }
+                m->steps[idx].note_offset = skr_quantize_st((int32_t)(r % 25u) - 12, sc);
+                m->steps[idx].accent = ((r >> 8) & 3u) == 0u ? 1u : 0u;
+                m->steps[idx].flow_lock = ((r >> 12) & 7u) == 0u ? (int16_t)((r >> 16) & 1023u) : -1;
+                m->steps[idx].stutter_lock = ((r >> 26) & 15u) == 0u ? (uint8_t)(1u + (r & 3u)) : 0u;
             } else {
-                m->steps[idx].active = 0u;
+                m->steps[i].active = 0u;
             }
-            m->steps[idx].note_offset = skr_quantize_st((int32_t)(r % 25u) - 12, sc);
-            m->steps[idx].accent = ((r >> 8) & 3u) == 0u ? 1u : 0u;
-            m->steps[idx].flow_lock = ((r >> 12) & 7u) == 0u ? (int16_t)((r >> 16) & 1023u) : -1;
-            m->steps[idx].stutter_lock = ((r >> 26) & 15u) == 0u ? (uint8_t)(1u + (r & 3u)) : 0u;
         }
     }
 
     if (track_id == 1u || track_id >= 4u) {
-        uint32_t bd_style = mod_rng(&m->rng) & 3u;
-        for (i = 0; i < SKR_SEQ_STEPS; i++) {
-            uint32_t s = i & 15u;
-            uint32_t r = mod_rng(&m->rng);
-            uint8_t dm = 0u;
-            if (bd_style == 0u) {
-                if ((s & 3u) == 0u) dm |= (uint8_t)DRM_BIT_BD;
-            } else {
-                if (s == 0u || s == 3u || s == 6u || s == 10u || (s == 14u && (r & 1u))) dm |= (uint8_t)DRM_BIT_BD;
-            }
-            if (s == 4u || s == 12u) dm |= (uint8_t)(DRM_BIT_SD | ((r & 1u) ? DRM_BIT_CP : 0u));
-            if ((s & 1u) == 0u || (r & 3u) == 0u) dm |= (uint8_t)DRM_BIT_CH;
-            if ((s == 2u || s == 10u) && ((r >> 4) & 1u)) dm = (uint8_t)((dm & ~DRM_BIT_CH) | DRM_BIT_OH);
-            if (((r >> 8) & 7u) == 0u) dm |= (uint8_t)DRM_BIT_PC;
-            if ((i & 15u) == 15u) dm |= (uint8_t)(DRM_BIT_SD | DRM_BIT_PC | DRM_BIT_ACC);
-            if (s == 0u || s == 12u) dm |= (uint8_t)DRM_BIT_ACC;
-            m->drum_steps[i] = dm;
-        }
+        skr_mod_rand_drums_full(m, dens);
     }
 
     if (track_id == 2u || track_id >= 4u) {
-        static const int8_t oct_pool[4] = {0, 0, 12, 7};
-        for (i = 0; i < SKR_SEQ_STEPS; i++) {
+        static const int8_t dark_pool[8] = {0, 0, 0, 3, 5, 7, 10, -2};
+        uint32_t blen = (m->trk_len[2] >= 1u && m->trk_len[2] <= SKR_SEQ_STEPS) ? m->trk_len[2] : 16u;
+        m->eucl[7].enabled = 0u;
+        for (i = 0u; i < SKR_SEQ_STEPS; i++) {
             uint32_t r = mod_rng(&m->rng);
-            uint8_t fl = ((r & 3u) != 0u) ? (uint8_t)STEP_BASS_ACT : 0u;
-            if ((r & 15u) == 2u) fl |= (uint8_t)STEP_BASS_SLIDE;
-            if ((r & 7u) == 0u)  fl |= (uint8_t)STEP_BASS_ACC;
-            m->bass_steps[i].flags = fl;
-            m->bass_steps[i].note = skr_quantize_st((int32_t)oct_pool[(r >> 4) & 3u] + (int32_t)((r >> 8) % 7u) - 2, sc);
+            if (i < blen) {
+                uint8_t hit = ((r % 100u) < dens) || (i == 0u);
+                uint8_t fl = hit ? (uint8_t)STEP_BASS_ACT : 0u;
+                if (hit && ((r >> 12) & 7u) == 0u) fl |= STEP_BASS_SLIDE;
+                if (hit && (((r >> 16) & 7u) == 0u || i == 0u)) fl |= STEP_BASS_ACC;
+                m->bass_steps[i].flags = fl;
+                m->bass_steps[i].note = skr_quantize_st((int32_t)dark_pool[(r >> 4) & 7u] + (((r >> 8) & 3u) == 0u ? 12 : 0), sc);
+            } else {
+                m->bass_steps[i].flags = 0u;
+            }
         }
     }
 
     if (track_id == 3u || track_id >= 4u) {
-        for (i = 0; i < SKR_SEQ_STEPS; i++) {
-            uint32_t s = i & 15u;
+        static const int8_t lead_pool[8] = {0, 3, 7, 10, 12, -5, 5, 0};
+        uint32_t llen = (m->trk_len[3] >= 1u && m->trk_len[3] <= SKR_SEQ_STEPS) ? m->trk_len[3] : 16u;
+        uint32_t lead_p = (dens * 45u) / 100u;
+        if (lead_p < 12u) lead_p = 12u;
+        m->eucl[8].enabled = 0u;
+        for (i = 0u; i < SKR_SEQ_STEPS; i++) {
             uint32_t r = mod_rng(&m->rng);
-            uint8_t act = (s == 0u || s == 6u || s == 12u || ((r & 15u) == 0u)) ? 1u : 0u;
-            m->lead_steps[i].flags = act ? (uint8_t)(STEP_LEAD_ACT | (((r >> 2) & 1u) ? STEP_LEAD_CHORD : 0u)) : 0u;
-            m->lead_steps[i].note = skr_quantize_st((int32_t)((r >> 6) % 15u) - 3, sc);
+            if (i < llen) {
+                uint8_t act = ((r % 100u) < lead_p) || ((i & 15u) == 0u) ? 1u : 0u;
+                m->lead_steps[i].flags = act ? (uint8_t)(STEP_LEAD_ACT | (((r >> 2) & 1u) ? STEP_LEAD_CHORD : 0u)) : 0u;
+                m->lead_steps[i].note = skr_quantize_st((int32_t)lead_pool[(r >> 6) & 7u], sc);
+            } else {
+                m->lead_steps[i].flags = 0u;
+            }
         }
     }
 }
@@ -244,12 +625,40 @@ void skr_mod_copy_bank(skr_mod_t *m, uint32_t track_id, uint32_t src_bank, int d
 void skr_mod_clear_track(skr_mod_t *m, uint32_t track_id)
 {
     uint32_t i;
+    if (!m) return;
     for (i = 0u; i < SKR_SEQ_STEPS; i++) {
-        if (track_id == 0u || track_id >= 4u) m->steps[i].active = 0u;
-        if (track_id == 1u || track_id >= 4u) m->drum_steps[i] = 0u;
-        if (track_id == 2u || track_id >= 4u) { m->bass_steps[i].flags = 0u; m->bass_steps[i].note = 0; }
-        if (track_id == 3u || track_id >= 4u) { m->lead_steps[i].flags = 0u; m->lead_steps[i].note = 0; }
+        if (track_id == 0u || track_id >= 4u) {
+            m->steps[i].active = 0u; m->steps[i].note_offset = 0; m->steps[i].flow_lock = -1;
+            m->steps[i].stutter_lock = 0u; m->steps[i].accent = 0u; m->steps[i].gate = 0u; m->steps[i].prob = 0u;
+        }
+        if (track_id == 1u || track_id >= 4u) {
+            m->drum_steps[i] = 0u;
+            m->drum_plock[i].vel = 0u; m->drum_plock[i].ratchet = 0u;
+            m->drum_plock[i].pitch = 0; m->drum_plock[i].prob = 0u;
+        }
+        if (track_id == 2u || track_id >= 4u) {
+            m->bass_steps[i].flags = 0u; m->bass_steps[i].note = 0;
+            m->bass_steps[i].gate = 0u; m->bass_steps[i].prob = 0u;
+        }
+        if (track_id == 3u || track_id >= 4u) {
+            m->lead_steps[i].flags = 0u; m->lead_steps[i].note = 0;
+            m->lead_steps[i].gate = 0u; m->lead_steps[i].prob = 0u;
+        }
     }
+    if (track_id == 0u)      m->eucl[6].enabled = 0u;
+    else if (track_id == 1u) { for (i = 0u; i < 6u; i++) m->eucl[i].enabled = 0u; }
+    else if (track_id == 2u) m->eucl[7].enabled = 0u;
+    else if (track_id == 3u) m->eucl[8].enabled = 0u;
+    else                     { for (i = 0u; i < SKR_EUCL_SLOTS; i++) m->eucl[i].enabled = 0u; }
+}
+
+void skr_mod_clear_all(skr_mod_t *m)
+{
+    skr_mod_clear_track(m, 4u);
+    m->skrw_gate_rem = 0u;
+    m->bass_gate_rem = 0u;
+    m->lead_gate_rem = 0u;
+    m->retrig_rem = 0u;
 }
 
 static void step_lfo(skr_lfo_t *l, uint32_t n_frames, uint32_t *rng)
@@ -433,7 +842,6 @@ void skr_mod_tick(skr_mod_t *m, skr_engine_t *e, skr_fx_t *fx,
     else if (m->arp.div_idx == 2u) arp_div_smp >>= 2;
     else if (m->arp.div_idx >= 3u) arp_div_smp >>= 3;
 
-    /* Key edge triggers for TRIG mode and transpose */
     if (new_keys) {
         if (m->env.mode == ENV_MODE_TRIG) skr_mod_trigger_env(m);
         if (m->arp.mode == ARP_OFF && m->arp_target == 0u) {
@@ -448,7 +856,6 @@ void skr_mod_tick(skr_mod_t *m, skr_engine_t *e, skr_fx_t *fx,
     }
     m->prev_held_mask = m->held_mask;
 
-    /* Synth gate-release timers (Bass + Poly Lead step/arp Note-Offs) */
     if (syn) {
         if (m->bass_gate_rem > 0u) {
             if (m->bass_gate_rem <= n_frames) {
@@ -468,7 +875,6 @@ void skr_mod_tick(skr_mod_t *m, skr_engine_t *e, skr_fx_t *fx,
         }
     }
 
-    /* Chaos Drift: slow organic parameter walk every ~0.5s */
     if (m->chaos_drift > 0u) {
         m->drift_acc += n_frames;
         if (m->drift_acc >= 22050u) {
@@ -484,7 +890,6 @@ void skr_mod_tick(skr_mod_t *m, skr_engine_t *e, skr_fx_t *fx,
         }
     }
 
-    /* Arp clock */
     if (m->arp.mode != ARP_OFF && m->held_mask != 0u) {
         m->arp_acc += n_frames;
         if (m->arp_acc >= arp_div_smp) {
@@ -499,7 +904,6 @@ void skr_mod_tick(skr_mod_t *m, skr_engine_t *e, skr_fx_t *fx,
         m->arp.out_st = 0;
     }
 
-    /* Live Drum 1/32 Fill Roll & Lane Ratchet (work live even when sequencer stopped) */
     if (drums && !(m->track_mute_mask & 2u)) {
         uint32_t fdiv = base_16 >> 1;
         if (fdiv < 128u) fdiv = 128u;
@@ -521,12 +925,28 @@ void skr_mod_tick(skr_mod_t *m, skr_engine_t *e, skr_fx_t *fx,
         } else {
             drums->ratchet_acc = 0u;
         }
+        if (m->retrig_rem > 0u) {
+            m->retrig_acc += n_frames;
+            if (m->retrig_acc >= m->retrig_div) {
+                m->retrig_acc -= m->retrig_div;
+                m->retrig_rem--;
+                skr_drums_trigger_plock(drums, m->retrig_mask, m->retrig_vel, m->retrig_pitch);
+            }
+        } else {
+            m->retrig_acc = 0u;
+        }
     } else {
         m->fill_acc = 0u;
+        m->retrig_rem = 0u;
         if (drums) drums->ratchet_acc = 0u;
     }
 
-    /* 64-Step 4-Track Sequencer clock (Internal or External MIDI Clock Lock) */
+    if (m->skrw_gate_rem > 0u) {
+        if (m->skrw_gate_rem <= n_frames) m->skrw_gate_rem = 0u;
+        else m->skrw_gate_rem -= n_frames;
+    }
+
+    /* Polymetric 64-Step 4-Track Sequencer clock */
     if (m->seq_playing) {
         uint8_t step_adv = 0u;
         if (m->ext_clk_active) {
@@ -544,45 +964,127 @@ void skr_mod_tick(skr_mod_t *m, skr_engine_t *e, skr_fx_t *fx,
         }
 
         if (step_adv) {
-            m->seq_step = (uint8_t)((m->seq_step + 1u) % safe_len);
-            uint8_t pass = (m->step_prob >= 100u) || ((mod_rng(&m->rng) % 100u) < m->step_prob);
+            uint8_t pass;
+            m->step_count++;
+            m->seq_step = (uint8_t)(m->step_count % safe_len);
+            for (i = 0u; i < 4u; i++) {
+                uint8_t tl = (m->trk_len[i] >= 1u && m->trk_len[i] <= SKR_SEQ_STEPS) ? m->trk_len[i] : (uint8_t)safe_len;
+                m->trk_step[i] = (uint8_t)(m->step_count % (uint32_t)tl);
+            }
+            for (i = 0u; i < DRM_NUM_VOICES; i++) {
+                uint8_t dl = (m->drm_len[i] >= 1u && m->drm_len[i] <= SKR_SEQ_STEPS) ? m->drm_len[i] : 16u;
+                m->drm_step[i] = (uint8_t)(m->step_count % (uint32_t)dl);
+            }
+
+            pass = (m->step_prob >= 100u) || ((mod_rng(&m->rng) % 100u) < m->step_prob);
             if (pass) {
-                uint8_t dm = m->drum_steps[m->seq_step];
-                const skr_bass_step_t *bs = &m->bass_steps[m->seq_step];
-                const skr_lead_step_t *ls = &m->lead_steps[m->seq_step];
-                if (m->seq_enabled && !(m->track_mute_mask & 1u) && m->steps[m->seq_step].active && m->env.mode == ENV_MODE_TRIG) {
-                    skr_mod_trigger_env(m);
+                uint8_t sk_idx = m->trk_step[0] & 63u;
+                uint8_t d_idx  = m->trk_step[1] & 63u;
+                uint8_t b_idx  = m->trk_step[2] & 63u;
+                uint8_t l_idx  = m->trk_step[3] & 63u;
+                uint8_t b_len  = (m->trk_len[2] >= 1u && m->trk_len[2] <= SKR_SEQ_STEPS) ? m->trk_len[2] : (uint8_t)safe_len;
+                uint8_t dm_out = 0u;
+                uint8_t dacc   = (drums && (drums->live_fx_mask & DRM_FX_SLAM)) ? 1u : 0u;
+                const skr_seq_step_t  *ss = &m->steps[sk_idx];
+                const skr_bass_step_t *bs = &m->bass_steps[b_idx];
+                const skr_lead_step_t *ls = &m->lead_steps[l_idx];
+                const skr_drum_plock_t *dp = &m->drum_plock[d_idx];
+
+                /* Skrewell step trigger + gate + per-step prob */
+                if (m->seq_enabled && !(m->track_mute_mask & 1u) && ss->active) {
+                    uint8_t sp_ok = (ss->prob == 0u || ss->prob >= 10u) ? 1u :
+                                    ((mod_rng(&m->rng) % 100u) < (uint32_t)ss->prob * 10u);
+                    if (sp_ok) {
+                        uint32_t sg = step_16_smp;
+                        if (ss->gate == 1u)      sg = step_16_smp >> 2;
+                        else if (ss->gate == 2u) sg = step_16_smp >> 1;
+                        else if (ss->gate == 3u) sg = step_16_smp;
+                        else if (ss->gate == 4u) sg = step_16_smp << 1;
+                        else if (ss->gate >= 5u) sg = step_16_smp << 2;
+                        else                     sg = (step_16_smp * 3u) >> 2;
+                        m->skrw_gate_rem = sg;
+                        if (m->env.mode == ENV_MODE_TRIG) skr_mod_trigger_env(m);
+                    }
                 }
-                if (drums && !(m->track_mute_mask & 2u) && (dm & 0x3Fu)) {
-                    uint8_t dacc = (uint8_t)(((dm >> 6) & 1u) | ((drums->live_fx_mask & DRM_FX_SLAM) ? 1u : 0u));
-                    skr_drums_trigger(drums, (uint8_t)(dm & 0x3Fu), dacc);
+
+                /* Drum polymetric triggers + P-Lock prob/velocity/pitch/ratchet */
+                for (i = 0u; i < DRM_NUM_VOICES; i++) {
+                    uint8_t dstep = m->drm_step[i] & 63u;
+                    uint8_t ds = m->drum_steps[dstep];
+                    if ((ds >> i) & 1u) {
+                        uint8_t pr = m->drum_plock[dstep].prob;
+                        if (pr == 0u || pr >= 10u || (mod_rng(&m->rng) % 100u) < (uint32_t)pr * 10u) {
+                            dm_out |= (uint8_t)(1u << i);
+                            if (ds & DRM_BIT_ACC) dacc = 1u;
+                        }
+                    }
                 }
+                if (drums && !(m->track_mute_mask & 2u) && dm_out) {
+                    uint8_t vel = dp->vel ? dp->vel : (dacc ? 2u : 0u);
+                    skr_drums_trigger_plock(drums, dm_out, vel, dp->pitch);
+                    if (dp->ratchet > 0u) {
+                        uint8_t rc = dp->ratchet > 3u ? 3u : dp->ratchet;
+                        uint32_t div = step_16_smp / (uint32_t)(rc + 1u);
+                        m->retrig_rem = rc;
+                        m->retrig_mask = dm_out;
+                        m->retrig_vel = vel;
+                        m->retrig_pitch = dp->pitch;
+                        m->retrig_div = div < 180u ? 180u : div;
+                        m->retrig_acc = 0u;
+                    }
+                }
+
+                /* Bass trigger + P-Lock prob & gate */
                 if (syn && !(m->track_mute_mask & 4u) && (bs->flags & STEP_BASS_ACT)) {
-                    uint8_t nxt = (uint8_t)((m->seq_step + 1u) % safe_len);
-                    uint8_t leg = (m->bass_steps[nxt].flags & (STEP_BASS_ACT | STEP_BASS_SLIDE)) == (STEP_BASS_ACT | STEP_BASS_SLIDE);
-                    int32_t bnote = 41 + (int32_t)e->patch.transpose_st +
-                                    (int32_t)skr_quantize_st(bs->note, m->scale_id);
-                    if (bnote < 24) bnote = 24; else if (bnote > 84) bnote = 84;
-                    skr_synth_trig_bass(syn, (uint8_t)bnote,
-                                        (uint8_t)((bs->flags & STEP_BASS_ACC) ? 1u : 0u),
-                                        (uint8_t)((bs->flags & STEP_BASS_SLIDE) ? 1u : 0u));
-                    m->bass_gate_rem = leg ? ((step_16_smp * 10u) >> 3) : ((step_16_smp * 5u) >> 3);
+                    uint8_t bp_ok = (bs->prob == 0u || bs->prob >= 10u) ? 1u :
+                                    ((mod_rng(&m->rng) % 100u) < (uint32_t)bs->prob * 10u);
+                    if (bp_ok) {
+                        uint8_t nxt = (uint8_t)((b_idx + 1u) % b_len);
+                        uint8_t leg = (m->bass_steps[nxt].flags & (STEP_BASS_ACT | STEP_BASS_SLIDE)) == (STEP_BASS_ACT | STEP_BASS_SLIDE);
+                        int32_t bnote = 41 + (int32_t)e->patch.transpose_st +
+                                        (int32_t)skr_quantize_st(bs->note, m->scale_id);
+                        uint32_t bg;
+                        if (bnote < 24) bnote = 24; else if (bnote > 84) bnote = 84;
+                        skr_synth_trig_bass(syn, (uint8_t)bnote,
+                                            (uint8_t)((bs->flags & STEP_BASS_ACC) ? 1u : 0u),
+                                            (uint8_t)((bs->flags & STEP_BASS_SLIDE) ? 1u : 0u));
+                        if (bs->gate == 1u)      bg = step_16_smp >> 2;
+                        else if (bs->gate == 2u) bg = step_16_smp >> 1;
+                        else if (bs->gate == 3u) bg = (step_16_smp * 15u) >> 4;
+                        else if (bs->gate == 4u) bg = step_16_smp << 1;
+                        else if (bs->gate >= 5u) bg = step_16_smp << 2;
+                        else                     bg = leg ? ((step_16_smp * 10u) >> 3) : ((step_16_smp * 5u) >> 3);
+                        m->bass_gate_rem = bg;
+                    }
                 }
+
+                /* Lead trigger + P-Lock prob & gate */
                 if (syn && !(m->track_mute_mask & 8u) && (ls->flags & STEP_LEAD_ACT)) {
-                    int32_t lnote = 65 + (int32_t)e->patch.transpose_st +
-                                    (int32_t)skr_quantize_st(ls->note, m->scale_id);
-                    if (lnote < 36) lnote = 36; else if (lnote > 100) lnote = 100;
-                    skr_synth_trig_lead(syn, (uint8_t)lnote,
-                                        (uint8_t)((ls->flags & STEP_LEAD_CHORD) ? 1u : 0u), m->scale_id);
-                    m->lead_gate_rem = (syn->lead_wave == LEAD_WAVE_FMBEL)
-                                       ? step_16_smp : ((step_16_smp * 3u) >> 2);
+                    uint8_t lp_ok = (ls->prob == 0u || ls->prob >= 10u) ? 1u :
+                                    ((mod_rng(&m->rng) % 100u) < (uint32_t)ls->prob * 10u);
+                    if (lp_ok) {
+                        int32_t lnote = 65 + (int32_t)e->patch.transpose_st +
+                                        (int32_t)skr_quantize_st(ls->note, m->scale_id);
+                        uint32_t lg;
+                        if (lnote < 36) lnote = 36; else if (lnote > 100) lnote = 100;
+                        skr_synth_trig_lead(syn, (uint8_t)lnote,
+                                            (uint8_t)((ls->flags & STEP_LEAD_CHORD) ? 1u : 0u), m->scale_id);
+                        if (ls->gate == 1u)      lg = step_16_smp >> 2;
+                        else if (ls->gate == 2u) lg = step_16_smp >> 1;
+                        else if (ls->gate == 3u) lg = step_16_smp;
+                        else if (ls->gate == 4u) lg = step_16_smp << 1;
+                        else if (ls->gate >= 5u) lg = step_16_smp << 2;
+                        else                     lg = (syn->lead_wave == LEAD_WAVE_FMBEL)
+                                                      ? step_16_smp : ((step_16_smp * 3u) >> 2);
+                        m->lead_gate_rem = lg;
+                    }
                 }
             }
         }
         if (m->seq_enabled) {
-            const skr_seq_step_t *st = &m->steps[m->seq_step];
+            const skr_seq_step_t *st = &m->steps[m->trk_step[0] & 63u];
             int32_t raw_tr = (int32_t)m->arp.out_st + (st->active ? (int32_t)st->note_offset : 0);
-            has_gate |= st->active ? 1u : 0u;
+            has_gate |= (m->skrw_gate_rem > 0u) ? 1u : 0u;
             e->mod_transpose = skr_quantize_st(raw_tr, m->scale_id);
             if (st->active && st->flow_lock >= 0) {
                 mod_flow += st->flow_lock - (int32_t)e->patch.flow;
@@ -604,7 +1106,6 @@ void skr_mod_tick(skr_mod_t *m, skr_engine_t *e, skr_fx_t *fx,
         fx->live_mode = m->manual_live_fx;
     }
 
-    /* LFOs */
     for (i = 0; i < SKR_NUM_LFOS; i++) {
         int32_t val;
         step_lfo(&m->lfo[i], n_frames, &m->rng);
@@ -622,7 +1123,6 @@ void skr_mod_tick(skr_mod_t *m, skr_engine_t *e, skr_fx_t *fx,
         }
     }
 
-    /* ADSR Envelope */
     step_env(&m->env, has_gate, n_frames);
     mod_flow += ((int32_t)m->env.level_q15 * (int32_t)m->env.env_to_flow) >> 15;
     if (m->flow_surge) mod_flow += 512;

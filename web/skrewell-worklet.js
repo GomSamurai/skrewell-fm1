@@ -51,6 +51,41 @@ class SkrewellWorklet extends AudioWorkletProcessor {
         case 'genTrack': e.genTrack(msg.trackId | 0); this.sendSeqState(); break;
         case 'copyBank': e.copyBank(msg.trackId ?? 4, msg.srcBank ?? 0, msg.dstBank ?? -1); this.sendSeqState(); break;
         case 'clearTrack': e.clearTrack(msg.trackId | 0); this.sendSeqState(); break;
+        case 'clearAllPatterns': e.clearAllPatterns(); this.sendSeqState(); break;
+        case 'loadDrumKit':
+          e.loadDrumKit(msg.kitId | 0);
+          if (msg.audition !== undefined) e.triggerDrum(1 << ((msg.audition | 0) % 6), 0);
+          this.sendFullState();
+          break;
+        case 'randDrumVoiceSound':
+          e.randDrumVoice((msg.lane | 0) % 6);
+          e.triggerDrum(1 << ((msg.lane | 0) % 6), 0);
+          this.sendFullState();
+          break;
+        case 'randDrumKitSound':
+          e.randDrumKit();
+          e.triggerDrum(1 << ((msg.lane | 0) % 6), 0);
+          this.sendFullState();
+          break;
+        case 'loadBassPreset':
+          e.loadBassPreset(msg.idx | 0);
+          this.sendFullState();
+          break;
+        case 'loadLeadPreset':
+          e.loadLeadPreset(msg.idx | 0);
+          this.sendFullState();
+          break;
+        case 'randBassSound':
+          e.randBassSound();
+          this.sendFullState();
+          break;
+        case 'randLeadSound':
+          e.randLeadSound();
+          this.sendFullState();
+          break;
+        case 'setDrumPlock':
+          if (m.drumPlock[msg.idx]) Object.assign(m.drumPlock[msg.idx], msg.patch);
+          break;
         case 'setEngineParam':
           if (msg.key === 'stereoWidth') e.stereoWidth = msg.value | 0;
           else if (msg.key === 'combFreeze') e.combFreeze = !!msg.value;
@@ -62,8 +97,9 @@ class SkrewellWorklet extends AudioWorkletProcessor {
           m.bassGateRem = 0;
           e.trigBass(msg.midiNote | 0, msg.accent ? 1 : 0, msg.slide ? 1 : 0);
           if (m.liveRec && m.seqPlaying && msg.noteOfs !== undefined) {
-            m.bassSteps[m.seqStep].note = msg.noteOfs | 0;
-            m.bassSteps[m.seqStep].flags = 1 | (msg.accent ? 4 : 0) | (msg.slide ? 2 : 0);
+            const bi = m.trkStep[2] & 63;
+            m.bassSteps[bi].note = msg.noteOfs | 0;
+            m.bassSteps[bi].flags = 1 | (msg.accent ? 4 : 0) | (msg.slide ? 2 : 0);
           }
           break;
         case 'relBass':
@@ -74,8 +110,9 @@ class SkrewellWorklet extends AudioWorkletProcessor {
           m.leadGateRem = 0;
           e.trigLead(msg.midiNote | 0, msg.chord ? 1 : 0, m.scaleId);
           if (m.liveRec && m.seqPlaying && msg.noteOfs !== undefined) {
-            m.leadSteps[m.seqStep].note = msg.noteOfs | 0;
-            m.leadSteps[m.seqStep].flags = 1 | (msg.chord ? 2 : 0);
+            const li = m.trkStep[3] & 63;
+            m.leadSteps[li].note = msg.noteOfs | 0;
+            m.leadSteps[li].flags = 1 | (msg.chord ? 2 : 0);
           }
           break;
         case 'relLead':
@@ -95,10 +132,70 @@ class SkrewellWorklet extends AudioWorkletProcessor {
           if (msg.patch) Object.assign(e.drums, msg.patch);
           else if (msg.key && (msg.key in e.drums)) e.drums[msg.key] = msg.value | 0;
           break;
+        case 'setDrumVoiceParam': {
+          const ln = (msg.lane | 0) % 6;
+          if (msg.param && Array.isArray(e.drums[msg.param])) {
+            e.drums[msg.param][ln] = Math.max(0, Math.min(1023, msg.value | 0));
+          }
+          break;
+        }
+        case 'setLaneLen': {
+          const ln = (msg.lane | 0) % 6;
+          const v = Math.max(1, Math.min(64, msg.len | 0));
+          m.drmLen[ln] = v;
+          m.eucl[ln].steps = v;
+          this.sendSeqState();
+          break;
+        }
+        case 'setTrkLen': {
+          const tk = (msg.track | 0) & 3;
+          m.trkLen[tk] = Math.max(1, Math.min(64, msg.len | 0));
+          this.sendSeqState();
+          break;
+        }
+        case 'setEuclid': {
+          const sl = Math.max(0, Math.min(8, msg.slot | 0));
+          const eq = m.eucl[sl];
+          if (msg.enabled !== undefined) eq.enabled = msg.enabled ? 1 : 0;
+          if (msg.steps !== undefined) eq.steps = Math.max(1, Math.min(64, msg.steps | 0));
+          if (msg.pulses !== undefined) eq.pulses = Math.max(0, Math.min(eq.steps, msg.pulses | 0));
+          if (msg.rot !== undefined) eq.rot = Math.max(0, Math.min(63, msg.rot | 0));
+          if (msg.apply || eq.enabled) e.applyEuclid(sl);
+          this.sendSeqState();
+          break;
+        }
+        case 'loadStyle':
+          e.loadStyle(msg.styleId | 0, msg.target ?? 4);
+          this.sendFullState();
+          this.sendSeqState();
+          break;
+        case 'randDrumLane':
+          e.randDrumLane((msg.lane | 0) % 6, msg.density ?? m.randDensity);
+          this.sendSeqState();
+          break;
+        case 'randDrumsFull':
+          e.randDrumsFull(msg.density ?? m.randDensity);
+          this.sendSeqState();
+          break;
+        case 'clearDrumLane':
+          e.clearDrumLane((msg.lane | 0) % 6);
+          this.sendSeqState();
+          break;
+        case 'syncLengths':
+          e.syncLengths(msg.len | 0);
+          this.sendSeqState();
+          break;
+        case 'setRandDensity':
+          m.randDensity = Math.max(10, Math.min(100, msg.density | 0));
+          break;
         case 'trigDrum':
           e.triggerDrum(msg.mask | 0, msg.accent ? 1 : 0);
           if (m.liveRec && m.seqPlaying && (msg.mask & 0x3f)) {
-            m.drumSteps[m.seqStep] |= (msg.mask & 0x3f) | (msg.accent ? 64 : 0);
+            for (let lb = 0; lb < 6; lb++) {
+              if ((msg.mask >> lb) & 1) {
+                m.drumSteps[m.drmStep[lb] & 63] |= (1 << lb) | (msg.accent ? 64 : 0);
+              }
+            }
           }
           break;
         case 'setSynthParam':
@@ -169,8 +266,16 @@ class SkrewellWorklet extends AudioWorkletProcessor {
       chaosDrift: m.chaosDrift,
       trackMuteMask: m.trackMuteMask,
       liveRec: m.liveRec,
+      drmLen: Array.from(m.drmLen),
+      drmStep: Array.from(m.drmStep),
+      trkLen: Array.from(m.trkLen),
+      trkStep: Array.from(m.trkStep),
+      eucl: m.eucl.map((q) => ({ ...q })),
+      randDensity: m.randDensity,
+      randStyle: m.randStyle,
       steps: m.steps,
       drumSteps: Array.from(m.drumSteps),
+      drumPlock: m.drumPlock,
       bassSteps: m.bassSteps,
       leadSteps: m.leadSteps,
     });
@@ -199,15 +304,17 @@ class SkrewellWorklet extends AudioWorkletProcessor {
       },
       drums: {
         kitId: e.drums.kitId, muteMask: e.drums.muteMask, toFx: e.drums.toFx,
-        bdPunch: e.drums.bdPunch, bdDecay: e.drums.bdDecay, sdSnap: e.drums.sdSnap, hatTone: e.drums.hatTone,
-        bdLvl: e.drums.bdLvl, sdLvl: e.drums.sdLvl, hatLvl: e.drums.hatLvl, percLvl: e.drums.percLvl,
-        drive: e.drums.drive, sidechain: e.drums.sidechain, masterLvl: e.drums.masterLvl,
+        vTune: Array.from(e.drums.vTune), vDecay: Array.from(e.drums.vDecay),
+        vTone: Array.from(e.drums.vTone), vLvl: Array.from(e.drums.vLvl),
+        tune: e.drums.tune, drive: e.drums.drive, sidechain: e.drums.sidechain, masterLvl: e.drums.masterLvl,
       },
       synth: {
-        bassWave: e.synth.bassWave, bassCut: e.synth.bassCut, bassRes: e.synth.bassRes,
-        bassDec: e.synth.bassDec, bassSub: e.synth.bassSub, bassLvl: e.synth.bassLvl, toFx: e.synth.toFx,
-        leadWave: e.synth.leadWave, leadCut: e.synth.leadCut, leadRes: e.synth.leadRes, leadDet: e.synth.leadDet,
-        leadRel: e.synth.leadRel, leadLvl: e.synth.leadLvl,
+        bassPreset: e.synth.bassPreset, bassWave: e.synth.bassWave, bassCut: e.synth.bassCut, bassRes: e.synth.bassRes,
+        bassAtk: e.synth.bassAtk, bassDec: e.synth.bassDec, bassSus: e.synth.bassSus, bassFEAmt: e.synth.bassFEAmt,
+        bassSub: e.synth.bassSub, bassLvl: e.synth.bassLvl, toFx: e.synth.toFx,
+        leadPreset: e.synth.leadPreset, leadWave: e.synth.leadWave, leadCut: e.synth.leadCut, leadRes: e.synth.leadRes,
+        leadDet: e.synth.leadDet, leadAtk: e.synth.leadAtk, leadRel: e.synth.leadRel, leadFEAmt: e.synth.leadFEAmt,
+        leadLvl: e.synth.leadLvl,
       },
     });
   }
@@ -259,6 +366,8 @@ class SkrewellWorklet extends AudioWorkletProcessor {
         spec: Array.from(this.engine.fx.specBand),
         waveL, waveR,
         seqStep: this.engine.mod.seqStep,
+        drmStep: Array.from(this.engine.mod.drmStep),
+        trkStep: Array.from(this.engine.mod.trkStep),
         seqPlaying: this.engine.mod.seqPlaying,
         envLvl: this.engine.mod.env.levelQ15,
         effFlow: Math.max(0, Math.min(1023, this.engine.patch.flow + this.engine.modFlow)),

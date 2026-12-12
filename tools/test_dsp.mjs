@@ -7,6 +7,8 @@ import {
   DRM_BIT_BD, DRM_BIT_SD, DRM_BIT_CH, DRM_BIT_OH, DRM_BIT_CP, DRM_BIT_PC, DRM_BIT_ACC,
   DRM_FX_FILL, DRM_FX_RATCHET, DRM_FX_CRUSH, DRM_FX_NOKICK, DRM_FX_SLAM,
   SYN_FX_OPEN, SYN_FX_SCREAM, SYN_FX_OCT, SYN_FX_DRIVE, SYN_FX_ECHO,
+  DRUM_KITS, STYLE_NAMES, EUCL_NAMES, STEP_BASS_ACT, STEP_LEAD_ACT,
+  BASS_WAVES, LEAD_WAVES, BASS_PRESET_NAMES, LEAD_PRESET_NAMES,
 } from '../web/skrewell-engine.js';
 
 function statsFor(buf) {
@@ -173,6 +175,7 @@ for (let idx = 0; idx < SKR_PRESETS.length; idx++) {
   assert.equal(quantizeSt(1, 1), 0, 'MINOR snaps C# to C');
   assert.equal(quantizeSt(6, 6), 7, '5THS snaps F# to G');
   assert.equal(SKR_SEQ_STEPS, 64, 'SKR_SEQ_STEPS should be 64');
+  eng.syncLengths(64);
   eng.genPattern();
   const activeSteps = eng.mod.steps.filter((s) => s.active).length;
   console.log(`Euclid/Chaos generator active steps: ${activeSteps}/64`);
@@ -310,16 +313,16 @@ for (let idx = 0; idx < SKR_PRESETS.length; idx++) {
   const wideSt = statsFor(buf.subarray(0, 8192));
   assert(wideSt.meanDiff > 400, `stereoWidth=1023 should produce wide stereo: ${wideSt.meanDiff}`);
 
-  // Independent Perc Level & Kick Sidechain Ducking
+  // Independent CP/PC Voice Levels & Kick Sidechain Ducking
   eng.mod.trackMuteMask = 1;
-  eng.drums.percLvl = 0;
+  eng.drums.vLvl[4] = 0; eng.drums.vLvl[5] = 0;
   eng.triggerDrum(DRM_BIT_CP | DRM_BIT_PC, 1);
   buf.fill(0); eng.renderInt32(buf, 512);
-  assert.equal(statsFor(buf.subarray(0, 1024)).rmsL, 0, 'percLvl=0 should silence Clap & Perc');
-  eng.drums.percLvl = 850;
+  assert.equal(statsFor(buf.subarray(0, 1024)).rmsL, 0, 'vLvl[4..5]=0 should silence Clap & Perc');
+  eng.drums.vLvl[4] = 850; eng.drums.vLvl[5] = 850;
   eng.triggerDrum(DRM_BIT_CP | DRM_BIT_PC, 1);
   buf.fill(0); eng.renderInt32(buf, 512);
-  assert(statsFor(buf.subarray(0, 1024)).rmsL > 200, 'percLvl=850 should produce Clap/Perc signal');
+  assert(statsFor(buf.subarray(0, 1024)).rmsL > 200, 'vLvl[4..5]=850 should produce Clap/Perc signal');
   for (let i = 0; i < 40; i++) { buf.fill(0); eng.renderInt32(buf, 256); }
 
   eng.mod.trackMuteMask = 0;
@@ -405,6 +408,7 @@ for (let idx = 0; idx < SKR_PRESETS.length; idx++) {
 
   // 7c. startSeq() triggers Step 0 on first audio block and resets stepAcc without burst-skipping
   const seqEng = new SkrewellEngine();
+  seqEng.loadStyle(0, 4);
   seqEng.mod.patLen = 32;
   seqEng.mod.bpm = 120;
   seqEng.mod.trackMuteMask = 0;
@@ -551,6 +555,7 @@ for (let idx = 0; idx < SKR_PRESETS.length; idx++) {
   assert(bdTailRms > 1200, `Kick tail at 150-200ms too short/weak: ${bdTailRms.toFixed(1)}`);
 
   const ds = mkDry();
+  ds.loadDrumKit(2); // 909CLB club snare wires
   ds.triggerDrum(DRM_BIT_SD, 1);
   const sdBuf = new Int32Array(6615 * 2); // 150 ms
   ds.renderInt32(sdBuf, 6615);
@@ -558,6 +563,7 @@ for (let idx = 0; idx < SKR_PRESETS.length; idx++) {
   assert(sdTail.rmsL > 450 && sdTail.zcr > 1200, `Snare wires must ring with bright ZCR at 75-150ms (rms=${sdTail.rmsL.toFixed(1)}, zcr=${sdTail.zcr.toFixed(0)})`);
 
   const doh = mkDry();
+  doh.loadDrumKit(2); // 909CLB open hat
   doh.triggerDrum(DRM_BIT_OH, 1);
   const ohBuf = new Int32Array(11025 * 2); // 250 ms
   doh.renderInt32(ohBuf, 11025);
@@ -565,6 +571,7 @@ for (let idx = 0; idx < SKR_PRESETS.length; idx++) {
   assert(ohTail.rmsL > 300 && ohTail.zcr > 2500, `Open Hat must shimmer past 200ms (rms=${ohTail.rmsL.toFixed(1)}, zcr=${ohTail.zcr.toFixed(0)})`);
 
   const dcp = mkDry();
+  dcp.loadDrumKit(2); // 909CLB handclap
   dcp.triggerDrum(DRM_BIT_CP, 1);
   const cpBuf = new Int32Array(8820 * 2); // 200 ms
   dcp.renderInt32(cpBuf, 8820);
@@ -602,6 +609,240 @@ for (let idx = 0; idx < SKR_PRESETS.length; idx++) {
   assert.equal(ls.synth.lv.filter((v) => v.gate === 1).length, 2, 'Releasing one poly note must leave 2 notes gated');
 
   console.log(`Suite 9 OK: BD_tail=${bdTailRms.toFixed(0)} SD_tail=${sdTail.rmsL.toFixed(0)}(${sdTail.zcr.toFixed(0)}Hz) OH_tail=${ohTail.rmsL.toFixed(0)} Bass_sus=${bSusRms.toFixed(0)} PolyLead_sus=${lSusRms.toFixed(0)}`);
+}
+
+// =========================================================================
+// SUITE 10: v1.1.0 Pro Drums, 8 Styles, Polymeter, Independent Euclidean & Random
+// =========================================================================
+{
+  const eng = new SkrewellEngine(44100);
+  assert.equal(DRUM_KITS.length, 12, 'Expected 12 electronic drum kits');
+  assert.equal(STYLE_NAMES.length, 8, 'Expected 8 electronic styles');
+  assert.equal(EUCL_NAMES.length, 9, 'Expected 9 Euclidean slots');
+  eng.mod.trackMuteMask = 1 | 4 | 8; // solo drums
+  eng.drums.masterLvl = 920;
+
+  const buf = new Int32Array(128 * 2);
+  for (let kit = 0; kit < 12; kit++) {
+    eng.loadDrumKit(kit);
+    for (let v = 0; v < 6; v++) {
+      eng.resetAudio();
+      eng.triggerDrum(1 << v, 1);
+      let pk = 0, sum = 0, n = 0;
+      for (let b = 0; b < 120; b++) {
+        buf.fill(0); eng.renderInt32(buf, 128);
+        for (let i = 0; i < buf.length; i += 2) {
+          const s = buf[i];
+          pk = Math.max(pk, Math.abs(s));
+          sum += s; n++;
+        }
+      }
+      assert(pk > 2500, `Kit ${kit} voice ${v} should produce strong signal (got pk=${pk})`);
+      if (v === 0) {
+        const dc = Math.abs(sum / n);
+        assert(dc < 500, `Kit ${kit} kick must be near zero-DC (got dc=${dc.toFixed(1)})`);
+      }
+    }
+  }
+
+  // Independent per-voice Tune/Decay/Tone/Level isolation
+  eng.resetAudio();
+  eng.drums.kitId = 0;
+  eng.drums.vLvl[1] = 0;
+  eng.triggerDrum(DRM_BIT_SD, 1);
+  buf.fill(0); eng.renderInt32(buf, 128);
+  assert.equal(statsFor(buf).rmsL, 0, 'vLvl[1]=0 must silence SD only');
+  eng.drums.vLvl[1] = 900; eng.drums.vDecay[1] = 950; eng.drums.vTone[1] = 880;
+  eng.triggerDrum(DRM_BIT_SD, 1);
+  for (let b = 0; b < 4; b++) { buf.fill(0); eng.renderInt32(buf, 128); }
+  assert(statsFor(buf).rmsL > 40, 'SD with vDecay=950 should ring cleanly');
+
+  // Polymetric step wrapping per drum lane & track
+  eng.mod.bpm = 120; eng.mod.swing = 0; eng.mod.trackMuteMask = 0xF; eng.mod.stepProb = 100;
+  eng.startSeq();
+  eng.mod.drmLen = new Uint8Array([16, 15, 12, 16, 16, 7]);
+  eng.mod.trkLen = new Uint8Array([14, 16, 10, 12]);
+  for (let i = 0; i < 48; i++) eng.modTick(5513);
+  assert.equal(eng.mod.stepCount, 47, '48 ticks from startSeq must advance stepCount to 47 (0..47)');
+  assert.equal(eng.mod.drmStep[5], 47 % 7, 'PC lane len=7 must wrap independently');
+  assert.equal(eng.mod.drmStep[1], 47 % 15, 'SD lane len=15 must wrap independently');
+  assert.equal(eng.mod.trkStep[2], 47 % 10, 'Bass track len=10 must wrap independently');
+  assert.equal(eng.mod.trkStep[3], 47 % 12, 'Lead track len=12 must wrap independently');
+
+  // Independent Euclidean generator (only target lane/slot modified)
+  for (let i = 0; i < 64; i++) eng.mod.drumSteps[i] = DRM_BIT_BD;
+  eng.mod.drmLen[1] = 8;
+  eng.mod.eucl[1] = { enabled: 1, steps: 8, pulses: 3, rot: 0 };
+  eng.applyEuclid(1);
+  let sdHits = 0;
+  for (let i = 0; i < 8; i++) {
+    assert(eng.mod.drumSteps[i] & DRM_BIT_BD, 'Euclid on SD must preserve BD');
+    if (eng.mod.drumSteps[i] & DRM_BIT_SD) sdHits++;
+  }
+  assert.equal(sdHits, 3, 'E(3,8) on SD should place exact 3 hits in 8 steps');
+
+  // Bass Euclidean preserves existing notes
+  eng.mod.bassSteps[3].note = 7;
+  eng.mod.eucl[7] = { enabled: 1, steps: 16, pulses: 5, rot: 0 };
+  eng.applyEuclid(7);
+  assert.equal(eng.mod.bassSteps[3].note, 7, 'Euclidean on Bass should preserve note pitches');
+  let bassAct = 0;
+  for (let i = 0; i < 16; i++) if (eng.mod.bassSteps[i].flags & STEP_BASS_ACT) bassAct++;
+  assert.equal(bassAct, 5, 'E(5,16) on Bass should activate 5 steps');
+
+  // Structured randomizers: lane isolation & full kit anti-clash
+  eng.clearDrumLane(0);
+  for (let i = 0; i < 16; i++) eng.mod.drumSteps[i] |= DRM_BIT_CP;
+  eng.randDrumLane(0, 60);
+  let bdAfterRand = 0;
+  for (let i = 0; i < 16; i++) {
+    assert(eng.mod.drumSteps[i] & DRM_BIT_CP, 'randDrumLane(0) must preserve CP');
+    if (eng.mod.drumSteps[i] & DRM_BIT_BD) bdAfterRand++;
+  }
+  assert(bdAfterRand > 0, 'randDrumLane(0) should generate kick hits');
+  eng.randDrumsFull(70);
+  let clashes = 0;
+  for (let i = 0; i < 16; i++) {
+    if ((eng.mod.drumSteps[i] & DRM_BIT_CH) && (eng.mod.drumSteps[i] & DRM_BIT_OH)) clashes++;
+  }
+  assert.equal(clashes, 0, 'randDrumsFull must avoid CH+OH simultaneous clashes');
+
+  // All 8 electronic styles load validly with groove on drums/bass/lead
+  for (let st = 0; st < 8; st++) {
+    eng.loadStyle(st, 4);
+    let hits = 0, bHits = 0;
+    for (let i = 0; i < eng.mod.patLen; i++) {
+      if (eng.mod.drumSteps[i] & 0x3F) hits++;
+      if (eng.mod.bassSteps[i].flags & STEP_BASS_ACT) bHits++;
+    }
+    assert(hits > 0 && bHits > 0, `Style ${st} (${STYLE_NAMES[st]}) should populate groove & bass`);
+  }
+  console.log('Suite 10 OK: 12 Kits, Per-Voice Edit, Polymeter, Independent Euclid, Randomizers & 8 Styles');
+}
+
+// =========================================================================
+// SUITE 11: v1.2.0 Distinct 12 Kits, 16+16 Synth Presets, Blank Boot & P-Locks
+// =========================================================================
+{
+  const boot = new SkrewellEngine(44100);
+  const bSum = boot.mod.steps.reduce((a, s) => a + (s.active ? 1 : 0), 0)
+             + boot.mod.drumSteps.reduce((a, d) => a + (d & 0x3F), 0)
+             + boot.mod.bassSteps.reduce((a, s) => a + ((s.flags & STEP_BASS_ACT) ? 1 : 0), 0)
+             + boot.mod.leadSteps.reduce((a, s) => a + ((s.flags & STEP_LEAD_ACT) ? 1 : 0), 0);
+  assert.equal(bSum, 0, `Blank boot must have 0 active steps across all 4 tracks (got ${bSum})`);
+
+  // 11a. 12 Drum Kits must yield distinct sonic fingerprints
+  assert.equal(BASS_WAVES.length, 6, 'Expected 6 Bass waves');
+  assert.equal(LEAD_WAVES.length, 8, 'Expected 8 Lead waves');
+  assert.equal(BASS_PRESET_NAMES.length, 16, 'Expected 16 Bass presets');
+  assert.equal(LEAD_PRESET_NAMES.length, 16, 'Expected 16 Lead presets');
+
+  const kitFingerprints = new Set();
+  const bdZcrs = [];
+  for (let k = 0; k < 12; k++) {
+    const dk = new SkrewellEngine(44100);
+    dk.voiceMuteMask = 0x0F;
+    dk.mod.trackMuteMask = 1 | 4 | 8;
+    dk.fx.delayMix = 0; dk.fx.revMix = 0; dk.fx.chorusMix = 0;
+    dk.loadDrumKit(k);
+    dk.triggerDrum(DRM_BIT_BD, 1);
+    const out = new Int32Array(4096 * 2);
+    dk.renderInt32(out, 4096);
+    const stBD = statsFor(out);
+    bdZcrs.push(Math.round(stBD.zcr));
+    dk.resetAudio();
+    dk.triggerDrum(DRM_BIT_SD, 1);
+    out.fill(0); dk.renderInt32(out, 4096);
+    const stSD = statsFor(out);
+    kitFingerprints.add(`${Math.round(stBD.rmsL / 80)}:${Math.round(stBD.zcr / 8)}:${Math.round(stSD.zcr / 40)}`);
+  }
+  assert(kitFingerprints.size >= 8, `Expected >=8 distinct Drum Kit BD/SD signatures across 12 kits, got ${kitFingerprints.size}`);
+
+  // 11b. All 16 Bass Presets & 16 Lead Presets render strongly with variety
+  const bassSig = new Set();
+  for (let p = 0; p < 16; p++) {
+    const bs = new SkrewellEngine(44100);
+    bs.voiceMuteMask = 0x0F;
+    bs.drums.masterLvl = 0; bs.synth.leadLvl = 0;
+    bs.fx.delayMix = 0; bs.fx.revMix = 0; bs.fx.chorusMix = 0;
+    bs.loadBassPreset(p);
+    bs.trigBass(41, 1, 0);
+    const out = new Int32Array(2048 * 2);
+    bs.renderInt32(out, 2048);
+    const st = statsFor(out);
+    assert(st.rmsL > 400, `Bass preset ${p} (${BASS_PRESET_NAMES[p]}) too quiet: rms=${st.rmsL.toFixed(1)}`);
+    bassSig.add(`${bs.synth.bassWave}:${Math.round(st.zcr / 25)}`);
+  }
+  assert(bassSig.size >= 6, `Expected strong tonal diversity across 16 Bass presets, got ${bassSig.size}`);
+
+  const leadSig = new Set();
+  for (let p = 0; p < 16; p++) {
+    const ls = new SkrewellEngine(44100);
+    ls.voiceMuteMask = 0x0F;
+    ls.drums.masterLvl = 0; ls.synth.bassLvl = 0;
+    ls.fx.delayMix = 0; ls.fx.revMix = 0; ls.fx.chorusMix = 0;
+    ls.loadLeadPreset(p);
+    ls.trigLead(65, 1, 1);
+    const out = new Int32Array(2048 * 2);
+    ls.renderInt32(out, 2048);
+    const st = statsFor(out);
+    assert(st.rmsL > 350, `Lead preset ${p} (${LEAD_PRESET_NAMES[p]}) too quiet: rms=${st.rmsL.toFixed(1)}`);
+    leadSig.add(`${ls.synth.leadWave}:${Math.round(st.zcr / 35)}`);
+  }
+  assert(leadSig.size >= 7, `Expected strong tonal diversity across 16 Lead presets, got ${leadSig.size}`);
+
+  // 11c. Coherent sound randomizers stay bounded and audible
+  const rs = new SkrewellEngine(44100);
+  rs.voiceMuteMask = 0x0F;
+  rs.fx.delayMix = 0; rs.fx.revMix = 0;
+  for (let i = 0; i < 6; i++) rs.randDrumVoice(i);
+  rs.randDrumKit();
+  assert(rs.drums.vLvl.every((v) => v >= 0 && v <= 1023), 'randDrumKit vLvl out of range');
+  rs.randBassSound();
+  assert(rs.synth.bassWave >= 0 && rs.synth.bassWave < 6, 'randBassSound wave out of range');
+  rs.randLeadSound();
+  assert(rs.synth.leadWave >= 0 && rs.synth.leadWave < 8, 'randLeadSound wave out of range');
+  rs.trigBass(41, 1, 0);
+  rs.trigLead(65, 1, 1);
+  rs.triggerDrum(DRM_BIT_BD, 1);
+  const rOut = new Int32Array(2048 * 2);
+  rs.renderInt32(rOut, 2048);
+  assert(statsFor(rOut).rmsL > 400, 'Randomized sound kit should stay clearly audible');
+
+  // 11d. P-Locks (pitch +/-12, ratchet 3x, gate, prob) & clearAllPatterns()
+  const pl = new SkrewellEngine(44100);
+  pl.voiceMuteMask = 0x0F; pl.drums.masterLvl = 920; pl.fx.delayMix = 0; pl.fx.revMix = 0;
+  pl.triggerDrumPlock(DRM_BIT_BD, 2, -12);
+  const pLo = new Int32Array(2048 * 2); pl.renderInt32(pLo, 2048);
+  pl.resetAudio();
+  pl.triggerDrumPlock(DRM_BIT_BD, 2, 12);
+  const pHi = new Int32Array(2048 * 2); pl.renderInt32(pHi, 2048);
+  assert(statsFor(pHi).zcr > statsFor(pLo).zcr * 1.4,
+    `Drum P-Lock +12st ZCR (${statsFor(pHi).zcr.toFixed(0)}) should exceed -12st (${statsFor(pLo).zcr.toFixed(0)})`);
+
+  // Ratchet arming via modTick
+  pl.mod.bpm = 120; pl.mod.swing = 0; pl.mod.stepProb = 100; pl.mod.trackMuteMask = 1 | 4 | 8;
+  pl.mod.drumSteps[0] = DRM_BIT_CP;
+  pl.mod.drumPlock[0] = { vel: 2, ratchet: 2, pitch: 5, prob: 10 }; // step 0
+  pl.startSeq();
+  pl.mod.drumSteps[0] = DRM_BIT_CP;
+  pl.mod.drumPlock[0] = { vel: 2, ratchet: 2, pitch: 5, prob: 10 };
+  pl.mod.drumSteps[1] = DRM_BIT_CP;
+  pl.mod.drumPlock[1] = { vel: 2, ratchet: 2, pitch: 5, prob: 10 };
+  pl.modTick(5513);
+  assert.equal(pl.mod.retrigRem, 2, 'Ratchet=2 P-Lock should queue 2 extra retriggers');
+
+  // clearAllPatterns after loadStyle
+  pl.loadStyle(2, 4);
+  assert(pl.mod.drumSteps.some((d) => (d & 0x3F) !== 0), 'loadStyle must populate steps');
+  pl.clearAllPatterns();
+  const afterClear = pl.mod.steps.reduce((a, s) => a + s.active, 0)
+                   + pl.mod.drumSteps.reduce((a, d) => a + (d & 0x3F), 0)
+                   + pl.mod.bassSteps.reduce((a, s) => a + (s.flags & STEP_BASS_ACT), 0)
+                   + pl.mod.leadSteps.reduce((a, s) => a + (s.flags & STEP_LEAD_ACT), 0);
+  assert.equal(afterClear, 0, 'clearAllPatterns must clear all 4 tracks');
+
+  console.log(`Suite 11 OK: Blank Boot, 12 Kits (${kitFingerprints.size} sigs), 16 Bass (${bassSig.size}), 16 Lead (${leadSig.size}), Rnd, P-Locks & ClearAll`);
 }
 
 console.log('ALL GoM EDITION MASTERPIECE WORKSTATION DSP CHECKS PASSED');
