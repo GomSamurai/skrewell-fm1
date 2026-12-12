@@ -5,5 +5,6 @@
   "play": "https://gomsamurai.github.io/skrewell-fm1/web/",
   "cheat": "https://gomsamurai.github.io/skrewell-fm1/docs/cheatsheet.html",
   "image": "docs/card.png",
-  "color": "#FF2E54"
+  "color": "#FF2E54",
+  "verify": "hub-f37b4a4a"
 }
