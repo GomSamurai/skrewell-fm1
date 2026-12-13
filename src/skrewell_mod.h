@@ -179,6 +179,21 @@ typedef struct {
     skr_seq_step_t   steps[SKR_SEQ_STEPS];
     uint8_t          drum_steps[SKR_SEQ_STEPS];
     skr_drum_plock_t drum_plock[SKR_SEQ_STEPS];
+    /* Microtiming of the drum track: a per-step delay in 1/24 of a step (0 = on the grid). The sequencer
+     * fires on 256-frame boundaries, so the delay is applied in whole blocks — it can only be late, never
+     * early. Useful for lazy snares, flams and pushed hats; melodic tracks keep the global swing. */
+    uint8_t          drm_nudge[SKR_SEQ_STEPS];
+    /* How many WHOLE STEPS a note holds (0 = use the gate fraction). A pad has to be able to last 16
+     * steps, which a fraction of a step cannot express; the length lives here, not in the pattern length. */
+    uint8_t          hold[3][SKR_SEQ_STEPS];   /* SKRW, bass, lead: note length in steps (0 = AUTO) */
+    uint16_t         drum_pend_left;      /* samples left before the delayed hit fires (0 = none) */
+    uint8_t          drum_pend_mask;
+    uint8_t          drum_pend_vel[DRM_NUM_VOICES];
+    int8_t           drum_pend_pitch[DRM_NUM_VOICES];
+    uint8_t          drum_pend_ratchet[DRM_NUM_VOICES];
+    /* Per-lane P-locks (audit M-05): with polymetric lanes, the velocity/pitch/prob/ratchet of a hit belong
+     * to the step of ITS lane, not to the step of the drum track. One record per voice per lane step. */
+    skr_drum_plock_t drum_plock_lane[DRM_NUM_VOICES][SKR_SEQ_STEPS];
     skr_bass_step_t  bass_steps[SKR_SEQ_STEPS];
     skr_lead_step_t  lead_steps[SKR_SEQ_STEPS];
 
@@ -202,6 +217,7 @@ typedef struct {
     uint8_t  retrig_rem, retrig_mask, retrig_vel;
     int8_t   retrig_pitch;
     uint32_t rng;
+    uint8_t  last_hit[4];   /* did SKRW/DRUM/BASS/LEAD play on the previous step? (PRE / NEI conditions) */
 } skr_mod_t;
 
 void skr_mod_init(skr_mod_t *m, uint32_t seed);

@@ -244,6 +244,25 @@ static uint32_t syn_note_inc(int32_t note)
     return SYN_INC_C9[(uint32_t)note % 12u] >> (10u - oct);
 }
 
+/* Phase-increment multiplier for the pitch bend. The increments are stored unbent at note-on and bent
+ * here, once per block, so a bend costs nothing per sample. */
+static uint32_t syn_apply_bend(uint32_t inc, uint32_t bend_q16)
+{
+    return (uint32_t)(((uint64_t)inc * (uint64_t)bend_q16) >> 16);
+}
+
+/* 2^x for x in semitones, as a Q16 multiplier of the frequency. Taylor to the square term over the
+ * bend range (BEND_RANGE = 2 st): error < 0.5 cent at full deflection, no table, no float. */
+void skr_synth_set_bend(skr_synth_t *s, int32_t bend_q12)
+{
+    int32_t st, f;
+    if (!s) return;
+    st = bend_q12;
+    if (st < -8192) st = -8192; else if (st > 8192) st = 8192;
+    f = 65536 + ((3785 * st) >> 12) + ((109 * ((st * st) >> 12)) >> 12);
+    s->bend_q16 = (uint32_t)f;
+}
+
 void skr_synth_reset(skr_synth_t *s)
 {
     uint32_t i;
@@ -333,7 +352,9 @@ void skr_synth_init(skr_synth_t *s)
     s->to_fx = 1u;
     s->bass_lvl = 840u;
     s->lead_lvl = 780u;
-    s->bass_tgt_inc = s->bass_inc = syn_note_inc(41); /* F2 */
+    s->bend_q16 = 65536u;
+    s->bass_base_inc = syn_note_inc(41);              /* F2 */
+    s->bass_tgt_inc = s->bass_inc = s->bass_base_inc;
     s->bass_acc_q4 = 16u;
 
     skr_synth_load_bass_preset(s, 0u);
@@ -344,11 +365,13 @@ void skr_synth_init(skr_synth_t *s)
 void skr_synth_trig_bass(skr_synth_t *s, uint8_t midi_note, uint8_t accent, uint8_t slide)
 {
     uint32_t inc = syn_note_inc((int32_t)midi_note);
-    s->bass_tgt_inc = inc;
+    uint32_t bent = syn_apply_bend(inc, s->bend_q16);
+    s->bass_base_inc = inc;
+    s->bass_tgt_inc = bent;
     s->bass_slide = slide ? 1u : 0u;
     s->bass_acc_q4 = accent ? 20u : 16u;
     if (!slide || s->bass_inc == 0u) {
-        s->bass_inc = inc;
+        s->bass_inc = bent;
     }
     if (!slide || s->bass_stage == SYN_ST_IDLE || s->bass_stage == SYN_ST_REL) {
         s->bass_stage = SYN_ST_ATK;
@@ -368,7 +391,7 @@ void skr_synth_rel_bass(skr_synth_t *s)
     }
 }
 
-static void assign_lead_voice(syn_lead_voice_t *v, int32_t midi_note, uint16_t det, uint32_t age)
+static void assign_lead_voice(syn_lead_voice_t *v, int32_t midi_note, uint16_t det, uint32_t age, uint32_t bend_q16)
 {
     uint32_t base = syn_note_inc(midi_note);
     uint32_t det_q15 = 64u + (((uint32_t)det * 520u) >> 10);
@@ -376,9 +399,12 @@ static void assign_lead_voice(syn_lead_voice_t *v, int32_t midi_note, uint16_t d
     v->stage = SYN_ST_ATK;
     v->gate = 1u;
     v->age = age;
-    v->inc0 = base;
-    v->inc1 = (uint32_t)(((uint64_t)base * (32768u + det_q15)) >> 15);
-    v->inc2 = (uint32_t)(((uint64_t)base * (32768u - ((det_q15 * 7u) >> 3))) >> 15);
+    v->base0 = base;
+    v->base1 = (uint32_t)(((uint64_t)base * (32768u + det_q15)) >> 15);
+    v->base2 = (uint32_t)(((uint64_t)base * (32768u - ((det_q15 * 7u) >> 3))) >> 15);
+    v->inc0 = syn_apply_bend(v->base0, bend_q16);
+    v->inc1 = syn_apply_bend(v->base1, bend_q16);
+    v->inc2 = syn_apply_bend(v->base2, bend_q16);
     v->fenv_q24 = SYN_ENV_MAX_Q24;
     if (v->env_q24 < (1024u << 9)) v->env_q24 = 0u;
 }
@@ -401,7 +427,7 @@ static void lead_alloc_voice(skr_synth_t *s, int32_t midi_note)
             pick = i;
         }
     }
-    assign_lead_voice(&s->lv[pick], midi_note, s->lead_det, ++s->lead_age_ctr);
+    assign_lead_voice(&s->lv[pick], midi_note, s->lead_det, ++s->lead_age_ctr, s->bend_q16);
 }
 
 void skr_synth_trig_lead(skr_synth_t *s, uint8_t midi_note, uint8_t chord_flag, uint8_t scale_id)
@@ -409,12 +435,27 @@ void skr_synth_trig_lead(skr_synth_t *s, uint8_t midi_note, uint8_t chord_flag, 
     if (!s) return;
     if (chord_flag) {
         int32_t n0 = (int32_t)midi_note;
-        int32_t n1 = syn_scale_step(n0, scale_id, 2);
-        int32_t n2 = syn_scale_step(n0, scale_id, 4);
-        int32_t notes[3] = {n0, n1, n2};
-        uint32_t i;
-        for (i = 0u; i < 3u; i++) {
-            assign_lead_voice(&s->lv[i], notes[i], s->lead_det, ++s->lead_age_ctr);
+        int32_t n1, n2;
+        /* Chord type is chosen in semitones (predictable) except TRIAD, which stays diatonic in the active
+         * scale. Computed at note-on, so there is no per-sample cost at all. */
+        switch (s->chord_type) {
+            case 1u:  n1 = n0 + 3;  n2 = n0 + 7;  break;   /* MIN    */
+            case 2u:  n1 = n0 + 4;  n2 = n0 + 7;  break;   /* MAJ    */
+            case 3u:  n1 = n0 + 2;  n2 = n0 + 7;  break;   /* SUS2   */
+            case 4u:  n1 = n0 + 5;  n2 = n0 + 7;  break;   /* SUS4   */
+            case 5u:  n1 = n0 + 7;  n2 = n0 + 12; break;   /* POWER  */
+            case 6u:  n1 = n0 + 3;  n2 = n0 + 10; break;   /* MIN7   */
+            case 7u:  n1 = n0 + 4;  n2 = n0 + 11; break;   /* MAJ7   */
+            default:  n1 = syn_scale_step(n0, scale_id, 2); n2 = syn_scale_step(n0, scale_id, 4); break;
+        }
+        {   /* keep every voice inside the safe MIDI window */
+            int32_t notes[3] = {n0, n1, n2};
+            uint32_t i;
+            for (i = 0u; i < 3u; i++) {
+                if (notes[i] < 24) notes[i] = 24;
+                if (notes[i] > 108) notes[i] = 108;
+                assign_lead_voice(&s->lv[i], notes[i], s->lead_det, ++s->lead_age_ctr, s->bend_q16);
+            }
         }
     } else {
         lead_alloc_voice(s, (int32_t)midi_note);
@@ -457,6 +498,18 @@ void skr_synth_render(skr_synth_t *s, int32_t *out_lr, uint32_t n_frames, uint8_
         s->lead_env = s->lead_fenv = 0;
         return;
     }
+
+    /* Pitch bend: rebend the stored increments and the bass target once per block (the slide ramp then
+     * follows the bent target, which is exactly the "wheel moves the note" behaviour). */
+    for (i = 0u; i < SYN_LEAD_VOICES; i++) {
+        syn_lead_voice_t *v = &s->lv[i];
+        if (v->base0) {
+            v->inc0 = syn_apply_bend(v->base0, s->bend_q16);
+            v->inc1 = syn_apply_bend(v->base1, s->bend_q16);
+            v->inc2 = syn_apply_bend(v->base2, s->bend_q16);
+        }
+    }
+    if (s->bass_base_inc) s->bass_tgt_inc = syn_apply_bend(s->bass_base_inc, s->bend_q16);
 
     oct_up = (s->live_fx_mask & SYN_FX_OCT) ? 1u : 0u;
 
@@ -662,16 +715,16 @@ void skr_synth_render(skr_synth_t *s, int32_t *out_lr, uint32_t n_frames, uint8_
                     int32_t s0 = syn_poly_saw_q15(v->ph0, i0);
                     int32_t s1 = syn_poly_saw_q15(v->ph1, i1);
                     int32_t s2 = syn_poly_saw_q15(v->ph2, i2);
-                    vo_l = (s0 * 2 + s1 * 2 + s2) / 5;
-                    vo_r = (s0 * 2 + s2 * 2 + s1) / 5;
+                    vo_l = (int32_t)(((s0 * 2 + s1 * 2 + s2) * 6554) >> 15);
+                    vo_r = (int32_t)(((s0 * 2 + s2 * 2 + s1) * 6554) >> 15);
                 } else if (s->lead_wave == LEAD_WAVE_FMBEL) {
                     /* 1: DRKPAD — Warm Detuned Analog Pad */
                     int32_t s0 = syn_poly_saw_q15(v->ph0, i0);
                     int32_t s1 = syn_poly_saw_q15(v->ph1, i1);
                     int32_t tr = (int32_t)(v->ph2 >> 16);
                     tr = (tr < 32768) ? (tr * 2 - 32767) : (98302 - tr * 2);
-                    vo_l = (s0 + s1 + tr) / 3;
-                    vo_r = (s1 + s0 + tr) / 3;
+                    vo_l = (int32_t)(((s0 + s1 + tr) * 10923) >> 15);
+                    vo_r = (int32_t)(((s1 + s0 + tr) * 10923) >> 15);
                 } else if (s->lead_wave == LEAD_WAVE_DUBCHD) {
                     /* 2: DUBCHD — Warm Stereo Dub Chord Pulse + Detuned Saw */
                     int32_t p1 = syn_poly_pulse_q15(v->ph0, i0, 0x58000000u);
@@ -710,10 +763,12 @@ void skr_synth_render(skr_synth_t *s, int32_t *out_lr, uint32_t n_frames, uint8_
                     int32_t d22 = syn_sine_q15(p * 3u);
                     vo_l = vo_r = (d16 + d8 * 2 + d4 + (d22 >> 1)) >> 2;
                 } else {
-                    /* 7: METSTB — Inharmonic Metallic 2.41x Industrial/IDM FM Stab */
+                    /* 7: METSTB — Inharmonic Metallic 2.41x Industrial/IDM FM Stab.
+                     * 309/128 = 2.414: the product i0 * 309 overflows 32 bits from D3 up, which made the
+                     * modulator collapse by a factor of ~35 on the upper keyboard. Split it instead. */
                     int32_t fe15 = (int32_t)(v->fenv_q24 >> 9);
                     int32_t m;
-                    v->mod_ph += ((i0 * 309u) >> 7);
+                    v->mod_ph += ((i0 >> 7) * 309u) + (((i0 & 127u) * 309u) >> 7);
                     m = (syn_sine_q15(v->mod_ph) * (8192 + fe15)) >> 15;
                     vo_l = syn_tanh_q15(syn_sine_q15(v->ph0 + ((uint32_t)m << 17)));
                     vo_r = syn_tanh_q15(syn_sine_q15(v->ph1 + ((uint32_t)m << 17)));

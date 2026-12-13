@@ -81,6 +81,8 @@ static uint32_t shape_bar(uint32_t v, uint32_t pos)
 }
 
 /* 2^x where x is Q12 octaves (4096 = 1.0). Returns Q15 (32768 = 1.0). */
+#define SKR_RENDER_NV SKR_LIVE_VOICES    /* voices actually computed; the 4th is kept in the format for compatibility */
+
 static inline uint32_t skr_exp2_q15(int32_t x_q12)
 {
     int32_t ipart, f_q12;
@@ -315,6 +317,49 @@ static const skr_preset_def_t SKR_PRESETS[SKR_NUM_PRESETS] = {
         "OMEGA", SKR_TOPO_FOLD, 410, 470, 760, 610,
         {{160, 310, 540, 820}, {340, 680, 1020,  60}, {940, 900, 920, 880}, {680, 1020,  60, 340},
          {210, 320, 430, 540}, {590, 680, 640, 740}, {640, 760, 840, 920}, {970, 950, 980, 940}}
+    },
+    /* ---- 24..31: the SHAPE family. Not about the sound: the voice traces a closed figure in L/R and the
+     * XY visualizer draws it. The bars are the STARTING POINT: macros PTCH (speed), CUT (opening), DEL
+     * (lobes / Lissajous ratio) and FLOW (speed) keep morphing it, and the bar editor is live. */
+    {   /* 24: CIRCLE — polar with a tiny depth, so CUT can open it */
+        "CIRCLE", SKR_TOPO_SHAPE, 512, 512, 512, 512,
+        {{512, 512, 512, 512}, {0, 0, 0, 0}, {900, 900, 900, 900}, {0, 0, 0, 0},
+         {64, 64, 64, 64}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}}
+    },
+    {   /* 25: HEXAGON — six lobes (TIME 320), medium depth */
+        "HEXAGON", SKR_TOPO_SHAPE, 512, 512, 512, 512,
+        {{512, 512, 512, 512}, {0, 0, 0, 0}, {880, 880, 880, 880}, {0, 0, 0, 0},
+         {750, 750, 750, 750}, {0, 0, 0, 0}, {320, 320, 320, 320}, {0, 0, 0, 0}}
+    },
+    {   /* 26: RHOMBUS — four deep lobes */
+        "RHOMBUS", SKR_TOPO_SHAPE, 512, 512, 512, 512,
+        {{512, 512, 512, 512}, {0, 0, 0, 0}, {880, 880, 880, 880}, {0, 0, 0, 0},
+         {880, 880, 880, 880}, {0, 0, 0, 0}, {110, 110, 110, 110}, {0, 0, 0, 0}}
+    },
+    {   /* 27: STAR — five sharp points (deepest) */
+        "STAR", SKR_TOPO_SHAPE, 512, 512, 512, 512,
+        {{512, 512, 512, 512}, {0, 0, 0, 0}, {860, 860, 860, 860}, {0, 0, 0, 0},
+         {1000, 1000, 1000, 1000}, {0, 0, 0, 0}, {210, 210, 210, 210}, {0, 0, 0, 0}}
+    },
+    {   /* 28: TRIANG — three lobes, soft depth */
+        "TRIANG", SKR_TOPO_SHAPE, 512, 512, 512, 512,
+        {{512, 512, 512, 512}, {0, 0, 0, 0}, {880, 880, 880, 880}, {0, 0, 0, 0},
+         {650, 650, 650, 650}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}}
+    },
+    {   /* 29: LISSAJ — Lissajous 1:2 (TYPE >= 512, TIME 0 -> a=1, CUT 64 -> b=2) */
+        "LISSAJ", SKR_TOPO_SHAPE, 512, 512, 512, 512,
+        {{512, 512, 512, 512}, {0, 0, 0, 0}, {900, 900, 900, 900}, {0, 0, 0, 0},
+         {64, 64, 64, 64}, {1023, 1023, 1023, 1023}, {0, 0, 0, 0}, {0, 0, 0, 0}}
+    },
+    {   /* 30: LISS32 — Lissajous 3:2 */
+        "LISS32", SKR_TOPO_SHAPE, 512, 512, 512, 512,
+        {{512, 512, 512, 512}, {0, 0, 0, 0}, {900, 900, 900, 900}, {0, 0, 0, 0},
+         {64, 64, 64, 64}, {1023, 1023, 1023, 1023}, {256, 256, 256, 256}, {0, 0, 0, 0}}
+    },
+    {   /* 31: GEOMET — four voices, four different figures at once */
+        "GEOMET", SKR_TOPO_SHAPE, 512, 512, 512, 512,
+        {{512, 512, 512, 512}, {0, 0, 0, 0}, {920, 820, 880, 840}, {0, 0, 0, 0},
+         {64, 750, 1000, 64}, {0, 0, 0, 1023}, {0, 320, 210, 512}, {0, 0, 0, 0}}
     }
 };
 
@@ -331,7 +376,7 @@ static void skr_control_tick(skr_engine_t *e)
     uint16_t c_glide, d_glide;
 
     /* Morph interpolation toward random targets if active */
-    if (e->morph_active) {
+    if (e->morph_active && e->morph_mode != 2u && e->morph_mode != 3u) {
         uint32_t step_q16 = 64u + ((uint32_t)e->morph_speed << 3);
         uint32_t arrived = 1u;
         uint32_t fn;
@@ -353,7 +398,38 @@ static void skr_control_tick(skr_engine_t *e)
             }
         }
         if (arrived) skr_morph_trigger(e);
+    } else if (e->morph_active && e->morph_mode == 2u) {
+        /* STEP: move only on a sequencer step, so the patch escalates instead of sliding */
+        if (e->morph_step) {
+            uint32_t step_q16 = 64u + ((uint32_t)e->morph_speed << 3);
+            uint32_t arrived = 1u;
+            uint32_t fn;
+            for (fn = 0; fn < SKR_NUM_BARS; fn++) {
+                for (c = 0; c < SKR_NV; c++) {
+                    uint32_t cur = e->morph_q16[fn][c];
+                    uint32_t tgt = (uint32_t)e->morph_target[fn][c] << 16;
+                    if (cur < tgt) { uint32_t d = tgt - cur; cur = d <= step_q16 ? tgt : cur + step_q16; arrived = 0u; }
+                    else if (cur > tgt) { uint32_t d = cur - tgt; cur = d <= step_q16 ? tgt : cur - step_q16; arrived = 0u; }
+                    e->morph_q16[fn][c] = cur;
+                    e->patch.bars[fn][c] = (uint16_t)(cur >> 16);
+                }
+            }
+            if (arrived) skr_morph_trigger(e);
+        }
+    } else if (e->morph_active && e->morph_mode == 3u) {
+        /* RND: jump straight to a fresh target every step (rhythmic chaos) */
+        if (e->morph_step) {
+            uint32_t fn;
+            skr_morph_trigger(e);
+            for (fn = 0; fn < SKR_NUM_BARS; fn++) {
+                for (c = 0; c < SKR_NV; c++) {
+                    e->morph_q16[fn][c] = (uint32_t)e->morph_target[fn][c] << 16;
+                    e->patch.bars[fn][c] = e->morph_target[fn][c];
+                }
+            }
+        }
     }
+    e->morph_step = 0u;
 
     e->fm_log_q12 = (int32_t)((flow * 16384u) / 1023u);
     e->am_depth_q12 = (int32_t)((flow * 20480u) / 1023u);
@@ -467,15 +543,21 @@ void skr_load_preset(skr_engine_t *e, uint32_t idx)
     uint32_t fn, c;
     e->patch.topology = p->topo;
     e->patch.macro_pitch = p->pitch_m;
-    e->patch.macro_cutoff = p->cut_m;
+    /* Voicing safety: the factory table was voiced loud and bright, and the FM index plus feedback are what
+     * make a patch screech on the first listen. Darken the macro cutoff by 25% and trim the two harsh bars;
+     * the user can still open them from the EDIT page, but no preset is aggressive out of the box. */
+    e->patch.macro_cutoff = (uint16_t)(((uint32_t)p->cut_m * 3u) / 4u);
     e->patch.macro_delay = p->del_m;
-    e->patch.flow = p->flow;
+    e->patch.flow = (uint16_t)(((uint32_t)p->flow * 3u) / 4u);
     e->morph_active = 0u;
     for (fn = 0; fn < SKR_NUM_BARS; fn++) {
         for (c = 0; c < SKR_NV; c++) {
-            e->patch.bars[fn][c] = p->bars[fn][c];
-            e->morph_target[fn][c] = p->bars[fn][c];
-            e->morph_q16[fn][c] = (uint32_t)p->bars[fn][c] << 16;
+            uint16_t v = p->bars[fn][c];
+            if (fn == 1u && v > 700u) v = 700u;   /* FM index: no screech */
+            if (fn == 7u && v > 850u) v = 850u;   /* feedback: no runaway */
+            e->patch.bars[fn][c] = v;
+            e->morph_target[fn][c] = v;
+            e->morph_q16[fn][c] = (uint32_t)v << 16;
         }
     }
     skr_control_tick(e);
@@ -546,12 +628,105 @@ static inline int32_t read_delay_q14(const int16_t *buf, uint16_t w, uint32_t d_
     return a + (((b - a) * (int32_t)frac) >> 8);
 }
 
+/* ---- Shape engine (topology 4): not a feedback network but a visual one. The voice traces a closed
+ * figure in the L/R plane, which is exactly what the XY visualizer draws.
+ *   bars[TYP]  >= 512  -> Lissajous: a = 1 + TIME/128, b = 2 + CUT/128
+ *   bars[TYP]  <  512  -> polar: r = 1 + depth*sin(k*theta), k = 3 + TIME/102, depth = CUT/39
+ * The macros are applied through shape_bar() exactly like the chaotic path does, so PTCH moves the phasor,
+ * CUT opens the figure and DEL counts its lobes: a shape preset is a starting point, not a fixed picture. */
+static inline int32_t shape_sin_q15(uint32_t ph)
+{
+    uint32_t idx = (ph >> 24) & 255u;
+    int32_t frac = (int32_t)((ph >> 16) & 255u);
+    int32_t a = (int32_t)SKR_SINE_Q15[idx];
+    int32_t b = (int32_t)SKR_SINE_Q15[(idx + 1u) & 255u];
+    return a + (((b - a) * frac) >> 8);
+}
+
+static void skr_render_shape(skr_engine_t *e, int32_t *out_lr, uint32_t n_frames)
+{
+    uint32_t n, c;
+    int32_t vca = e->vca_prev;
+    int32_t vca_tgt = ((int32_t)e->patch.master_q15 * (int32_t)e->mod_amp_q15) >> 15;
+    uint32_t flow = clamp_u32((int32_t)e->patch.flow + (int32_t)e->mod_flow, 1023u);
+    uint32_t m_pitch = clamp_u32((int32_t)e->patch.macro_pitch  + (int32_t)e->mod_pitch,  1023u);
+    uint32_t m_cut   = clamp_u32((int32_t)e->patch.macro_cutoff + (int32_t)e->mod_cutoff, 1023u);
+    uint32_t m_del   = clamp_u32((int32_t)e->patch.macro_delay  + (int32_t)e->mod_delay,  1023u);
+
+    for (n = 0u; n < n_frames; n++) {
+        int32_t sum_l = 0, sum_r = 0, dv = vca_tgt - vca;
+        vca += (dv > 0) ? (dv >> 3) : (dv >> 6);
+        for (c = 0u; c < SKR_NV; c++) {
+            uint32_t pb = shape_bar(e->patch.bars[SKR_BAR_PITCH][c], m_pitch);
+            uint32_t cb = shape_bar(e->patch.bars[SKR_BAR_CUT][c],   m_cut);
+            uint32_t tb = shape_bar(e->patch.bars[SKR_BAR_TIME][c],  m_del);
+            int32_t  amp = (int32_t)e->patch.bars[SKR_BAR_AMP][c];
+            uint32_t lis = (e->patch.bars[SKR_BAR_TYP][c] >= 512u) ? 1u : 0u;
+            int32_t  size_q15 = 8192 + amp * 24;                  /* 8192..32744 */
+            uint32_t inc = (1u << 24) + (pb << 14) + (flow << 13) + ((uint32_t)c << 20);
+            int32_t  l, r;
+            uint32_t ph;
+            e->phase[c * 2u] += inc;
+            ph = e->phase[c * 2u] + ((uint32_t)c << 28);          /* a quarter turn per voice */
+            if (!lis) {
+                uint32_t k = 3u + ((tb * 10u) >> 10);             /* 3..12 lobes */
+                int32_t  depth = (int32_t)(cb * 26u);             /* 0..~0.8 */
+                int32_t ct = shape_sin_q15(ph + 0x40000000u);
+                int32_t st = shape_sin_q15(ph);
+                if (depth > 0) {
+                    int32_t m = shape_sin_q15(ph * k);
+                    int32_t rad = 32767 + ((depth * m) >> 15);
+                    ct = (ct * rad) >> 15;
+                    st = (st * rad) >> 15;
+                }
+                l = ct; r = st;
+            } else {
+                uint32_t a = 1u + (tb >> 7);                      /* 1..8 */
+                uint32_t b = 2u + (cb >> 7);                      /* 2..9 */
+                l = shape_sin_q15(ph * a);
+                r = shape_sin_q15(ph * b);
+            }
+            l = (l * size_q15) >> 15;
+            r = (r * size_q15) >> 15;
+            l = clamp_i32(l, -32767, 32767);   /* the radial opening can push past full scale */
+            r = clamp_i32(r, -32767, 32767);
+            e->y[c * 2u] = l;
+            e->y[c * 2u + 1u] = r;
+            sum_l += l; sum_r += r;
+        }
+        if ((n & 7u) == 0u) {
+            uint8_t sidx = (uint8_t)(e->scope_idx & (SKR_SCOPE_PTS - 1u));
+            for (c = 0u; c < SKR_NV; c++) {
+                e->scope_lp_x[c] += (e->y[c * 2u] - e->scope_lp_x[c]) >> 1;
+                e->scope_lp_y[c] += (e->y[c * 2u + 1u] - e->scope_lp_y[c]) >> 1;
+                e->scope_ring_x[sidx][c] = (int16_t)clamp_i32(e->scope_lp_x[c], -24576, 24576);
+                e->scope_ring_y[sidx][c] = (int16_t)clamp_i32(e->scope_lp_y[c], -24576, 24576);
+            }
+            e->scope_idx = (uint8_t)((sidx + 1u) & (SKR_SCOPE_PTS - 1u));
+        }
+        sum_l = ((sum_l >> 2) * vca) >> 15;
+        sum_r = ((sum_r >> 2) * vca) >> 15;
+        out_lr[2u * n]      += clamp_i32(sum_l, -32767, 32767);
+        out_lr[2u * n + 1u] += clamp_i32(sum_r, -32767, 32767);
+    }
+    e->vca_prev = vca;
+    for (n = 0u; n < SKR_NV; n++) {
+        int32_t vx = e->scope_lp_x[n], vy = e->scope_lp_y[n];
+        int32_t ax = vx < 0 ? -vx : vx, ay = vy < 0 ? -vy : vy;
+        e->scope_x[n] = (int16_t)clamp_i32(vx, -24576, 24576);
+        e->scope_y[n] = (int16_t)clamp_i32(vy, -24576, 24576);
+        e->voice_lvl[n] = ((e->voice_mute_mask >> n) & 1u) ? 0u : (uint16_t)((ax + ay) >> 1);
+    }
+}
+
 void skr_render(skr_engine_t *e, int32_t *out_lr, uint32_t n_frames)
 {
     uint32_t n;
-    int32_t vca;
+    int32_t vca, vca_tgt;
     if (!e || !e->delay_buf) return;
-    vca = ((int32_t)e->patch.master_q15 * (int32_t)e->mod_amp_q15) >> 15;
+    if (e->patch.topology == SKR_TOPO_SHAPE) { skr_render_shape(e, out_lr, n_frames); return; }
+    vca_tgt = ((int32_t)e->patch.master_q15 * (int32_t)e->mod_amp_q15) >> 15;
+    vca = e->vca_prev;
     for (n = 0; n < n_frames; n++) {
         uint32_t c, k;
         int32_t sum_l = 0, sum_r = 0;
@@ -575,7 +750,10 @@ void skr_render(skr_engine_t *e, int32_t *out_lr, uint32_t n_frames)
             e->scope_idx = (uint8_t)((sidx + 1u) & (SKR_SCOPE_PTS - 1u));
         }
 
-        for (c = 0; c < SKR_NV; c++) {
+        /* Render three voices of the four the format carries: the 4th slot stays in the project and in the
+         * patch bars (so nothing breaks and old projects load), but its DSP is not computed. That is a
+         * straight 25% off the most expensive engine in the firmware. */
+        for (c = 0; c < SKR_RENDER_NV; c++) {
             int32_t pf = e->fm_pos_q12[c];
             int32_t pa = e->am_pos_q12[c];
             uint32_t f0 = (uint32_t)(pf >> 12);
@@ -593,16 +771,26 @@ void skr_render(skr_engine_t *e, int32_t *out_lr, uint32_t n_frames)
                 int32_t ma = e->y_prev[a0 * 2u + slot] +
                              (((e->y_prev[a1 * 2u + slot] - e->y_prev[a0 * 2u + slot]) * af) >> 12);
 
-                int32_t oct_q12 = (e->fm_log_q12 * mf) >> 14;
-                uint32_t ratio_q15 = skr_exp2_q15(oct_q12);
-                uint32_t inc = (uint32_t)(((uint64_t)e->base_inc[c] * ratio_q15) >> 15);
+                /* The FM increment (exp2 table + a 64-bit multiply) is computed every other sample and
+                 * reused; the PHASE still advances every sample, so pitch and tuning do not change. The FM
+                 * signal that feeds it is already band-limited far below 22 kHz. */
                 uint32_t ph;
+                {
+                    uint32_t inc;
+                    if ((n & 1u) == 0u) {
+                        int32_t oct_q12 = (e->fm_log_q12 * mf) >> 14;
+                        uint32_t ratio_q15 = skr_exp2_q15(oct_q12);
+                        inc = (uint32_t)(((uint64_t)e->base_inc[c] * ratio_q15) >> 15);
+                        if (inc > 0x70000000u) inc = 0x70000000u;
+                        e->inc_hold[lev] = inc;
+                    } else {
+                        inc = e->inc_hold[lev];
+                    }
+                    ph = e->phase[lev] + inc;
+                    e->phase[lev] = ph;
+                }
                 int32_t osc, am_mod, d, a_abs, env_dec, env_e, r, loop_sum;
                 uint16_t w;
-
-                if (inc > 0x70000000u) inc = 0x70000000u;
-                ph = e->phase[lev] + inc;
-                e->phase[lev] = ph;
 
                 if (e->patch.topology == SKR_TOPO_BARE) {
                     int32_t x = (int32_t)(ph >> 17) - 16384;
@@ -620,11 +808,16 @@ void skr_render(skr_engine_t *e, int32_t *out_lr, uint32_t n_frames)
                 d = read_delay_q14(e->delay_buf[lev], e->del_w[lev], e->del_smp_q8[c]);
                 a_abs = d < 0 ? -d : d;
                 if (a_abs > 32768) a_abs = 32768;
-                env_dec = (e->norm[lev].env * (int32_t)e->rel_coef_q15) >> 15;
-                e->norm[lev].env = a_abs > env_dec ? a_abs : env_dec;
-                env_e = clamp_i32(e->norm[lev].env, e->nrm_floor_q14, 32768);
-                e->norm[lev].sm += ((env_e - e->norm[lev].sm) * (int32_t)e->sm_coef_q15) >> 15;
-                if (e->norm[lev].sm < 164) e->norm[lev].sm = 164;
+                /* The normalizer is a slow smoother by construction: updating it every other sample halves
+                 * its per-sample cost and is inaudible (the envelope moves far slower than 22 kHz). The
+                 * gain it produces is still applied to every sample through inv_q15. */
+                if ((n & 1u) == 0u) {
+                    env_dec = (e->norm[lev].env * (int32_t)e->rel_coef_q15) >> 15;
+                    e->norm[lev].env = a_abs > env_dec ? a_abs : env_dec;
+                    env_e = clamp_i32(e->norm[lev].env, e->nrm_floor_q14, 32768);
+                    e->norm[lev].sm += ((env_e - e->norm[lev].sm) * (int32_t)e->sm_coef_q15) >> 15;
+                    if (e->norm[lev].sm < 164) e->norm[lev].sm = 164;
+                }
                 if (upd_inv) {
                     e->norm[lev].inv_q15 = (int32_t)((16384u << 15) / (uint32_t)e->norm[lev].sm);
                 }
@@ -680,6 +873,13 @@ void skr_render(skr_engine_t *e, int32_t *out_lr, uint32_t n_frames)
             e->dcy_r = sum_r - e->dcx_r + e->dcy_r - leak_r;
             e->dcx_r = sum_r;
 
+            /* Declick the master VCA. The envelope is advanced once per block (skrewell_mod), so a raw
+             * multiply steps the gain every 5.8 ms: that is a click on short attacks and a 172 Hz "zipper"
+             * on the kick sidechain. One-pole here: fast open (1/8), smooth close (1/64). */
+            {
+                int32_t dv = vca_tgt - vca;
+                vca += (dv > 0) ? (dv >> 3) : (dv >> 6);
+            }
             out_l = skr_tanh_q14(e->dcy_l >> 2);
             out_r = skr_tanh_q14(e->dcy_r >> 2);
             out_l = (out_l * vca) >> 14;
@@ -688,6 +888,7 @@ void skr_render(skr_engine_t *e, int32_t *out_lr, uint32_t n_frames)
             out_lr[2u * n + 1u] += clamp_i32(out_r, -32767, 32767);
         }
     }
+    e->vca_prev = vca;
 
     for (n = 0; n < SKR_NV; n++) {
         int32_t vx = e->scope_lp_x[n];

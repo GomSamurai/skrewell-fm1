@@ -1,0 +1,45 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  rules:
+    name: C rules, 12-kit table & metadata
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python tools/check_c_rules.py
+      - run: python tools/check_kits.py
+      - run: python -m json.tool fmhub.json > /dev/null
+
+  tests:
+    name: JS syntax & 12 golden suites
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: JS syntax checks
+        run: |
+          node --check web/skrewell-engine.js
+          node --check web/skrewell-worklet.js
+      - name: Run all 12 golden DSP & store suites
+        run: |
+          node tools/test_dsp.mjs
+          node tools/test_store.mjs
+          node tools/test_song.mjs
+          node tools/test_trig.mjs
+          node tools/test_banks.mjs
+          node tools/test_bend.mjs
+          node tools/test_bus.mjs
+          node tools/test_motion.mjs
+          node tools/test_nudge.mjs
+          node tools/test_shape_math.mjs
+          node tools/test_livefx.mjs
+          node tools/test_laneplock.mjs

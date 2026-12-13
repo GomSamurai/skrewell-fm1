@@ -50,6 +50,7 @@ typedef struct {
     uint8_t  live_fx_mask; /* DRM_FX_* live momentary effects */
     uint8_t  ratchet_lane; /* 0..5 selected voice for DRM_FX_RATCHET */
     uint8_t  crush_cnt;    /* decimation counter */
+    uint8_t  oh_choke;     /* 1 = open hat is being choked by the closed hat (short fade, no click) */
     uint32_t ratchet_acc;  /* sample accumulator for live ratchet */
 
     /* Independent Per-Voice Sound Shaping (0=BD, 1=SD, 2=CH, 3=OH, 4=CP, 5=PC) */
@@ -92,7 +93,11 @@ typedef struct {
 
 void skr_drums_init(skr_drums_t *d, uint32_t seed);
 void skr_drums_reset(skr_drums_t *d);
+void skr_drums_silence(skr_drums_t *d);
 void skr_drums_load_kit(skr_drums_t *d, uint8_t kit_id);
+/* Kick fundamental of a kit in whole Hz: lets the UI prove that the kit actually changed (a banner with a
+ * number cannot be mistaken for "sounds the same"). */
+uint16_t skr_drums_kit_hz(uint8_t kit_id);
 void skr_drums_trigger_plock(skr_drums_t *d, uint8_t mask, uint8_t vel_level, int8_t pitch_ofs);
 void skr_drums_trigger(skr_drums_t *d, uint8_t mask, uint8_t accent);
 void skr_drums_rand_voice(skr_drums_t *d, uint8_t lane);

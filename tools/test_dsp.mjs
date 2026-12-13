@@ -2,13 +2,13 @@ import assert from 'node:assert/strict';
 import {
   SkrewellEngine, SKR_PRESETS, SKR_SCOPE_PTS, SKR_SPEC_BANDS, SKR_SEQ_STEPS,
   TOPO_LOOP, TOPO_PRE, TOPO_BARE, TOPO_FOLD,
-  FX_LIVE_OFF, FX_LIVE_STUT_16, FX_LIVE_FREEZE, FX_LIVE_REVERSE, FX_LIVE_TAPE_STOP,
+  FX_LIVE_OFF, FX_LIVE_STUT_4, FX_LIVE_STUT_16, FX_LIVE_FREEZE, FX_LIVE_REVERSE, FX_LIVE_TAPE_STOP,
   PERF_LP_DIVE, PERF_HP_DROP, PERF_CRUSH_BLAST, PERF_ECHO_THROW, quantizeSt,
   DRM_BIT_BD, DRM_BIT_SD, DRM_BIT_CH, DRM_BIT_OH, DRM_BIT_CP, DRM_BIT_PC, DRM_BIT_ACC,
   DRM_FX_FILL, DRM_FX_RATCHET, DRM_FX_CRUSH, DRM_FX_NOKICK, DRM_FX_SLAM,
   SYN_FX_OPEN, SYN_FX_SCREAM, SYN_FX_OCT, SYN_FX_DRIVE, SYN_FX_ECHO,
   DRUM_KITS, STYLE_NAMES, EUCL_NAMES, STEP_BASS_ACT, STEP_LEAD_ACT,
-  BASS_WAVES, LEAD_WAVES, BASS_PRESET_NAMES, LEAD_PRESET_NAMES,
+  BASS_WAVES, LEAD_WAVES, BASS_PRESET_NAMES, LEAD_PRESET_NAMES, TOPO_SHAPE,
 } from '../web/skrewell-engine.js';
 
 function statsFor(buf) {
@@ -35,8 +35,8 @@ function statsFor(buf) {
 const frames = 22050; // 0.5 s per condition
 const buf = new Int32Array(frames * 2);
 
-// 1. All 24 presets
-assert.equal(SKR_PRESETS.length, 24, 'Expected 24 factory presets');
+// 1. All 32 presets
+assert.equal(SKR_PRESETS.length, 32, 'Expected 32 factory presets (24 engine + 8 shape)');
 for (let idx = 0; idx < SKR_PRESETS.length; idx++) {
   const eng = new SkrewellEngine();
   eng.loadPreset(idx);
@@ -45,7 +45,11 @@ for (let idx = 0; idx < SKR_PRESETS.length; idx++) {
   const st = statsFor(buf);
   console.log(`Preset ${idx + 1} ${SKR_PRESETS[idx].name}: rmsL=${st.rmsL.toFixed(0)} stereo=${st.meanDiff.toFixed(0)} zcr=${st.zcr.toFixed(0)}Hz`);
   assert(st.rmsL > 400 && st.rmsR > 400, `${SKR_PRESETS[idx].name} silent`);
-  assert(st.meanDiff > 200, `${SKR_PRESETS[idx].name} lacks stereo`);
+  // The eight SHAPE presets are a visual engine: their L/R pair is the figure itself, not a stereo image,
+  // so the stereo floor does not apply (test_shape_math measures their geometry instead).
+  if (SKR_PRESETS[idx].topo !== TOPO_SHAPE) {
+    assert(st.meanDiff > 200, `${SKR_PRESETS[idx].name} lacks stereo`);
+  }
   assert(st.dcL < 1500 && st.dcR < 1500, `${SKR_PRESETS[idx].name} stuck DC`);
 }
 
@@ -820,7 +824,7 @@ for (let idx = 0; idx < SKR_PRESETS.length; idx++) {
   assert(statsFor(pHi).zcr > statsFor(pLo).zcr * 1.4,
     `Drum P-Lock +12st ZCR (${statsFor(pHi).zcr.toFixed(0)}) should exceed -12st (${statsFor(pLo).zcr.toFixed(0)})`);
 
-  // Ratchet arming via modTick
+  // Ratchet arming via modTick (the demo uses the shared track-step plock; the firmware is per lane)
   pl.mod.bpm = 120; pl.mod.swing = 0; pl.mod.stepProb = 100; pl.mod.trackMuteMask = 1 | 4 | 8;
   pl.mod.drumSteps[0] = DRM_BIT_CP;
   pl.mod.drumPlock[0] = { vel: 2, ratchet: 2, pitch: 5, prob: 10 }; // step 0
@@ -843,6 +847,34 @@ for (let idx = 0; idx < SKR_PRESETS.length; idx++) {
   assert.equal(afterClear, 0, 'clearAllPatterns must clear all 4 tracks');
 
   console.log(`Suite 11 OK: Blank Boot, 12 Kits (${kitFingerprints.size} sigs), 16 Bass (${bassSig.size}), 16 Lead (${leadSig.size}), Rnd, P-Locks & ClearAll`);
+}
+
+// 12. v1.3.0 — tempo-synced delay & stutter stay on the grid inside the 371 ms line
+{
+  const eng = new SkrewellEngine();
+  eng.loadPreset(0);
+  // 120 BPM: 1/4 = 551 ms does not fit in 371 ms -> the longest on-grid division that fits (1/8 = 275 ms)
+  eng.mod.bpm = 120;
+  eng.fx.delaySync = 4; eng.fx.delayMix = 800;
+  buf.fill(0); eng.renderInt32(buf, frames);
+  buf.fill(0); eng.renderInt32(buf, frames);
+  const del120 = eng.fx.delCurLQ8 >> 8;
+  assert(Math.abs(del120 - 11025) < 140, `delay SYNC 1/4 @120BPM must fall back to 1/8 (11025), got ${del120}`);
+
+  // 200 BPM: 1/4 = 300 ms = 13230 samples fits, no fallback
+  eng.mod.bpm = 200;
+  buf.fill(0); eng.renderInt32(buf, frames);
+  const del200 = eng.fx.delCurLQ8 >> 8;
+  assert(Math.abs(del200 - 13230) < 120, `delay SYNC 1/4 @200BPM must be 13230, got ${del200}`);
+
+  // Stutter 1/4 at 120 BPM falls back to 1/8 for the same reason (the engine derives fx.liveMode from
+  // mod.manualLiveFx every block, so that is the knob to set)
+  eng.mod.bpm = 120;
+  eng.mod.manualLiveFx = FX_LIVE_STUT_4;
+  buf.fill(0); eng.renderInt32(buf, frames);
+  assert.equal(eng.fx.stutSliceLen, 11025, `stutter 1/4 @120BPM must be 11025, got ${eng.fx.stutSliceLen}`);
+
+  console.log(`Suite 12 OK: Tempo sync on the grid — delay@120=${del120} (1/8), @200=${del200} (1/4), stutter@120=${eng.fx.stutSliceLen}`);
 }
 
 console.log('ALL GoM EDITION MASTERPIECE WORKSTATION DSP CHECKS PASSED');

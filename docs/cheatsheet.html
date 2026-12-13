@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SKREWELL-FM1 v1.2.0 — Cheat Sheet</title>
+<title>SKREWELL-FM1 v1.8.5 — Cheat Sheet</title>
 <style>
   :root {
     --bg: #07080d;
@@ -65,11 +65,11 @@
 <div class="wrap">
   <header>
     <div>
-      <h1>SKREWELL-FM1 <span style="color:var(--crimson)">v1.2.0</span></h1>
+      <h1>SKREWELL-FM1 <span style="color:var(--crimson)">v1.8.5</span></h1>
       <div style="color:var(--dim);margin-top:4px;">GoM &times; T-Brothers Edition &middot; 4-Track 64-Step Chaotic Groovebox for M-VAVE FM-1</div>
     </div>
     <div style="display:flex;gap:6px;flex-wrap:wrap;">
-      <span class="badge red">ID: FM-1_757120</span>
+      <span class="badge red">ID: FM-1_757185</span>
       <span class="badge cyan">44.1 kHz Fixed-Point DSP</span>
       <span class="badge amb">0 Samples &middot; 100% Algorithmic</span>
     </div>
@@ -80,11 +80,11 @@
       <h2>Top Encoders &amp; Navigation</h2>
       <table>
         <tr><th>Control</th><th>Action</th></tr>
-        <tr><td><code>ALGORITHM</code></td><td>Switch Skrewell topology: <b>LOOP</b> / <b>PRE</b> / <b>BARE</b> / <b>FOLD</b></td></tr>
-        <tr><td><code>PRESETS</code></td><td>Browse <b>24</b> factory chaotic presets (<code>STAGNUM</code> .. <code>OMEGA</code>)</td></tr>
-        <tr><td><code>SELECT</code></td><td>Cycle sub-pages within <b>every</b> section (incl. <code>HOME 1/4..4/4</code>), step cursor in <code>SEQ</code>, bar focus in <code>EDIT 1/3</code>, or Help pages</td></tr>
+        <tr><td><code>ALGORITHM</code></td><td>Switch Skrewell topology: <b>LOOP</b> / <b>PRE</b> / <b>BARE</b> / <b>FOLD</b> / <b>SHP</b></td></tr>
+        <tr><td><code>PRESETS</code></td><td>Browse <b>32</b> factory chaotic presets (<code>STAGNUM</code> .. <code>OMEGA</code>, incl. the 8 shape presets)</td></tr>
+        <tr><td><code>SELECT</code></td><td>Cycle sub-pages within <b>every</b> section (incl. <code>HOME 1/5..5/5</code>), step cursor in <code>SEQ</code>, bar focus in <code>EDIT 1/3</code>, or Help pages. <b>HOME 5/5 MOTION</b>: <code>K1</code> motion on/off &middot; <code>K2</code> lanes (<code>ALL/PITCH/CUT/DLY/FLOW</code>) &middot; <code>K3</code> morph speed &middot; <code>K4</code> morph mode (<code>OFF/SMOOTH/STEP/RND</code>); <code>REC</code> records the gesture (hold wipes), the lane mask filters playback but never the capture</td></tr>
         <tr><td><code>K1 &ndash; K4</code></td><td>Edit the 4 active dock cards at the bottom of the screen</td></tr>
-        <tr><td><code>PLAY</code> / <code>REC</code></td><td>Start/stop 64-step groovebox &middot; <code>REC</code> = Live Overdub / Pattern Gen / Morph / Tap Tempo (<code>GLO 1/3</code>)</td></tr>
+        <tr><td><code>PLAY</code> / <code>REC</code></td><td>Start/stop 64-step groovebox &middot; <code>REC</code> = Live Overdub / Pattern Gen / Morph / Tap Tempo (<code>GLO 1/7</code>)</td></tr>
         <tr><td><code>OCT-</code> / <code>OCT+</code></td><td>In <code>SEQ</code>: switch 16-step banks <b>A / B / C / D</b> (64 steps). Elsewhere: keyboard octave <code>-2..+2</code></td></tr>
       </table>
     </div>
@@ -99,27 +99,48 @@
         <tr><td><code>HOME + W6</code></td><td>Toggle Skrewell Comb Freeze</td></tr>
         <tr><td><code>HOME + W7</code> / <code>HOME + SEL</code></td><td>Toggle <b>Fullscreen 240&times;240 Visualizer</b> from any screen</td></tr>
         <tr><td><code>HOME + B10</code> / <code>HOME + B11</code></td><td>Instant <b>Clear SKRW</b> (<code>B10</code>) or <b>Clear ALL 4 Tracks</b> (<code>B11</code>) from anywhere</td></tr>
+        <tr><td><code>HOME + OCT+</code></td><td><b>Undo</b> the last destructive tool (clear / style load / randomizer)</td></tr>
+        <tr><td><code>PLAY + REC</code></td><td><b>Panic</b>: all notes off and sequencer stopped, without a MIDI cable</td></tr>
+        <tr><td><code>ARP 1/5</code> + <code>SEL</code></td><td><b>CHORD/HOLD LATCH</b>: while on, bass/lead notes keep sounding after you release the key so you can tweak knobs and FX; toggle off (or <code>PLAY + REC</code> panic) to release everything</td></tr>
         <tr><td><code>SEL</code> (<code>HOME 1/4</code> &amp; Fullscreen)</td><td>Cycle the 5 reactive visualizers (<code>XY / VEC / SCOPE / SPEC / RADAR</code>)</td></tr>
-        <tr><td>Tap <code>SAVE</code></td><td>Open <b>Project Manager</b> (8 Flash Slots <code>SKRW</code> v7: <code>NEW</code>, <code>SAVE</code>, <code>LOAD</code>, <code>8-Char RENAME</code>, <code>DELETE</code>)</td></tr>
+        <tr><td>Tap <code>SAVE</code></td><td>Open the <b>Project Manager</b> (8 Flash Slots, two alternating copies per slot: <code>NEW</code>, <code>SAVE</code>, <code>LOAD</code>, <code>RENAME</code>, <code>DELETE</code>). Pick a slot, edit the <b>8-char name</b> (<code>W1</code> space &middot; <code>W2</code> templates &middot; <code>OCT+/-</code> cursor &middot; <code>KNOB1</code>/<code>SELECT</code> character) and confirm with <code>PLAY</code> (also <code>W16</code>, or release <code>SAVE</code>/<code>SEL</code>); the banner says <code>SAVED &lt;name&gt;</code> or <code>SAVE FAILED &lt;name&gt;</code>. <code>LOAD</code> and <code>NEW</code> need a <b>second press</b> within 2&nbsp;s; projects saved by v1.2.0 are migrated on load</td></tr>
         <tr><td><code>SAVE + K1..8</code></td><td>Capture instant RAM Scene 1&ndash;8 (<code>SEL + K1..8</code> recalls without dropouts)</td></tr>
+<tr><td><code>SAVE</code> &rarr; <code>W6:EXIT</code></td><td>Your eight projects: <code>W1</code> load, <code>W2</code> save, <code>W3</code> new, <code>W4</code> rename, <code>W5</code> delete, <code>W6</code> exit. Each slot keeps two copies with CRC and read-back</td></tr>
         <tr><td><code>EDIT + K1..4</code></td><td>Toggle Skrewell individual voice mutes <code>V1..V4</code></td></tr>
-        <tr><td><code>FX + K1..12</code></td><td>Momentary Live Stutter (1/4..1/32, Rev, Tape, Hold), Flow Surge, LP/HP Drop, Crush, Echo</td></tr>
+        <tr><td><code>FX + K1..12</code></td><td>Momentary Live Stutter (1/4..1/32, Freeze, Rev, Tape), Flow Surge, LP/HP Drop, Crush, Echo</td></tr>
+      <tr><td><code>FX + B6..B11</code></td><td><b>Combinable colours</b> on top of any core: <code>B6</code> 8-bit &middot; <code>B7</code> chop &middot; <code>B8</code> ring &middot; <code>B9</code> low-pass &middot; <code>B10</code> high-pass &middot; <code>B11</code> pump (duck). Hold one core key and one colour together (e.g. <code>STUT32 + B6</code>) and both run</td></tr>
       </table>
     </div>
   </div>
 
   <div class="box" style="margin-bottom:16px;">
-    <h2>All 8 Section Buttons (36 Sub-Pages)</h2>
+    <h2>All 8 Section Buttons (40 Sub-Pages)</h2>
     <table>
       <tr><th>Section</th><th>Sub-Pages (Press section button again or turn <code>SELECT</code>)</th></tr>
-      <tr><td><code>HOME</code> (4)</td><td><b>1/4</b> XY/Vector/Scope/Spec/Radar Visualizer (<code>SEL</code> cycles viz) + 4 Macros (<code>PTCH CUT DEL FLOW</code>) &middot; <b>2/4</b> 4-Track Mixer (<code>W1-4</code> Mute, <code>B1-4</code> Solo, <code>W5</code> All, <code>W6</code> Fill 1/32, <code>W7</code> Freeze, <code>W8</code> Fullscreen) &middot; <b>3/4</b> Master Bus (<code>SC.D GLUE WID PKEY</code>) &middot; <b>4/4</b> Morph &amp; Drift (<code>SEL</code>=Randomize bar)</td></tr>
+      <tr><td><code>HOME</code> (4)</td><td><b>1/4</b> XY/Vector/Scope/Spec/Radar Visualizer (<code>SEL</code> cycles viz) + 4 Macros (<code>PTCH CUT DEL FLOW</code>), <code>REC</code> = record the macro gesture into the pattern (hold 1&nbsp;s = clear) &middot; <b>2/4</b> 4-Track Mixer (<code>W1-4</code> Mute, <code>B1-4</code> Solo, <code>W5</code> All, <code>W6</code> Fill 1/32, <code>W7</code> Freeze, <code>W8</code> Fullscreen) &middot; <b>3/4</b> Master Bus (<code>SC.D GLUE WID PKEY</code>) &middot; <b>4/4</b> Morph &amp; Drift (<code>SEL</code>=Randomize bar)</td></tr>
       <tr><td><code>EDIT</code> (3)</td><td><b>1/3</b> 8-Parameter Bar Editor (<code>FREQ AMP CUT DEL FBK RES FM AM</code> for <code>V1..V4</code>) &middot; <b>2/3</b> Individual Voice Mutes <code>V1..V4</code> &middot; <b>3/3</b> Topology, Transpose, Master Level, Chaos Drift</td></tr>
-      <tr><td><code>SEQ</code> (6)</td><td><b>1/6</b> Skrewell 64-step Roll (blank boot, len <code>1..64</code>) &middot; <b>2/6</b> Polymetric 6&times;16 Drum Piano Roll &middot; <b>3/6</b> Bass Roll (Slide/Acc) &middot; <b>4/6</b> Lead Roll (Chord) &middot; <i>(Hold active step &ge;220ms in 1..4 for <b>Step P-Lock Editor</b>: Note/Gate/Vel/Ratchet/Pitch/Prob!)</i> &middot; <b>5/6</b> 9-Slot Euclidean Generator &middot; <b>6/6</b> 8 Styles (<code>W1-8</code>), Clear Track/All (<code>W10/W11</code>) &amp; Randomizers</td></tr>
+      <tr><td><code>SEQ</code> (6)</td><td><b>1/6</b> Skrewell 64-step Roll (blank boot, len <code>1..64</code>) &middot; <b>2/6</b> Polymetric 6&times;16 Drum Piano Roll &middot; <b>3/6</b> Bass Roll (Slide/Acc) &middot; <b>4/6</b> Lead Roll (Chord) &middot; <i>(Hold active step &ge;220ms in 1..4 for the <b>Step P-Lock Editor</b>: two pages, eight identical cards)</i> &middot; <b>5/6</b> 9-Slot Euclidean Generator &middot; <b>6/6</b> 8 Styles (<code>W1-8</code>), Clear Track/All (<code>W10/W11</code>) &amp; Randomizers. The <code>PROB</code> card also selects a <b>trig condition</b> above 100% (<code>1:2</code>, <code>1:4</code>, <code>1:8</code>, <code>PRE</code>, <code>NEI</code>, <code>FILL</code>); holding a <b>drum</b> step, <code>ALGORITHM</code> sets its <b>microtiming delay</b> (1/24, late only)</td></tr>
       <tr><td><code>ARP</code> (5)</td><td><b>1/5</b> Chaos Arp &amp; Scale Quantizer (<code>MINOR</code> default) &middot; <b>2/5</b> Drum Pads + <b>12 Distinct Electronic Kits</b> (<code>MINIML..LOFIDB</code>) &middot; <b>3/5</b> Per-Voice Sound Editor (<code>VOZ TUNE DECY TONE</code> + <code>W15/W16</code> Coherent Sound Randomizers) &middot; <b>4/5</b> Per-Voice Level, Lane Len (<code>1..64</code>), Master Tune &amp; Drive &middot; <b>5/5</b> Quick Drum Mix &amp; Sidechain</td></tr>
       <tr><td><code>ENV</code> (6)</td><td><b>1/6</b> Skrewell ADSR &middot; <b>2/6</b> Sus, Env-&gt;Flow, Trig &amp; Surge &middot; <b>3/6</b> Bass Studio (<b>16 Bass Presets</b> + <code>6</code> waves + <code>SEL</code> Sound Rnd) &middot; <b>4/6</b> Bass ADSR &amp; Sub &middot; <b>5/6</b> 3-Voice Poly Lead Studio (<b>16 Lead Presets</b> + <code>8</code> waves: <code>SUPRSW..METSTB</code> + <code>SEL</code> Sound Rnd) &middot; <b>6/6</b> Lead ADSR, F.Env &amp; Level</td></tr>
       <tr><td><code>LFO</code> (3)</td><td><b>1/3</b> LFO1 (5 waves, Mod Destination, Rate, Depth) &middot; <b>2/3</b> LFO2 &middot; <b>3/3</b> Groove Mod (<code>PROB SWNG PLEN BFOL</code>)</td></tr>
       <tr><td><code>FX</code> (6)</td><td><b>1/6</b> Drive, Fold, Crush, DJ Tilt &middot; <b>2/6</b> Tilt Res &amp; Ping-Pong Delay &middot; <b>3/6</b> Delay Damp &amp; Reverb &middot; <b>4/6</b> Chorus &amp; Shimmer &middot; <b>5/6</b> Rhythmic Gate, AutoPan, Pre/Post Bus Routing &middot; <b>6/6</b> Synced Delay Div, Flange Feedback, Sidechain &amp; Master Glue</td></tr>
-      <tr><td><code>GLO</code> (3)</td><td><b>1/3</b> Tempo (<code>REC</code>=Tap), MIDI Ch, Clock Sync (<code>INT/AUTO/EXT</code>), Pat Len &middot; <b>2/3</b> Viz Mode, Theme (<code>CRIMSON/CYBER/AMBER/ICE/MONO</code>), 1-Hand <code>PKEY</code>, Bank Follow (<code>REC</code>=Replay Intro) &middot; <b>3/3</b> Flash Slot 0&ndash;7 (<code>SAVE</code>/<code>SEL</code>), Scene, Morph Speed, Drift</td></tr>
+      <tr><td><code>GLO</code> (7)</td><td><b>1/7</b> Tempo (<code>REC</code>=Tap), MIDI Ch, Clock Sync (<code>INT/AUTO/EXT</code>), Pat Len &middot; <b>2/7</b> Viz Mode, Theme (<code>CRIMSON/CYBER/AMBER/ICE/MONO</code>), 1-Hand <code>PKEY</code>, Bank Follow (<code>REC</code>=Replay Intro) &middot; <b>3/7</b> Flash Slot 0&ndash;7 (<code>SAVE</code>/<code>SEL</code>), Scene, Morph Speed, Drift &middot; <b>4/7 SONG</b> pattern chain: 16 links (bank + repeats) switched at the bar line (<code>K4</code>=play), <code>B1</code>/<code>B2</code>=length, <code>W1..W16</code>=pick link &middot; <b>5/7 MIDI</b> <code>MODE</code> PAGE/CHAN, <code>BASE</code> channel, <code>M.CH</code> filter &middot; <b>6/7 FX ROUTE</b> per track <code>FX</code> (through the rack) or <code>DIR</code> (after it); <code>K1..K3</code> toggle SKRW/DRUM/SYNT, <code>K4</code> = all; DRUM and SYNT also need their <code>PRE/POST</code> toggle (<code>FX 5/6</code>) on &middot; <b>7/7 SENDS</b> per-group delay and reverb send levels (<code>K1..K3</code> = SKRW/DRUM/SYNT, <code>K4</code> flips <code>DLY</code>/<code>REV</code>): reverb on the Skrewell and delay only on the bass is now possible</td></tr>
+    </table>
+  </div>
+
+  <div class="box" style="margin-bottom:16px;">
+    <h2>Step P-Lock Editor (Hold a Step in <code>SEQ 1..4</code>, &ge;220&nbsp;ms)</h2>
+    <table>
+      <tr><th>Page</th><th><code>K1</code></th><th><code>K2</code></th><th><code>K3</code></th><th><code>K4</code></th></tr>
+      <tr><td><b>T1</b></td><td><code>NOTE</code></td><td><code>LENGTH</code></td><td><code>VEL</code></td><td><code>PROB</code></td></tr>
+      <tr><td><b>T2</b></td><td><code>GATE</code></td><td><code>ACC</code></td><td><code>ACT</code></td><td><code>MODE</code></td></tr>
+    </table>
+    <table style="margin-top:8px;">
+      <tr><th>Card / Rule</th><th>Behaviour</th></tr>
+      <tr><td><code>LENGTH</code></td><td><b>Note length in steps</b> (<code>1..64</code>; <code>0</code>/<code>AUTO</code> = the usual gate fraction). The piano roll draws the note longer. Page 1 keeps <code>K2</code> = LENGTH where the track has it, and <code>K4</code> = PROB in every track</td></tr>
+      <tr><td><code>MODE</code></td><td>The machine-specific parameter in the same card: <b>stutter</b> (SKRW) &middot; <b>ratchet</b> (DRUM) &middot; <b>slide</b> (BASS) &middot; <b>chord</b> (LEAD)</td></tr>
+      <tr><td><code>--</code> / <code>N/A</code></td><td>Fixed card where the track has no such parameter: <code>VEL</code> and <code>GATE</code> on melodic tracks &middot; <code>LENGTH</code> and <code>GATE</code> on drums &middot; <code>ACC</code> on the lead</td></tr>
+      <tr><td><b>Page / status</b></td><td>The menu is <b>identical in SKRW, DRUM, BASS and LEAD</b>: two pages, eight cards. Turn <code>SELECT</code> to switch page; the status line shows <code>T1 ...</code> / <code>T2 ...</code></td></tr>
     </table>
   </div>
 
@@ -128,8 +149,8 @@
       <h2>Contextual White &amp; Black Keyboard Map</h2>
       <table>
         <tr><th>Mode / Page</th><th>White Keys (<code>W1..W16</code>)</th><th>Black Keys (<code>B1..B11</code>)</th></tr>
-        <tr><td><code>SEQ 2/6</code> Drum Roll</td><td>Tap <code>W1..W16</code> to toggle steps in bank <b>A&ndash;D</b> &middot; <b>Hold key &ge;220ms</b> for Step P-Lock (<code>VEL RATCH PITCH PROB</code>)</td><td><code>B1-6</code> Select &amp; audition lane <code>BD..PC</code> &middot; <code>B7-11</code> Live Drum FX</td></tr>
-        <tr><td><code>SEQ 1,3,4</code> Synth Roll</td><td>Tap <code>W1..W16</code> to toggle steps in bank <b>A&ndash;D</b> &middot; <b>Hold key &ge;220ms</b> for Step P-Lock (<code>NOTE GATE PROB STUT/ACC/CHRD</code>)</td><td><code>B1-4</code> Pitch <code>-1/+1/-12/+12</code> &middot; <code>B5</code> Acc/Slide/Chord &middot; <code>B6</code> Stut/Acc/Wave &middot; <code>B7-11</code> Live Synth FX</td></tr>
+        <tr><td><code>SEQ 2/6</code> Drum Roll</td><td>Tap <code>W1..W16</code> to toggle steps in bank <b>A&ndash;D</b> &middot; <b>Hold key &ge;220ms</b> for the <b>Step P-Lock Editor</b> (8 cards, 2 pages; see above; <code>LENGTH</code> is <code>--</code> on drums, page 1 <code>VEL</code> is live, page 2 <code>MODE</code> = ratchet)</td><td><code>B1-6</code> Select &amp; audition lane <code>BD..PC</code> &middot; <code>B7-11</code> Live Drum FX</td></tr>
+        <tr><td><code>SEQ 1,3,4</code> Synth Roll</td><td>Tap <code>W1..W16</code> to toggle steps in bank <b>A&ndash;D</b> &middot; <b>Hold key &ge;220ms</b> for the <b>Step P-Lock Editor</b> (8 cards, 2 pages; see above; <code>VEL</code> and <code>GATE</code> are <code>--</code> on melodic tracks, page 2 <code>MODE</code> = stutter/slide/chord)</td><td><code>B1-4</code> Pitch <code>-1/+1/-12/+12</code> &middot; <code>B5</code> Acc/Slide/Chord &middot; <code>B6</code> Stut/Acc/Wave &middot; <code>B7-11</code> Live Synth FX</td></tr>
         <tr><td><code>SEQ 5/6</code> Euclid Gen</td><td>Toggle/apply Euclidean steps directly or clear lane &middot; <code>K1-4</code> <code>SLOT ON K N ROT</code></td><td><code>B1-9</code> Select slot <code>BD SD CH OH CP PC SKRW BASS LEAD</code> &middot; <code>B10</code> Randomize slot</td></tr>
         <tr><td><code>SEQ 6/6</code> Styles &amp; Rnd</td><td><code>W1-8</code> Load 8 Electronic Styles &middot; <code>W9</code> Rnd Voice &middot; <code>W10</code> Clr Trk &middot; <code>W11</code> Clear ALL &middot; <code>W12</code> Rnd Kit</td><td><code>B1-6</code> Target track/kit &middot; <code>B7-11</code> Live FX</td></tr>
         <tr><td><code>ARP 2-5</code> Drum Pads</td><td><code>W1-6</code> Play <code>BD..PC</code> &middot; <code>W7-12</code> Accent Hit &middot; <code>W13</code> Mute &middot; <code>W14</code> Solo &middot; <code>W15</code> Rnd Voice Snd &middot; <code>W16</code> Rnd Kit Snd</td><td><code>B1-6</code> Select &amp; audition lane &middot; <code>B7-11</code> Live Drum FX: <code>FILL32 / RATCHET / GRIT / NOKICK / SLAM!</code></td></tr>
@@ -142,7 +163,7 @@
       <h2>Safety, Storage &amp; Rescue</h2>
       <table>
         <tr><th>Rule</th><th>Details</th></tr>
-        <tr><td><b>Flash Compatibility</b></td><td>Supports both Puya <code>P25Q80</code> (<code>0x856014</code>) and UC25HQ80 (<code>0xB36014</code>) chips. Uses its own <code>SKRW</code> v7 save format with 8 named slots (does not read stock V15 or other firmwares' projects).</td></tr>
+        <tr><td><b>Flash Compatibility</b></td><td>Supports both Puya <code>P25Q80</code> (<code>0x856014</code>) and UC25HQ80 (<code>0xB36014</code>) chips. Uses its own project format <b>v8</b> with 8 named slots: a 16-byte header with magic <code>SKR8</code> (<code>0x38524B53</code>) + a 4,060-byte record, two alternating copies per slot (the store layer's <code>SKRW</code> <code>STORE_MAGIC</code> <code>0x57524B53</code> is separate). Does not read stock V15 or other firmwares' projects.</td></tr>
         <tr><td><b>Install Safely</b></td><td>Always keep a Full Flash Backup in M-Flasher. Only use <b>FLASH FIRMWARE</b> (never Flash Bootloader).</td></tr>
         <tr><td><b>USB Rescue Mode</b></td><td>Hold <code>OCT-</code> while powering on to boot <code>FM-1_000</code> recovery mode and flash stock V15 or any <code>.fwsc</code>.</td></tr>
       </table>

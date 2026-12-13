@@ -73,6 +73,7 @@ static const uint16_t SPEC_COEF_Q15[SKR_SPEC_BANDS] = {
 void skr_fx_reset(skr_fx_t *fx)
 {
     fx->crush_cnt = 0u;
+    fx->bus_env_q15 = 0;
     fx->crush_hold_l = fx->crush_hold_r = 0;
     fx->shim_hp_l = fx->shim_hp_r = fx->shim_prev_l = fx->shim_prev_r = 0;
     fx->tilt_ic1_l = fx->tilt_ic2_l = fx->tilt_ic1_r = fx->tilt_ic2_r = 0;
@@ -89,6 +90,10 @@ void skr_fx_reset(skr_fx_t *fx)
     fx->tape_pos_q16 = 0;
     fx->tape_spd_q16 = 65536;
     fx->live_prev_mode = FX_LIVE_OFF;
+    fx->live_mask = 0u;
+    fx->chop_ph = 0u;
+    fx->ring_ph = 0u;
+    fx->pump_ph = 0u;
     fx->del_w = 0u;
     fx->del_cur_l_q8 = 5000u << 8;
     fx->del_cur_r_q8 = 3750u << 8;
@@ -168,6 +173,29 @@ void skr_fx_update_spec(skr_fx_t *fx, const int16_t *wave_l, const int16_t *wave
     }
 }
 
+void skr_fx_bus_limit(skr_fx_t *fx, int32_t *out_lr, uint32_t n_frames)
+{
+    uint32_t n;
+    int32_t env;
+    if (!fx || !out_lr || !n_frames) return;
+    env = fx->bus_env_q15;
+    for (n = 0u; n < n_frames; n++) {
+        int32_t l = out_lr[2u * n], r = out_lr[2u * n + 1u];
+        int32_t al = l < 0 ? -l : l, ar = r < 0 ? -r : r;
+        int32_t pk = al > ar ? al : ar;
+        if (pk > env) env += (pk - env) >> 1;      /* immediate attack (half a sample away) */
+        else          env -= (env - pk) >> 7;      /* ~80 ms release at 44.1 kHz */
+        if (env > 32767) {
+            int32_t g = (int32_t)(((int32_t)32767 << 15) / env);   /* gain, Q15 */
+            l = (l * g) >> 15;
+            r = (r * g) >> 15;
+        }
+        out_lr[2u * n]      = fx_clamp(l, -32767, 32767);
+        out_lr[2u * n + 1u] = fx_clamp(r, -32767, 32767);
+    }
+    fx->bus_env_q15 = env;
+}
+
 void skr_fx_process(skr_fx_t *fx, int32_t *out_lr, uint32_t n_frames, uint32_t bpm)
 {
     uint32_t n;
@@ -182,12 +210,19 @@ void skr_fx_process(skr_fx_t *fx, int32_t *out_lr, uint32_t n_frames, uint32_t b
     uint32_t tilt_active = (eff_tilt < 490u || eff_tilt > 534u) ? 1u : 0u;
     uint32_t tilt_is_hp = (eff_tilt > 534u) ? 1u : 0u;
     uint32_t eff_del_mix = (fx->perf_flags & PERF_ECHO_THROW) ? 840u : fx->delay_mix;
-    uint32_t eff_del_fbk = (fx->perf_flags & PERF_ECHO_THROW) ? 840u : fx->delay_fbk;
+
+    /* Combinable live colour stage: reuse the existing crush and tilt DSP, so a held key is just a forced
+     * value, and add the two effects that did not exist (chop and ring). The exclusive core
+     * (stutter/freeze/reverse/tape) is derived from the same mask by skr_fx_live_core(). */
+    if (fx->live_mask) fx->live_mode = skr_fx_live_core(fx->live_mask);
+    if (fx->live_mask & LFX_LPF)   { eff_tilt = 150u; tilt_active = 1u; tilt_is_hp = 0u; }
+    if (fx->live_mask & LFX_HPF)   { eff_tilt = 880u; tilt_active = 1u; tilt_is_hp = 1u; }
 
     /* Ultra-fast bypass when no FX are engaged: only tap stutter ring & clamp */
     if (eff_drive == 0u && fx->fold == 0u && fx->shimmer == 0u && eff_crush == 0u &&
         !tilt_active && fx->chorus_mix == 0u && fx->gate_mode == FX_GATE_OFF &&
         fx->autopan == 0u && eff_del_mix == 0u && fx->rev_mix == 0u &&
+        !(fx->live_mask & (LFX_CRUSH | LFX_CHOP | LFX_RING | LFX_PUMP)) &&
         fx->live_mode == FX_LIVE_OFF) {
         if (fx->live_prev_mode != FX_LIVE_OFF) fx->live_prev_mode = FX_LIVE_OFF;
         if (fx->tape_spd_q16 < 65536) {
@@ -235,8 +270,10 @@ void skr_fx_process(skr_fx_t *fx, int32_t *out_lr, uint32_t n_frames, uint32_t b
         if (fx->live_mode == FX_LIVE_STUT_32) slice = beat_smp >> 3;
         if (fx->live_mode == FX_LIVE_FREEZE)  slice = 6000u;
         if (fx->live_mode == FX_LIVE_REVERSE) slice = 16000u;
+        /* The ring is 371 ms: a 1/4 at 120 BPM (500 ms) does not fit. Halve the slice until it does
+         * (1/4 -> 1/8 -> 1/16) instead of clamping to a length that is not on the grid. */
+        while (slice > SKR_FX_STUT_LEN - 8u) slice >>= 1;
         if (slice < 400u) slice = 400u;
-        if (slice > SKR_FX_STUT_LEN - 8u) slice = SKR_FX_STUT_LEN - 8u;
         if (fx->live_prev_mode == FX_LIVE_OFF && fx->live_mode != FX_LIVE_OFF) {
             fx->stut_freeze_anchor = fx->stut_w;
             fx->stut_play_pos = 0u;
@@ -251,6 +288,7 @@ void skr_fx_process(skr_fx_t *fx, int32_t *out_lr, uint32_t n_frames, uint32_t b
     uint32_t ch_inc = 14600u + (((uint32_t)fx->chorus_rate * (uint32_t)fx->chorus_rate) >> 1);
     uint32_t ch_depth_smp = 20u + ((uint32_t)fx->chorus_depth * 180u >> 10);
     int32_t  ch_mix_q15 = (int32_t)fx->chorus_mix << 4;
+    int32_t  ch_fbk_q15 = (int32_t)(fx->chorus_fbk > 800u ? 800u : fx->chorus_fbk) << 5;
 
     /* Rhythmic Trance Gate + Auto-Pan block setup */
     uint32_t gate_div_smp = beat_smp >> 1;
@@ -261,25 +299,8 @@ void skr_fx_process(skr_fx_t *fx, int32_t *out_lr, uint32_t n_frames, uint32_t b
     if (gate_div_smp < 256u) gate_div_smp = 256u;
     uint32_t pan_inc = 20000u + (((uint32_t)fx->autopan * 180000u) >> 10);
 
-    /* Delay & Reverb block parameters (with optional BPM sync & smooth tape slew) */
-    uint32_t del_smp_l = 1200u + (((uint32_t)fx->delay_time * 14800u) >> 10);
-    if (fx->delay_sync == 1u)      del_smp_l = beat_smp >> 2;
-    else if (fx->delay_sync == 2u) del_smp_l = beat_smp >> 1;
-    else if (fx->delay_sync == 3u) del_smp_l = (beat_smp * 3u) >> 2;
-    else if (fx->delay_sync >= 4u) del_smp_l = beat_smp;
-    if (del_smp_l < 256u) del_smp_l = 256u;
-    if (del_smp_l > SKR_FX_DEL_LEN - 8u) del_smp_l = SKR_FX_DEL_LEN - 8u;
-    uint32_t del_smp_r = (del_smp_l * 3u) >> 2;
-    uint32_t del_tgt_l_q8 = del_smp_l << 8;
-    uint32_t del_tgt_r_q8 = del_smp_r << 8;
-    int32_t ch_fbk_q15 = (int32_t)(fx->chorus_fbk > 800u ? 800u : fx->chorus_fbk) << 5;
-    int32_t del_fbk_q15 = (int32_t)eff_del_fbk << 5;
-    int32_t del_damp_q15 = 32767 - ((int32_t)fx->delay_damp * 28);
-    int32_t del_mix_q15 = (int32_t)eff_del_mix << 5;
-
-    int32_t rev_fbk_q15 = 24000 + ((int32_t)fx->rev_size * 7);
-    int32_t rev_damp_q15 = (int32_t)fx->rev_damp * 26;
-    int32_t rev_mix_q15 = (int32_t)fx->rev_mix << 5;
+    /* Delay & Reverb live in skr_fx_send_process(): they read their own send bus so a track can be sent to
+     * the reverb without sending it to the delay (and vice versa). */
 
     for (n = 0; n < n_frames; n++) {
         int32_t l = fx_clamp(out_lr[2u * n], -32767, 32767);
@@ -469,8 +490,70 @@ void skr_fx_process(skr_fx_t *fx, int32_t *out_lr, uint32_t n_frames, uint32_t b
             }
         }
 
+        /* ---- FX5b: colour stage, AFTER the core. The crush has to come after the stutter or it would be
+         * lost (the ring is not written while a core is replaying), and that order is what makes
+         * "stutter 32 + 8-bit" actually sound like both. ---- */
+        if (fx->live_mask & (LFX_CRUSH | LFX_CHOP | LFX_RING | LFX_PUMP)) {
+            if (fx->live_mask & LFX_CRUSH) { l &= ~0x7FF; r &= ~0x7FF; }
+            if (fx->live_mask & LFX_CHOP) {
+                fx->chop_ph += 389566u;                  /* ~2 Hz square gate */
+                if (fx->chop_ph & 0x80000000u) { l = 0; r = 0; }
+            }
+            if (fx->live_mask & LFX_RING) {
+                uint32_t t = fx->ring_ph >> 16;          /* triangle, -32768..32767 */
+                int32_t s = (t < 32768u) ? ((int32_t)t * 2 - 32768) : (98304 - (int32_t)t * 2);
+                fx->ring_ph += 21434000u;                /* 220 Hz */
+                l = (l * s) >> 15;
+                r = (r * s) >> 15;
+            }
+            if (fx->live_mask & LFX_PUMP) {
+                uint32_t t = fx->pump_ph >> 16;
+                int32_t s = (t < 32768u) ? ((int32_t)t * 2 - 32768) : (98304 - (int32_t)t * 2);
+                int32_t g = 26214 + ((s * 6553) >> 15);  /* 0.6 .. 1.0: a real duck, like a sidechain */
+                fx->pump_ph += 779000u;                  /* ~8 Hz */
+                l = (l * g) >> 15;
+                r = (r * g) >> 15;
+            }
+        }
+
+        out_lr[2u * n]      = l;
+        out_lr[2u * n + 1u] = r;
+    }
+}
+
+void skr_fx_send_process(skr_fx_t *fx, const int32_t *send_lr, int32_t *out_lr, uint32_t n_frames, uint32_t bpm)
+{
+    uint32_t n, safe_bpm, beat_smp;
+    uint32_t del_smp_l, del_smp_r, del_tgt_l_q8, del_tgt_r_q8;
+    int32_t del_fbk_q15, del_damp_q15, del_mix_q15, rev_fbk_q15, rev_damp_q15, rev_mix_q15;
+    if (!fx || !send_lr || !out_lr || !fx->del_buf || !fx->rev_buf) return;
+    safe_bpm = bpm < 40u ? 40u : (bpm > 240u ? 240u : bpm);
+    beat_smp = (44100u * 60u) / safe_bpm;
+
+    del_smp_l = 1200u + (((uint32_t)fx->delay_time * 14800u) >> 10);
+    if (fx->delay_sync == 1u)      del_smp_l = beat_smp >> 2;
+    else if (fx->delay_sync == 2u) del_smp_l = beat_smp >> 1;
+    else if (fx->delay_sync == 3u) del_smp_l = (beat_smp * 3u) >> 2;
+    else if (fx->delay_sync >= 4u) del_smp_l = beat_smp;
+    while (del_smp_l > SKR_FX_DEL_LEN - 8u) del_smp_l >>= 1;
+    if (del_smp_l < 256u) del_smp_l = 256u;
+    del_smp_r = (del_smp_l * 3u) >> 2;
+    del_tgt_l_q8 = del_smp_l << 8;
+    del_tgt_r_q8 = del_smp_r << 8;
+    del_fbk_q15 = (int32_t)((fx->perf_flags & PERF_ECHO_THROW) ? 840u : fx->delay_fbk) << 5;
+    del_damp_q15 = 32767 - ((int32_t)fx->delay_damp * 28);
+    del_mix_q15 = (int32_t)((fx->perf_flags & PERF_ECHO_THROW) ? 840u : fx->delay_mix) << 5;
+    rev_fbk_q15 = 24000 + ((int32_t)fx->rev_size * 7);
+    rev_damp_q15 = (int32_t)fx->rev_damp * 26;
+    rev_mix_q15 = (int32_t)fx->rev_mix << 5;
+
+    for (n = 0; n < n_frames; n++) {
+        int32_t in_l = fx_clamp(send_lr[2u * n], -32767, 32767);
+        int32_t in_r = fx_clamp(send_lr[2u * n + 1u], -32767, 32767);
+        int32_t l = in_l, r = in_r;
+
         /* ---- FX6: Slewed Stereo Ping-Pong Delay ---- */
-        if (fx->del_buf && eff_del_mix > 0u) {
+        if (del_mix_q15 > 0) {
             uint16_t dw = (uint16_t)((fx->del_w + 1u) & SKR_FX_DEL_MASK);
             uint32_t il, fl, ir, fr;
             int32_t a0, a1, tap_l, tap_r, fb_l, fb_r;
@@ -501,7 +584,7 @@ void skr_fx_process(skr_fx_t *fx, int32_t *out_lr, uint32_t n_frames, uint32_t b
         }
 
         /* ---- FX7: Compact Integer Stereo Reverb ---- */
-        if (fx->rev_buf && fx->rev_mix > 0u) {
+        if (fx->rev_mix > 0u) {
             int32_t in_m = (l + r) >> 2, acc_l = 0, acc_r = 0;
             uint32_t i;
             for (i = 0; i < 8u; i++) {
@@ -528,8 +611,9 @@ void skr_fx_process(skr_fx_t *fx, int32_t *out_lr, uint32_t n_frames, uint32_t b
             r = fx_clamp(r + ((acc_r * rev_mix_q15) >> 15), -32767, 32767);
         }
 
-        out_lr[2u * n]      = l;
-        out_lr[2u * n + 1u] = r;
+        /* only the wet part is added: the dry bus already carries the track */
+        out_lr[2u * n]      = fx_clamp(out_lr[2u * n]      + (l - in_l), -32767, 32767);
+        out_lr[2u * n + 1u] = fx_clamp(out_lr[2u * n + 1u] + (r - in_r), -32767, 32767);
     }
 }
 

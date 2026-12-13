@@ -74,10 +74,10 @@ void skr_euclid_apply(skr_mod_t *m, uint8_t slot)
 
     for (i = 0u; i < SKR_SEQ_STEPS; i++) {
         uint8_t hit = 0u;
-        if (i < n && k > 0u) {
-            uint32_t pos = ((uint32_t)i + (uint32_t)n - (uint32_t)r) % (uint32_t)n;
-            if (((pos * (uint32_t)k) % (uint32_t)n) < (uint32_t)k) hit = 1u;
-        }
+        uint32_t pos;
+        if (i >= n) continue;              /* beyond the length: the other banks keep what they had */
+        pos = ((uint32_t)i + (uint32_t)n - (uint32_t)r) % (uint32_t)n;
+        if (((pos * (uint32_t)k) % (uint32_t)n) < (uint32_t)k) hit = 1u;   /* k = 0 clears the lane */
         if (slot < DRM_NUM_VOICES) {
             uint8_t bit = (uint8_t)(1u << slot);
             if (hit) m->drum_steps[i] |= bit;
@@ -168,9 +168,9 @@ void skr_mod_rand_drum_lane(skr_mod_t *m, uint8_t lane, uint8_t density)
         if (hit) {
             m->drum_steps[i] |= bit;
             if (((r >> 8) & 7u) == 0u) m->drum_steps[i] |= (uint8_t)DRM_BIT_ACC;
-        } else {
-            m->drum_steps[i] &= (uint8_t)~bit;
         }
+        /* beyond the lane length: leave it alone — those steps are the other banks, and the old clear
+         * here silently wiped B/C/D whenever a 16-step lane was randomized */
     }
     /* Guarantee kick or snare stays anchored if density >= 35 and lane is BD/SD */
     if (lane == 0u && d >= 35u && !(m->drum_steps[0] & DRM_BIT_BD)) {
@@ -484,7 +484,7 @@ void skr_mod_init(skr_mod_t *m, uint32_t seed)
     m->lfo[1].depth = 0;
 
     /* Default Env: DRONE mode so Skrewell breathes immediately */
-    m->env.mode = ENV_MODE_DRONE;
+    m->env.mode = ENV_MODE_GATE;    /* boot silent: DRONE made the Skrewell scream from power-on */
     m->env.attack = 80u;
     m->env.decay = 350u;
     m->env.sustain = 760u;
@@ -552,9 +552,8 @@ void skr_mod_gen_track(skr_mod_t *m, uint32_t track_id)
                 m->steps[idx].accent = ((r >> 8) & 3u) == 0u ? 1u : 0u;
                 m->steps[idx].flow_lock = ((r >> 12) & 7u) == 0u ? (int16_t)((r >> 16) & 1023u) : -1;
                 m->steps[idx].stutter_lock = ((r >> 26) & 15u) == 0u ? (uint8_t)(1u + (r & 3u)) : 0u;
-            } else {
-                m->steps[i].active = 0u;
             }
+            /* beyond the track length: the other banks stay as they are */
         }
     }
 
@@ -575,9 +574,8 @@ void skr_mod_gen_track(skr_mod_t *m, uint32_t track_id)
                 if (hit && (((r >> 16) & 7u) == 0u || i == 0u)) fl |= STEP_BASS_ACC;
                 m->bass_steps[i].flags = fl;
                 m->bass_steps[i].note = skr_quantize_st((int32_t)dark_pool[(r >> 4) & 7u] + (((r >> 8) & 3u) == 0u ? 12 : 0), sc);
-            } else {
-                m->bass_steps[i].flags = 0u;
             }
+            /* beyond the track length: leave the other banks untouched */
         }
     }
 
@@ -593,9 +591,8 @@ void skr_mod_gen_track(skr_mod_t *m, uint32_t track_id)
                 uint8_t act = ((r % 100u) < lead_p) || ((i & 15u) == 0u) ? 1u : 0u;
                 m->lead_steps[i].flags = act ? (uint8_t)(STEP_LEAD_ACT | (((r >> 2) & 1u) ? STEP_LEAD_CHORD : 0u)) : 0u;
                 m->lead_steps[i].note = skr_quantize_st((int32_t)lead_pool[(r >> 6) & 7u], sc);
-            } else {
-                m->lead_steps[i].flags = 0u;
             }
+            /* beyond the track length: leave the other banks untouched */
         }
     }
 }
@@ -819,12 +816,69 @@ static void step_arp(skr_mod_t *m, const skr_engine_t *e, skr_synth_t *syn, uint
     }
 }
 
+/* Fire a drum hit (and its ratchet) now. Used both by the step block and by the pending path, so the
+ * microtiming delay cannot diverge from the on-grid trigger. */
+static void fire_drums(skr_mod_t *m, skr_drums_t *drums, uint8_t mask, uint8_t vel, int8_t pitch,
+                       uint8_t ratchet, uint32_t step_smp)
+{
+    if (!drums || !mask) return;
+    skr_drums_trigger_plock(drums, mask, vel, pitch);
+    if (ratchet > 0u) {
+        uint8_t rc = ratchet > 3u ? 3u : ratchet;
+        uint32_t div = step_smp / (uint32_t)(rc + 1u);
+        m->retrig_rem = rc;
+        m->retrig_mask = mask;
+        m->retrig_vel = vel;
+        m->retrig_pitch = pitch;
+        m->retrig_div = div < 180u ? 180u : div;
+        m->retrig_acc = 0u;
+    }
+}
+
+/* Per-step behaviour, one byte per step and track (it is the same field the P-lock editor calls PROB, so
+ * conditions need no new storage and a 1.2.0 project keeps working):
+ *   0        the global probability (STEP_PROB)
+ *   1..9     10..90 %
+ *   10        always (100 %)
+ *   11..13   1:2 / 1:4 / 1:8 — plays on the first loop of every N
+ *   14       PRE: only if this track played on the previous step
+ *   15       NEI: only if it did NOT (the gap step)
+ *   16       FILL: only while the momentary fill is held
+ * A step can carry a probability or a condition, not both; that is the price of not adding a field. */
+static uint8_t step_gate_ok(skr_mod_t *m, uint8_t code, uint8_t prev_hit)
+{
+    if (code == 0u || code == 10u) return 1u;
+    if (code < 10u) return (uint8_t)((mod_rng(&m->rng) % 100u) < (uint32_t)code * 10u);
+    if (code <= 13u) {
+        uint32_t n = 2u << (code - 11u);                  /* 2, 4, 8 */
+        uint32_t pl = m->pat_len ? m->pat_len : 16u;
+        return (uint8_t)(((m->step_count / pl) % n) == 0u);
+    }
+    if (code == 14u) return prev_hit ? 1u : 0u;
+    if (code == 15u) return prev_hit ? 0u : 1u;
+    return m->fill_active ? 1u : 0u;                      /* 16: FILL */
+}
+
 void skr_mod_tick(skr_mod_t *m, skr_engine_t *e, skr_fx_t *fx,
                   skr_drums_t *drums, skr_synth_t *syn, uint32_t n_frames)
 {
     uint32_t i;
     uint32_t bpm = m->bpm < 40u ? 40u : (m->bpm > 240u ? 240u : m->bpm);
     uint32_t base_16 = (44100u * 15u) / bpm;
+
+    /* A delayed drum hit scheduled by the previous step: fire it (per voice, with its lane's values). */
+    if (m->drum_pend_left) {
+        if (m->drum_pend_left <= n_frames) {
+            uint32_t v;
+            m->drum_pend_left = 0u;
+            for (v = 0u; v < DRM_NUM_VOICES; v++)
+                if ((m->drum_pend_mask >> v) & 1u)
+                    fire_drums(m, drums, (uint8_t)(1u << v), m->drum_pend_vel[v], m->drum_pend_pitch[v],
+                               m->drum_pend_ratchet[v], base_16);
+        } else {
+            m->drum_pend_left = (uint16_t)(m->drum_pend_left - n_frames);
+        }
+    }
     uint32_t sw = m->swing > 50u ? 50u : m->swing;
     uint32_t sw_ofs = (base_16 * sw) / 150u;
     uint32_t step_16_smp = ((m->seq_step & 1u) == 0u) ? (base_16 + sw_ofs) : (base_16 - sw_ofs);
@@ -965,6 +1019,7 @@ void skr_mod_tick(skr_mod_t *m, skr_engine_t *e, skr_fx_t *fx,
 
         if (step_adv) {
             uint8_t pass;
+            uint8_t hit_skrw = 0u, hit_drum = 0u, hit_bass = 0u, hit_lead = 0u;
             m->step_count++;
             m->seq_step = (uint8_t)(m->step_count % safe_len);
             for (i = 0u; i < 4u; i++) {
@@ -976,6 +1031,10 @@ void skr_mod_tick(skr_mod_t *m, skr_engine_t *e, skr_fx_t *fx,
                 m->drm_step[i] = (uint8_t)(m->step_count % (uint32_t)dl);
             }
 
+            /* GLOBAL PROBABILITY is an ABSOLUTE filter over the whole pattern (a performance macro): it
+             * thins every step, including the ones marked 100 % or carrying a trig condition. That is by
+             * design — "play half of this pattern" must not be defeated by a single step — and it is why the
+             * per-step code 10 does not bypass this line (audit note resolved by documentation, not code). */
             pass = (m->step_prob >= 100u) || ((mod_rng(&m->rng) % 100u) < m->step_prob);
             if (pass) {
                 uint8_t sk_idx = m->trk_step[0] & 63u;
@@ -985,16 +1044,16 @@ void skr_mod_tick(skr_mod_t *m, skr_engine_t *e, skr_fx_t *fx,
                 uint8_t b_len  = (m->trk_len[2] >= 1u && m->trk_len[2] <= SKR_SEQ_STEPS) ? m->trk_len[2] : (uint8_t)safe_len;
                 uint8_t dm_out = 0u;
                 uint8_t dacc   = (drums && (drums->live_fx_mask & DRM_FX_SLAM)) ? 1u : 0u;
+                uint8_t lane_vel[DRM_NUM_VOICES], lane_rat[DRM_NUM_VOICES];
+                int8_t  lane_pitch[DRM_NUM_VOICES];
                 const skr_seq_step_t  *ss = &m->steps[sk_idx];
                 const skr_bass_step_t *bs = &m->bass_steps[b_idx];
                 const skr_lead_step_t *ls = &m->lead_steps[l_idx];
-                const skr_drum_plock_t *dp = &m->drum_plock[d_idx];
 
                 /* Skrewell step trigger + gate + per-step prob */
                 if (m->seq_enabled && !(m->track_mute_mask & 1u) && ss->active) {
-                    uint8_t sp_ok = (ss->prob == 0u || ss->prob >= 10u) ? 1u :
-                                    ((mod_rng(&m->rng) % 100u) < (uint32_t)ss->prob * 10u);
-                    if (sp_ok) {
+                    if (step_gate_ok(m, ss->prob, m->last_hit[0])) {
+                        hit_skrw = 1u;
                         uint32_t sg = step_16_smp;
                         if (ss->gate == 1u)      sg = step_16_smp >> 2;
                         else if (ss->gate == 2u) sg = step_16_smp >> 1;
@@ -1002,43 +1061,51 @@ void skr_mod_tick(skr_mod_t *m, skr_engine_t *e, skr_fx_t *fx,
                         else if (ss->gate == 4u) sg = step_16_smp << 1;
                         else if (ss->gate >= 5u) sg = step_16_smp << 2;
                         else                     sg = (step_16_smp * 3u) >> 2;
+                        if (m->hold[0][sk_idx]) sg = (uint32_t)m->hold[0][sk_idx] * step_16_smp;
                         m->skrw_gate_rem = sg;
                         if (m->env.mode == ENV_MODE_TRIG) skr_mod_trigger_env(m);
                     }
                 }
 
-                /* Drum polymetric triggers + P-Lock prob/velocity/pitch/ratchet */
+                /* Drum polymetric triggers + PER-LANE P-Locks (audit M-05): each voice reads the plock of
+                 * the step of its own lane, so polymetric lanes keep their own velocity/pitch/prob. */
                 for (i = 0u; i < DRM_NUM_VOICES; i++) {
                     uint8_t dstep = m->drm_step[i] & 63u;
                     uint8_t ds = m->drum_steps[dstep];
+                    const skr_drum_plock_t *lp = &m->drum_plock_lane[i][dstep];
+                    lane_vel[i] = 0u; lane_pitch[i] = 0; lane_rat[i] = 0u;
                     if ((ds >> i) & 1u) {
-                        uint8_t pr = m->drum_plock[dstep].prob;
-                        if (pr == 0u || pr >= 10u || (mod_rng(&m->rng) % 100u) < (uint32_t)pr * 10u) {
+                        if (step_gate_ok(m, lp->prob, m->last_hit[1])) {
                             dm_out |= (uint8_t)(1u << i);
-                            if (ds & DRM_BIT_ACC) dacc = 1u;
+                            lane_vel[i] = lp->vel ? lp->vel : (uint8_t)((dacc || (ds & DRM_BIT_ACC)) ? 2u : 0u);
+                            lane_pitch[i] = lp->pitch;
+                            lane_rat[i] = lp->ratchet;
                         }
                     }
                 }
+                if (dm_out) hit_drum = 1u;
                 if (drums && !(m->track_mute_mask & 2u) && dm_out) {
-                    uint8_t vel = dp->vel ? dp->vel : (dacc ? 2u : 0u);
-                    skr_drums_trigger_plock(drums, dm_out, vel, dp->pitch);
-                    if (dp->ratchet > 0u) {
-                        uint8_t rc = dp->ratchet > 3u ? 3u : dp->ratchet;
-                        uint32_t div = step_16_smp / (uint32_t)(rc + 1u);
-                        m->retrig_rem = rc;
-                        m->retrig_mask = dm_out;
-                        m->retrig_vel = vel;
-                        m->retrig_pitch = dp->pitch;
-                        m->retrig_div = div < 180u ? 180u : div;
-                        m->retrig_acc = 0u;
+                    uint32_t dly = ((uint32_t)m->drm_nudge[d_idx] * step_16_smp) / 24u;
+                    if (dly > 0u && dly < step_16_smp) {      /* delayed: schedule, fire on a later block */
+                        m->drum_pend_left = (uint16_t)dly;
+                        m->drum_pend_mask = dm_out;
+                        for (i = 0u; i < DRM_NUM_VOICES; i++) {
+                            m->drum_pend_vel[i]     = lane_vel[i];
+                            m->drum_pend_pitch[i]   = lane_pitch[i];
+                            m->drum_pend_ratchet[i] = lane_rat[i];
+                        }
+                    } else {
+                        for (i = 0u; i < DRM_NUM_VOICES; i++)
+                            if ((dm_out >> i) & 1u)
+                                fire_drums(m, drums, (uint8_t)(1u << i), lane_vel[i],
+                                           lane_pitch[i], lane_rat[i], step_16_smp);
                     }
                 }
 
                 /* Bass trigger + P-Lock prob & gate */
                 if (syn && !(m->track_mute_mask & 4u) && (bs->flags & STEP_BASS_ACT)) {
-                    uint8_t bp_ok = (bs->prob == 0u || bs->prob >= 10u) ? 1u :
-                                    ((mod_rng(&m->rng) % 100u) < (uint32_t)bs->prob * 10u);
-                    if (bp_ok) {
+                    if (step_gate_ok(m, bs->prob, m->last_hit[2])) {
+                        hit_bass = 1u;
                         uint8_t nxt = (uint8_t)((b_idx + 1u) % b_len);
                         uint8_t leg = (m->bass_steps[nxt].flags & (STEP_BASS_ACT | STEP_BASS_SLIDE)) == (STEP_BASS_ACT | STEP_BASS_SLIDE);
                         int32_t bnote = 41 + (int32_t)e->patch.transpose_st +
@@ -1054,15 +1121,15 @@ void skr_mod_tick(skr_mod_t *m, skr_engine_t *e, skr_fx_t *fx,
                         else if (bs->gate == 4u) bg = step_16_smp << 1;
                         else if (bs->gate >= 5u) bg = step_16_smp << 2;
                         else                     bg = leg ? ((step_16_smp * 10u) >> 3) : ((step_16_smp * 5u) >> 3);
+                        if (m->hold[1][b_idx]) bg = (uint32_t)m->hold[1][b_idx] * step_16_smp;
                         m->bass_gate_rem = bg;
                     }
                 }
 
                 /* Lead trigger + P-Lock prob & gate */
                 if (syn && !(m->track_mute_mask & 8u) && (ls->flags & STEP_LEAD_ACT)) {
-                    uint8_t lp_ok = (ls->prob == 0u || ls->prob >= 10u) ? 1u :
-                                    ((mod_rng(&m->rng) % 100u) < (uint32_t)ls->prob * 10u);
-                    if (lp_ok) {
+                    if (step_gate_ok(m, ls->prob, m->last_hit[3])) {
+                        hit_lead = 1u;
                         int32_t lnote = 65 + (int32_t)e->patch.transpose_st +
                                         (int32_t)skr_quantize_st(ls->note, m->scale_id);
                         uint32_t lg;
@@ -1076,10 +1143,13 @@ void skr_mod_tick(skr_mod_t *m, skr_engine_t *e, skr_fx_t *fx,
                         else if (ls->gate >= 5u) lg = step_16_smp << 2;
                         else                     lg = (syn->lead_wave == LEAD_WAVE_FMBEL)
                                                       ? step_16_smp : ((step_16_smp * 3u) >> 2);
+                        if (m->hold[2][l_idx]) lg = (uint32_t)m->hold[2][l_idx] * step_16_smp;
                         m->lead_gate_rem = lg;
                     }
                 }
             }
+            m->last_hit[0] = hit_skrw; m->last_hit[1] = hit_drum;
+            m->last_hit[2] = hit_bass; m->last_hit[3] = hit_lead;
         }
         if (m->seq_enabled) {
             const skr_seq_step_t *st = &m->steps[m->trk_step[0] & 63u];

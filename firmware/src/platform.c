@@ -144,6 +144,22 @@ static int st_read(uint32_t off, void *dst, uint32_t n)
     return 0;
 }
 
+/* Verify a flash region by READING IT OVER SPI, not through the XIP window: the XIP path can serve
+ * stale cache lines after a program, which made a good write look bad and every save report failure. */
+static int st_verify(uint32_t off, const uint8_t *ref, uint32_t n)
+{
+    uint8_t buf[64];
+    while (n) {
+        uint32_t k = n > sizeof buf ? (uint32_t)sizeof buf : n, i, f = irq_save();
+        int rc = FL_FAR(fl_read_ram)(off, buf, k);
+        irq_restore(f);
+        if (rc) return rc;
+        for (i = 0u; i < k; i++) if (buf[i] != ref[i]) return -(int)(i + 1u);
+        off += k; ref += k; n -= k;
+    }
+    return 0;
+}
+
 static uint8_t recovery_active;
 #if BOARD_SMK37
 #define OTA_IDENTITY (recovery_active ? SMK_MODEL "_000" : FELUCCA_ID)

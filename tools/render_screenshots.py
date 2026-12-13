@@ -170,52 +170,67 @@ def draw_dock(img, d, status, cards):
 
 
 def synth_xy_points():
-    # Generate 4 chaotic harmonically coupled XY traces (like Skrewell's 4 voices)
+    # Generate 3 live stereo voice SHP/XY orbits matching SKR_LIVE_VOICES = 3 (v1.8.5)
     voices = []
-    ratios = [(1.0, 2.01, 0.2), (3.0, 2.0, 1.1), (2.0, 5.02, 2.1), (4.01, 3.0, 0.7)]
-    for fx, fy, ph in ratios:
-        pts = []
-        for i in range(44):
-            t = i * 0.145 + ph
-            x = math.sin(t * fx) * 0.72 + math.sin(t * (fx + 1.5) + ph) * 0.28
-            y = math.cos(t * fy + ph * 0.7) * 0.72 + math.sin(t * (fy * 0.5) - ph) * 0.28
-            pts.append((x, y))
-        voices.append(pts)
+    # Voice 0 (Crimson): 6-lobe HEXAGON star attractor
+    pts0 = []
+    for i in range(49):
+        a = (i / 48.0) * 2.0 * math.pi
+        r = 0.78 + 0.20 * math.cos(6.0 * a)
+        pts0.append((r * math.cos(a), r * math.sin(a)))
+    voices.append(pts0)
+
+    # Voice 1 (Mint-Cyan): 3:2 harmonic Lissajous figure
+    pts1 = []
+    for i in range(49):
+        a = (i / 48.0) * 2.0 * math.pi
+        pts1.append((0.76 * math.sin(3.0 * a + 0.25), 0.74 * math.sin(2.0 * a)))
+    voices.append(pts1)
+
+    # Voice 2 (Amber): 3-lobe inner TRIANG harmonic orbit
+    pts2 = []
+    for i in range(49):
+        a = (i / 48.0) * 2.0 * math.pi
+        r = 0.44 + 0.14 * math.cos(3.0 * a - 0.5)
+        pts2.append((r * math.cos(a + 0.35), r * math.sin(a + 0.35)))
+    voices.append(pts2)
     return voices
 
 
 def render_card():
     img = Image.new("RGB", (240, 240), C_BG)
     d = ImageDraw.Draw(img)
-    draw_header(img, d, topo="LOOP", preset="CHAOS", bpm=128, step=6)
+    draw_header(img, d, topo="SHP", preset="HEXAGON", bpm=132, step=6)
 
-    # Reticle box + XY visualizer + 4 voice bars (mirrors draw_visualizer_stage)
+    # Reticle box + 3-voice SHP/XY visualizer + 3 voice bars (mirrors draw_visualizer_stage SKR_LIVE_VOICES=3)
     pill(d, 6, 36, 168, 96, C_PANEL, C_BDR)
     for gx in range(12, 170, 8):
         img.putpixel((gx, 84), C_CARD)
     for gy in range(42, 128, 8):
         img.putpixel((90, gy), C_CARD)
-    draw_hex(d, 90, 84, 24, 18, C_BDR, width=1)
+    draw_hex(d, 90, 84, 34, 0, C_CRIM_DIM, width=1)
+    draw_hex(d, 90, 84, 20, 30, C_BDR, width=1)
 
     voices = synth_xy_points()
     for v, pts in enumerate(voices):
         mapped = [(int(90 + x * 66), int(84 - y * 37)) for x, y in pts]
         for i in range(1, len(mapped)):
-            col = VCOL[v] if i > 20 else VCOL_DIM[v]
-            d.line([mapped[i - 1], mapped[i]], fill=col, width=2 if i > 28 else 1)
+            col = VCOL[v] if i > 18 else VCOL_DIM[v]
+            d.line([mapped[i - 1], mapped[i]], fill=col, width=2 if i > 30 else 1)
         ex, ey = mapped[-1]
         d.rectangle([ex - 1, ey - 1, ex + 1, ey + 1], fill=C_WHITE)
 
-    lvls = [19, 15, 21, 13]
-    for v in range(4):
-        bx = 178 + v * 15
-        pill(d, bx - 1, 36, 12, 96, C_PANEL, C_BDR)
+    # 3 live voice bars spanning 60px strip cleanly (pitch=20, bw=17 -> no empty 4th slot)
+    lvls = [19, 16, 21]
+    for v in range(3):
+        bx = 178 + v * 20
+        pill(d, bx - 1, 36, 17, 96, C_PANEL, C_BDR)
         for s in range(22):
             sy = 126 - s * 4
             sc = C_WHITE if s == lvls[v] - 1 else (VCOL[v] if s < lvls[v] else C_CARD)
-            d.rectangle([bx + 1, sy, bx + 8, sy + 2], fill=sc)
+            d.rectangle([bx + 1, sy, bx + 13, sy + 2], fill=sc)
 
-    draw_dock(img, d, "HOME 1/4  SEL=FULL  ECHO", [
+    draw_dock(img, d, "HOME 1/5  SHP  3-VOICE", [
         ("PTCH", 560, 0, 1023, None, False),
         ("CUT",  742, 0, 1023, None, False),
         ("DEL",  618, 0, 1023, None, False),
@@ -242,7 +257,7 @@ def render_intro():
 
     draw_text_cx(img, 120, 24, "T-BROTHERS x", C_ACC, 2)
     draw_text_cx(img, 120, 198, "SKREWELL-FM1", C_CYA, 2)
-    draw_text_cx(img, 120, 220, "V1.2.0  4-TRACK CHAOS", C_DIM, 1)
+    draw_text_cx(img, 120, 220, "V1.8.5  4-TRACK CHAOS", C_DIM, 1)
     out = MEDIA_DIR / "screen-intro.png"
     img.save(out, optimize=True)
     return img
@@ -255,13 +270,13 @@ def render_fullviz():
     d.rectangle([0, 0, 239, 17], fill=C_HDR)
     pill(d, 3, 2, 26, 13, C_CYA, C_CYA)
     draw_text_cx(img, 16, 5, "GoM", C_BG, 1)
-    draw_text(img, 34, 5, "OMEGA", C_TXT, 1)
+    draw_text(img, 34, 5, "HEXAGON", C_TXT, 1)
     pill(d, 116, 2, 34, 13, C_CARD, C_ACC)
-    draw_text_cx(img, 133, 5, "FOLD", C_ACC, 1)
+    draw_text_cx(img, 133, 5, "SHP", C_ACC, 1)
     pill(d, 153, 2, 30, 13, C_CARD, C_CYA)
     draw_text_cx(img, 168, 5, "XY", C_CYA, 1)
-    for i in range(4):
-        d.rectangle([188 + i * 12, 6, 196 + i * 12, 10], fill=VCOL[i])
+    for i in range(3):
+        d.rectangle([192 + i * 14, 6, 202 + i * 14, 10], fill=VCOL[i])
     d.line([(0, 17), (239, 17)], fill=C_BDR)
 
     cx, cy = 120, 124
@@ -394,11 +409,11 @@ def render_banner(screens):
     draw_text_cx(banner, 72, 64, "GoM", C_TXT, 3)
 
     draw_text(banner, 128, 36, "SKREWELL-FM1", C_TXT, 5)
-    draw_text(banner, 130, 82, "GoM x T-BROTHERS EDITION   |   V1.2.0   |   FM-1_757120", C_ACC, 2)
+    draw_text(banner, 130, 82, "GoM x T-BROTHERS EDITION   |   V1.8.5   |   FM-1_757185", C_ACC, 2)
     draw_text(banner, 130, 106, "4-TRACK 64-STEP CHAOTIC GROOVEBOX FOR M-VAVE FM-1", C_AMB, 2)
 
     # 4 Hardware TFT screens framed below
-    labels = ["BOOT INTRO", "XY ATTRACTOR", "6x16 DRUM ROLL", "FULLSCREEN VIZ"]
+    labels = ["BOOT INTRO", "3-VOICE SHP XY", "6x16 DRUM ROLL", "FULLSCREEN VIZ"]
     for idx, (sc, lbl) in enumerate(zip(screens, labels)):
         sx = 48 + idx * 284
         sy = 148

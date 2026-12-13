@@ -26,6 +26,8 @@ export const TOPO_LOOP = 0;
 export const TOPO_PRE = 1;
 export const TOPO_BARE = 2;
 export const TOPO_FOLD = 3;
+export const TOPO_SHAPE = 4;          // visual engine: the voice traces a closed figure in L/R
+export const SHAPE_INC = 1 << 24;     // one revolution per 32-point scope ring (256 samples, 172.27 Hz)
 
 export const FX_LIVE_OFF = 0;
 export const FX_LIVE_STUT_4 = 1;
@@ -35,6 +37,24 @@ export const FX_LIVE_STUT_32 = 4;
 export const FX_LIVE_FREEZE = 5;
 export const FX_LIVE_REVERSE = 6;
 export const FX_LIVE_TAPE_STOP = 7;
+
+// Combinable live mask (same bits as skrewell_fx.h). One exclusive core runs at a time, chosen by
+// priority; the colour bits add on top of it, which is what allows "stutter 32 + 8-bit".
+export const LFX_STUT4 = 1 << 0, LFX_STUT8 = 1 << 1, LFX_STUT16 = 1 << 2, LFX_STUT32 = 1 << 3;
+export const LFX_FREEZE = 1 << 4, LFX_REVERSE = 1 << 5, LFX_TAPE = 1 << 6;
+export const LFX_CRUSH = 1 << 7, LFX_CHOP = 1 << 8, LFX_RING = 1 << 9, LFX_LPF = 1 << 10, LFX_HPF = 1 << 11;
+export const LFX_PUMP = 1 << 12;
+
+export function liveCore(mask) {
+  if (mask & LFX_TAPE) return FX_LIVE_TAPE_STOP;
+  if (mask & LFX_FREEZE) return FX_LIVE_FREEZE;
+  if (mask & LFX_REVERSE) return FX_LIVE_REVERSE;
+  if (mask & LFX_STUT32) return FX_LIVE_STUT_32;
+  if (mask & LFX_STUT16) return FX_LIVE_STUT_16;
+  if (mask & LFX_STUT8) return FX_LIVE_STUT_8;
+  if (mask & LFX_STUT4) return FX_LIVE_STUT_4;
+  return FX_LIVE_OFF;
+}
 
 export const PERF_LP_DIVE = 1 << 0;
 export const PERF_HP_DROP = 1 << 1;
@@ -347,6 +367,39 @@ export const SKR_PRESETS = [
     name: 'OMEGA', topo: TOPO_FOLD, pitchM: 410, cutM: 470, delM: 760, flow: 610,
     bars: [[160, 310, 540, 820], [340, 680, 1020, 60], [940, 900, 920, 880], [680, 1020, 60, 340], [210, 320, 430, 540], [590, 680, 640, 740], [640, 760, 840, 920], [970, 950, 980, 940]]
   },
+  // ---- the SHAPE family (same eight presets as skrewell_dsp.c): the voice draws a figure in L/R
+  {
+    name: 'CIRCLE', topo: TOPO_SHAPE, pitchM: 512, cutM: 512, delM: 512, flow: 512,
+    bars: [[512, 512, 512, 512], [0, 0, 0, 0], [900, 900, 900, 900], [0, 0, 0, 0], [64, 64, 64, 64], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]
+  },
+  {
+    name: 'HEXAGON', topo: TOPO_SHAPE, pitchM: 512, cutM: 512, delM: 512, flow: 512,
+    bars: [[512, 512, 512, 512], [0, 0, 0, 0], [880, 880, 880, 880], [0, 0, 0, 0], [750, 750, 750, 750], [0, 0, 0, 0], [320, 320, 320, 320], [0, 0, 0, 0]]
+  },
+  {
+    name: 'RHOMBUS', topo: TOPO_SHAPE, pitchM: 512, cutM: 512, delM: 512, flow: 512,
+    bars: [[512, 512, 512, 512], [0, 0, 0, 0], [880, 880, 880, 880], [0, 0, 0, 0], [880, 880, 880, 880], [0, 0, 0, 0], [110, 110, 110, 110], [0, 0, 0, 0]]
+  },
+  {
+    name: 'STAR', topo: TOPO_SHAPE, pitchM: 512, cutM: 512, delM: 512, flow: 512,
+    bars: [[512, 512, 512, 512], [0, 0, 0, 0], [860, 860, 860, 860], [0, 0, 0, 0], [1000, 1000, 1000, 1000], [0, 0, 0, 0], [210, 210, 210, 210], [0, 0, 0, 0]]
+  },
+  {
+    name: 'TRIANG', topo: TOPO_SHAPE, pitchM: 512, cutM: 512, delM: 512, flow: 512,
+    bars: [[512, 512, 512, 512], [0, 0, 0, 0], [880, 880, 880, 880], [0, 0, 0, 0], [650, 650, 650, 650], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]
+  },
+  {
+    name: 'LISSAJ', topo: TOPO_SHAPE, pitchM: 512, cutM: 512, delM: 512, flow: 512,
+    bars: [[512, 512, 512, 512], [0, 0, 0, 0], [900, 900, 900, 900], [0, 0, 0, 0], [64, 64, 64, 64], [1023, 1023, 1023, 1023], [0, 0, 0, 0], [0, 0, 0, 0]]
+  },
+  {
+    name: 'LISS32', topo: TOPO_SHAPE, pitchM: 512, cutM: 512, delM: 512, flow: 512,
+    bars: [[512, 512, 512, 512], [0, 0, 0, 0], [900, 900, 900, 900], [0, 0, 0, 0], [64, 64, 64, 64], [1023, 1023, 1023, 1023], [256, 256, 256, 256], [0, 0, 0, 0]]
+  },
+  {
+    name: 'GEOMET', topo: TOPO_SHAPE, pitchM: 512, cutM: 512, delM: 512, flow: 512,
+    bars: [[512, 512, 512, 512], [0, 0, 0, 0], [920, 820, 880, 840], [0, 0, 0, 0], [64, 750, 1000, 64], [0, 0, 0, 1023], [0, 320, 210, 512], [0, 0, 0, 0]]
+  },
 ];
 
 const REV_COMB_LEN = [887, 997, 1117, 1231, 911, 1021, 1141, 1259];
@@ -357,8 +410,25 @@ const REV_AP_OFS = [8564, 8805, 9152, 9415];
 function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
 function mulSr(a, b, shift) { return Math.floor((a * b) / (1 << shift)); }
 
-export function quantizeSt(st, scaleId) {
-  if (!scaleId || scaleId > 6) return st | 0;
+// Per-step trig condition (the P-lock PROB field doubles as the selector; same codes as skrewell_mod.c):
+// 0 = global probability, 1..9 = 10..90 %, 10 = always, 11..13 = 1:2/1:4/1:8, 14 = PRE, 15 = NEI, 16 = FILL.
+// The probability part is left to the caller (it owns the RNG); this only answers the condition part.
+export function condGate(code, prevHit, fillActive, cycle) {
+  if (code <= 10) return true;
+  if (code <= 13) { const n = 2 << (code - 11); return (cycle % n) === 0; }
+  if (code === 14) return !!prevHit;
+  if (code === 15) return !prevHit;
+  return !!fillActive;
+}
+
+// Pitch-bend multiplier (Q16) for a bend in 1/4096 semitone — the same polynomial as skrewell_synth.c
+// (2^x to the square term; error < 0.5 cent at full deflection over BEND_RANGE = 2 semitones).
+export function bendQ16For(bendQ12) {
+  const st = Math.max(-8192, Math.min(8192, bendQ12 | 0));
+  return 65536 + ((3785 * st) >> 12) + ((109 * ((st * st) >> 12)) >> 12);
+}
+
+export function quantizeSt(st, scaleId) {  if (!scaleId || scaleId > 6) return st | 0;
   const mask = SCALE_MASKS[scaleId];
   const oct = st >= 0 ? Math.floor(st / 12) : -Math.floor(((-st) + 11) / 12);
   const semi = st - oct * 12;
@@ -479,11 +549,13 @@ export class SkrewellEngine {
     this.scopeIdx = 0; this.voiceLvl = new Uint16Array(SKR_NV); this.ctrlRem = 0;
 
     this.fx = {
+      busEnvQ15: 0, busPeak: 0,
       drive: 0, fold: 0, crush: 0, shimmer: 0, modDrive: 0,
       tilt: 512, tiltRes: 280, modTilt: 0,
       chorusRate: 260, chorusDepth: 480, chorusMix: 0, chorusFbk: 0,
       gateMode: 0, autopan: 0,
       liveMode: FX_LIVE_OFF, livePrevMode: FX_LIVE_OFF, perfFlags: 0,
+      liveMask: 0, chopPh: 0, ringPh: 0, pumpPh: 0,
       delaySync: 0, delayTime: 360, delayFbk: 380, delayDamp: 450, delayMix: 0,
       revSize: 680, revDamp: 420, revMix: 0,
       masterGlue: 320, fxRng: 0x7713beef,
@@ -545,6 +617,7 @@ export class SkrewellEngine {
       bassWave: 0, bassCut: 360, bassRes: 640, bassAtk: 12, bassDec: 420, bassSus: 340, bassFEAmt: 760, bassSub: 220, bassLvl: 840, modBassCut: 0, toFx: 1, liveFxMask: 0,
       leadWave: 2, leadCut: 480, leadRes: 460, leadDet: 420, leadAtk: 12, leadRel: 390, leadFEAmt: 680, leadLvl: 780, modLeadCut: 0,
       bassPh: 0, bassPh2: 0, bassModPh: 0, bassPwmPh: 0, bassInc: synNoteInc(41), bassTgtInc: synNoteInc(41),
+      bendQ16: 65536,
       bassStage: 0, bassGate: 0, bassAccQ4: 16, bassEnvQ24: 0, bassFEnvQ24: 0,
       bassEnv: 0, bassFEnv: 0, bassIc1: 0, bassIc2: 0,
       lv: Array.from({ length: 3 }, (_, i) => ({ note: 65, stage: 0, gate: 0, panQ8: i === 0 ? 128 : (i === 1 ? 72 : 184), age: 0, ph0: 0, ph1: 0, ph2: 0, modPh: 0, inc0: synNoteInc(65), inc1: synNoteInc(65), inc2: synNoteInc(65), envQ24: 0, fenvQ24: 0 })),
@@ -555,6 +628,9 @@ export class SkrewellEngine {
     const steps = [];
     const drumSteps = new Uint8Array(SKR_SEQ_STEPS);
     const drumPlock = Array.from({ length: SKR_SEQ_STEPS }, () => ({ vel: 0, ratchet: 0, pitch: 0, prob: 0 }));
+  // per-lane drum P-locks (audit M-05): a polymetric lane keeps its own velocity/pitch/prob/ratchet
+  const drumPlockLane = Array.from({ length: 6 }, () =>
+    Array.from({ length: SKR_SEQ_STEPS }, () => ({ vel: 0, ratchet: 0, pitch: 0, prob: 0 })));
     const bassSteps = [];
     const leadSteps = [];
     for (let i = 0; i < SKR_SEQ_STEPS; i++) {
@@ -576,13 +652,20 @@ export class SkrewellEngine {
       seqPlaying: false, seqEnabled: true, bpm: 120, seqStep: 0, stepCount: 0,
       patLen: 16, swing: 0, stepProb: 100, bankFollow: false, chaosDrift: 0,
       drmLen: [16, 16, 16, 16, 16, 16], drmStep: [0, 0, 0, 0, 0, 0],
+      drmNudge: new Uint8Array(SKR_SEQ_STEPS),
+      drumPendLeft: 0, drumPendMask: 0,
+      drumPendVel: [0, 0, 0, 0, 0, 0], drumPendPitch: [0, 0, 0, 0, 0, 0], drumPendRatchet: [0, 0, 0, 0, 0, 0],
       trkLen: [16, 16, 16, 16], trkStep: [0, 0, 0, 0],
       eucl: defPulses.map((p) => ({ enabled: 0, pulses: p, steps: 16, rot: 0 })),
       randDensity: 50, randStyle: 0,
       trackMuteMask: 0, fillActive: false, liveRec: false,
+      lastHit: [0, 0, 0, 0],
+      motion: [new Uint16Array(SKR_SEQ_STEPS), new Uint16Array(SKR_SEQ_STEPS),
+               new Uint16Array(SKR_SEQ_STEPS), new Uint16Array(SKR_SEQ_STEPS)],
+      motionOn: 0, motionRec: 0,
       stepAcc: 0, arpAcc: 0, driftAcc: 0, fillAcc: 0,
       retrigAcc: 0, retrigDiv: 1000, retrigRem: 0, retrigMask: 0, retrigVel: 0, retrigPitch: 0,
-      steps, drumSteps, drumPlock, bassSteps, leadSteps,
+      steps, drumSteps, drumPlock, drumPlockLane, bassSteps, leadSteps,
       heldMask: 0, prevHeldMask: 0, flowSurge: false, manualLiveFx: FX_LIVE_OFF,
       arpTarget: 0, skrwGateRem: 0, bassGateRem: 0, leadGateRem: 0,
     };
@@ -709,8 +792,9 @@ export class SkrewellEngine {
     else if (slot === 7) m.trkLen[2] = n;
     else m.trkLen[3] = n;
     for (let i = 0; i < SKR_SEQ_STEPS; i++) {
+      if (i >= n || k === 0) continue;   // beyond the length: the other banks keep what they had
       let hit = 0;
-      if (i < n && k > 0) {
+      {
         const pos = (i + n - r) % n;
         if (((pos * k) % n) < k) hit = 1;
       }
@@ -762,12 +846,15 @@ export class SkrewellEngine {
         hit = ((r % 100) < p) ? 1 : 0;
         if (hit && lane === 0 && s === 0) m.drumSteps[i] |= DRM_BIT_ACC;
       }
-      if (hit) {
-        m.drumSteps[i] |= bit;
-        if (((r >>> 8) & 7) === 0) m.drumSteps[i] |= DRM_BIT_ACC;
-      } else {
-        m.drumSteps[i] &= ~bit;
+      if (i < len) {
+        if (hit) {
+          m.drumSteps[i] |= bit;
+          if (((r >>> 8) & 7) === 0) m.drumSteps[i] |= DRM_BIT_ACC;
+        } else {
+          m.drumSteps[i] &= ~bit;
+        }
       }
+      // beyond the lane length: the other banks stay as they are
     }
     if (lane === 0 && d >= 35 && !(m.drumSteps[0] & DRM_BIT_BD)) {
       m.drumSteps[0] |= (DRM_BIT_BD | DRM_BIT_ACC);
@@ -967,7 +1054,8 @@ export class SkrewellEngine {
           m.steps[idx].accent = ((r >>> 8) & 3) === 0 ? 1 : 0;
           m.steps[idx].flowLock = ((r >>> 12) & 7) === 0 ? ((r >>> 16) & 1023) : -1;
           m.steps[idx].stutterLock = ((r >>> 26) & 15) === 0 ? (1 + (r & 3)) : 0;
-        } else m.steps[i].active = 0;
+        }
+        // beyond the track length: the other banks stay as they are
       }
     }
     if (trackId === 1 || trackId >= 4) {
@@ -986,7 +1074,8 @@ export class SkrewellEngine {
           if (hit && (((r >>> 16) & 7) === 0 || i === 0)) fl |= STEP_BASS_ACC;
           m.bassSteps[i].flags = fl;
           m.bassSteps[i].note = quantizeSt(darkPool[(r >>> 4) & 7] + (((r >>> 8) & 3) === 0 ? 12 : 0), sc);
-        } else m.bassSteps[i].flags = 0;
+        }
+        // beyond the track length: leave the other banks untouched
       }
     }
     if (trackId === 3 || trackId >= 4) {
@@ -1000,7 +1089,8 @@ export class SkrewellEngine {
           const act = ((r % 100) < leadP) || ((i & 15) === 0);
           m.leadSteps[i].flags = act ? (STEP_LEAD_ACT | (((r >>> 2) & 1) ? STEP_LEAD_CHORD : 0)) : 0;
           m.leadSteps[i].note = quantizeSt(leadPool[(r >>> 6) & 7], sc);
-        } else m.leadSteps[i].flags = 0;
+        }
+        // beyond the track length: leave the other banks untouched
       }
     }
   }
@@ -1123,6 +1213,17 @@ export class SkrewellEngine {
 
   triggerDrum(mask, accent = 0) {
     this.triggerDrumPlock(mask, accent ? 2 : 0, 0);
+  }
+
+  // Capture the four macros at the current step (the firmware does this every main-loop pass while REC
+  // is armed); arming playback at the same time means you hear the gesture you are recording.
+  recordMotion() {
+    const m = this.mod, ms = (m.seqStep | 0) & 63;
+    m.motion[0][ms] = this.patch.pitchM;
+    m.motion[1][ms] = this.patch.cutM;
+    m.motion[2][ms] = this.patch.delM;
+    m.motion[3][ms] = this.patch.flow;
+    m.motionOn = 0x0F;
   }
 
   trigBass(midiNote, accent, slide) {
@@ -1450,12 +1551,29 @@ export class SkrewellEngine {
     }
 
     if (m.seqPlaying) {
+      // a microtimed drum hit scheduled by the previous step fires as soon as its block arrives
+      if (m.drumPendLeft > 0) {
+        if (m.drumPendLeft <= nFrames) {
+          m.drumPendLeft = 0;
+          for (let v = 0; v < 6; v++) if ((m.drumPendMask >> v) & 1)
+            this.triggerDrumPlock(1 << v, m.drumPendVel[v], m.drumPendPitch[v]);
+        } else {
+          m.drumPendLeft -= nFrames;
+        }
+      }
       m.stepAcc += nFrames;
       if (m.stepAcc >= step16Smp) {
-        m.stepAcc -= step16Smp;
-        if (m.stepAcc >= step16Smp) m.stepAcc = 0;
+        m.stepAcc -= step16Smp;        if (m.stepAcc >= step16Smp) m.stepAcc = 0;
         m.stepCount = (m.stepCount + 1) >>> 0;
         m.seqStep = m.stepCount % safeLen;
+        // macro motion playback: the recorded gesture drives the macros while the pattern runs
+        if (m.motionOn) {
+          const ms = m.seqStep & 63;
+          if (m.motionOn & 1) this.patch.pitchM = m.motion[0][ms];
+          if (m.motionOn & 2) this.patch.cutM   = m.motion[1][ms];
+          if (m.motionOn & 4) this.patch.delM   = m.motion[2][ms];
+          if (m.motionOn & 8) this.patch.flow   = m.motion[3][ms];
+        }
         for (let i = 0; i < 4; i++) m.trkStep[i] = m.stepCount % clamp(m.trkLen[i] || safeLen, 1, SKR_SEQ_STEPS);
         for (let i = 0; i < 6; i++) m.drmStep[i] = m.stepCount % clamp(m.drmLen[i] || 16, 1, SKR_SEQ_STEPS);
         const pass = m.stepProb >= 100 || ((this.xorshift32() % 100) < m.stepProb);
@@ -1464,8 +1582,12 @@ export class SkrewellEngine {
           const bLen = clamp(m.trkLen[2] || safeLen, 1, SKR_SEQ_STEPS);
           const ss = m.steps[skIdx], bs = m.bassSteps[bIdx], ls = m.leadSteps[lIdx], dp = m.drumPlock[dIdx];
           if (m.seqEnabled && !(m.trackMuteMask & 1) && ss.active) {
-            const spOk = !ss.prob || ss.prob >= 10 || ((this.xorshift32() % 100) < ss.prob * 10);
+            const prevSk = m.lastHit[0]; m.lastHit[0] = 0;
+            const spOk = ss.prob < 10
+              ? (!ss.prob || ((this.xorshift32() % 100) < ss.prob * 10))
+              : (ss.prob === 10 ? true : condGate(ss.prob, prevSk, m.fillActive, Math.floor(m.stepCount / safeLen)));
             if (spOk) {
+              m.lastHit[0] = 1;
               m.skrwGateRem = ss.gate === 1 ? (step16Smp >> 2) : ss.gate === 2 ? (step16Smp >> 1)
                             : ss.gate === 3 ? step16Smp : ss.gate === 4 ? (step16Smp << 1)
                             : ss.gate >= 5 ? (step16Smp << 2) : ((step16Smp * 3) >> 2);
@@ -1473,29 +1595,57 @@ export class SkrewellEngine {
             }
           }
           let dmOut = 0, dacc = (this.drums.liveFxMask & DRM_FX_SLAM) ? 1 : 0;
+          const prevDr = m.lastHit[1]; m.lastHit[1] = 0;
+          const laneVel = [0, 0, 0, 0, 0, 0], lanePitch = [0, 0, 0, 0, 0, 0], laneRat = [0, 0, 0, 0, 0, 0];
           for (let i = 0; i < 6; i++) {
             const dstep = m.drmStep[i] & 63, ds = m.drumSteps[dstep];
+            // TODO(parity): the firmware reads drumPlockLane[i][dstep] (audit M-05). The demo still uses the
+            // shared track-step plock; the per-lane table is already in the state so the port is mechanical.
+            const lp = m.drumPlock[dstep];
             if ((ds >> i) & 1) {
-              const pr = m.drumPlock[dstep].prob;
-              if (!pr || pr >= 10 || ((this.xorshift32() % 100) < pr * 10)) {
+              const pr = lp.prob;
+              const prOk = pr < 10
+                ? (!pr || ((this.xorshift32() % 100) < pr * 10))
+                : (pr === 10 ? true : condGate(pr, prevDr, m.fillActive, Math.floor(m.stepCount / safeLen)));
+              if (prOk) {
                 dmOut |= (1 << i);
-                if (ds & DRM_BIT_ACC) dacc = 1;
+                laneVel[i] = lp.vel ? lp.vel : ((dacc || (ds & DRM_BIT_ACC)) ? 2 : 0);
+                lanePitch[i] = lp.pitch;
+                laneRat[i] = lp.ratchet;
               }
             }
           }
+          if (dmOut) m.lastHit[1] = 1;
           if (!(m.trackMuteMask & 2) && dmOut) {
-            const vel = dp.vel ? dp.vel : (dacc ? 2 : 0);
-            this.triggerDrumPlock(dmOut, vel, dp.pitch);
-            if (dp.ratchet > 0) {
-              const rc = Math.min(3, dp.ratchet | 0);
-              m.retrigRem = rc; m.retrigMask = dmOut; m.retrigVel = vel; m.retrigPitch = dp.pitch;
-              m.retrigDiv = Math.max(180, Math.floor(step16Smp / (rc + 1)));
-              m.retrigAcc = 0;
+            // microtiming: a per-step delay (1/24 of a step) lands on a later block, never early
+            const dly = Math.floor((m.drmNudge[dIdx] * step16Smp) / 24);
+            if (dly > 0 && dly < step16Smp) {
+              m.drumPendLeft = dly;
+              m.drumPendMask = dmOut;
+              m.drumPendVel = laneVel.slice();
+              m.drumPendPitch = lanePitch.slice();
+              m.drumPendRatchet = laneRat.slice();
+            } else {
+              let rat = 0, ratMask = 0, ratVel = 0, ratPitch = 0;
+              for (let i = 0; i < 6; i++) if ((dmOut >> i) & 1) {
+                this.triggerDrumPlock(1 << i, laneVel[i], lanePitch[i]);
+                if (laneRat[i] > rat) { rat = laneRat[i]; ratMask = 1 << i; ratVel = laneVel[i]; ratPitch = lanePitch[i]; }
+              }
+              if (rat > 0) {
+                const rc = Math.min(3, rat | 0);
+                m.retrigRem = rc; m.retrigMask = ratMask; m.retrigVel = ratVel; m.retrigPitch = ratPitch;
+                m.retrigDiv = Math.max(180, Math.floor(step16Smp / (rc + 1)));
+                m.retrigAcc = 0;
+              }
             }
           }
           if (!(m.trackMuteMask & 4) && (bs.flags & STEP_BASS_ACT)) {
-            const bpOk = !bs.prob || bs.prob >= 10 || ((this.xorshift32() % 100) < bs.prob * 10);
+            const prevBs = m.lastHit[2]; m.lastHit[2] = 0;
+            const bpOk = bs.prob < 10
+              ? (!bs.prob || ((this.xorshift32() % 100) < bs.prob * 10))
+              : (bs.prob === 10 ? true : condGate(bs.prob, prevBs, m.fillActive, Math.floor(m.stepCount / safeLen)));
             if (bpOk) {
+              m.lastHit[2] = 1;
               const nxt = (bIdx + 1) % bLen;
               const leg = (m.bassSteps[nxt].flags & (STEP_BASS_ACT | STEP_BASS_SLIDE)) === (STEP_BASS_ACT | STEP_BASS_SLIDE);
               const bnote = clamp(41 + this.patch.transposeSt + quantizeSt(bs.note, m.scaleId), 24, 84);
@@ -1506,8 +1656,12 @@ export class SkrewellEngine {
             }
           }
           if (!(m.trackMuteMask & 8) && (ls.flags & STEP_LEAD_ACT)) {
-            const lpOk = !ls.prob || ls.prob >= 10 || ((this.xorshift32() % 100) < ls.prob * 10);
+            const prevLd = m.lastHit[3]; m.lastHit[3] = 0;
+            const lpOk = ls.prob < 10
+              ? (!ls.prob || ((this.xorshift32() % 100) < ls.prob * 10))
+              : (ls.prob === 10 ? true : condGate(ls.prob, prevLd, m.fillActive, Math.floor(m.stepCount / safeLen)));
             if (lpOk) {
+              m.lastHit[3] = 1;
               const lnote = clamp(65 + this.patch.transposeSt + quantizeSt(ls.note, m.scaleId), 36, 100);
               this.trigLead(lnote, (ls.flags & STEP_LEAD_CHORD) ? 1 : 0, m.scaleId);
               m.leadGateRem = ls.gate === 1 ? (step16Smp >> 2) : ls.gate === 2 ? (step16Smp >> 1)
@@ -1918,7 +2072,8 @@ export class SkrewellEngine {
             const diff = (s.bassTgtInc | 0) - (s.bassInc | 0), step = diff >> 8;
             s.bassInc = step === 0 ? s.bassTgtInc : (((s.bassInc | 0) + step) >>> 0);
           }
-          const bInc = octUp ? ((s.bassInc << 1) >>> 0) : s.bassInc;
+          let bInc = octUp ? ((s.bassInc << 1) >>> 0) : s.bassInc;
+      bInc = Math.floor((bInc * (s.bendQ16 || 65536)) / 65536) >>> 0;
           s.bassPh = (s.bassPh + bInc) >>> 0;
           s.bassPh2 = (s.bassPh2 + (bInc >>> 1)) >>> 0;
           s.bassPwmPh = (s.bassPwmPh + 110000) >>> 0;
@@ -1972,9 +2127,15 @@ export class SkrewellEngine {
           else { v.envQ24 = synDecayToward(v.envQ24, 0, lRelR); if (v.envQ24 === 0) { v.stage = 0; continue; } }
           v.fenvQ24 = synDecayToward(v.fenvQ24, 0, lFR);
 
-          const i0 = octUp ? ((v.inc0 << 1) >>> 0) : v.inc0;
-          const i1 = octUp ? ((v.inc1 << 1) >>> 0) : v.inc1;
-          const i2 = octUp ? (((v.inc2 || v.inc0) << 1) >>> 0) : (v.inc2 || v.inc0);
+          const bendMul = s.bendQ16 || 65536;
+          let i0 = octUp ? ((v.inc0 << 1) >>> 0) : v.inc0;
+          let i1 = octUp ? ((v.inc1 << 1) >>> 0) : v.inc1;
+          let i2 = octUp ? (((v.inc2 || v.inc0) << 1) >>> 0) : (v.inc2 || v.inc0);
+          if (bendMul !== 65536) {
+            i0 = Math.floor((i0 * bendMul) / 65536) >>> 0;
+            i1 = Math.floor((i1 * bendMul) / 65536) >>> 0;
+            i2 = Math.floor((i2 * bendMul) / 65536) >>> 0;
+          }
           v.ph0 = (v.ph0 + i0) >>> 0; v.ph1 = (v.ph1 + i1) >>> 0; v.ph2 = (v.ph2 + i2) >>> 0;
           let voL = 0, voR = 0;
           if (s.leadWave === 0) {
@@ -2041,13 +2202,38 @@ export class SkrewellEngine {
     s.leadEnv = maxE >>> 9; s.leadFEnv = maxFe >>> 9;
   }
 
+  // Same as skr_fx_bus_limit: the four tracks can sum far over full scale, and the delay/reverb would
+  // record that clipped signal. Only trims while the bus is hot; busPeak keeps the pre-limiter peak for tests.
+  busLimit(outLR, nFrames) {
+    const fx = this.fx;
+    let env = fx.busEnvQ15 | 0, peak = 0;
+    for (let i = 0; i < nFrames; i++) {
+      let l = outLR[2 * i], r = outLR[2 * i + 1];
+      const al = l < 0 ? -l : l, ar = r < 0 ? -r : r;
+      const pk = al > ar ? al : ar;
+      if (pk > peak) peak = pk;
+      if (pk > env) env += (pk - env) >> 1; else env -= (env - pk) >> 7;
+      if (env > 32767) {
+        const g = Math.floor((32767 * 32768) / env);
+        l = (l * g) >> 15; r = (r * g) >> 15;
+      }
+      outLR[2 * i] = clamp(l, -32767, 32767);
+      outLR[2 * i + 1] = clamp(r, -32767, 32767);
+    }
+    fx.busEnvQ15 = env; fx.busPeak = peak;
+  }
+
   fxProcess(outLR, nFrames) {
     const fx = this.fx, bpm = clamp(this.mod.bpm | 0, 40, 240);
     const effDrive = clamp(fx.drive + fx.modDrive, 0, 1023);
-    const effCrush = (fx.perfFlags & PERF_CRUSH_BLAST) ? 760 : fx.crush;
+    let effCrush = (fx.perfFlags & PERF_CRUSH_BLAST) ? 760 : fx.crush;
     let effTilt = clamp(fx.tilt + fx.modTilt, 0, 1023), effTres = fx.tiltRes;
     if (fx.perfFlags & PERF_LP_DIVE) { effTilt = 110; effTres = 760; }
     else if (fx.perfFlags & PERF_HP_DROP) { effTilt = 910; effTres = 760; }
+    // combinable live mask: the exclusive core comes from the mask; the colours reuse crush and tilt
+    if (fx.liveMask) fx.liveMode = liveCore(fx.liveMask);
+    if (fx.liveMask & LFX_LPF) { effTilt = 150; effTres = 760; }
+    if (fx.liveMask & LFX_HPF) { effTilt = 880; effTres = 760; }
 
     const tiltActive = (effTilt < 490 || effTilt > 534), tiltIsHp = effTilt > 534;
     let a1T = 0, a2T = 0, a3T = 0, kT = 16384;
@@ -2066,6 +2252,9 @@ export class SkrewellEngine {
       if (fx.liveMode === FX_LIVE_STUT_32) slice = beatSmp >> 3;
       if (fx.liveMode === FX_LIVE_FREEZE) slice = 6000;
       if (fx.liveMode === FX_LIVE_REVERSE) slice = 16000;
+      // The ring is 371 ms: halve the slice until it fits (1/4 -> 1/8 -> 1/16) instead of clamping
+      // to a length that is not on the grid. Same rule as skrewell_fx.c.
+      while (slice > SKR_FX_STUT_LEN - 8) slice >>= 1;
       slice = clamp(slice, 400, SKR_FX_STUT_LEN - 8);
       if (fx.livePrevMode === FX_LIVE_OFF && fx.liveMode !== FX_LIVE_OFF) {
         fx.stutFreezeAnchor = fx.stutW; fx.stutPlayPos = 0;
@@ -2090,6 +2279,8 @@ export class SkrewellEngine {
     else if (fx.delaySync === 2) delSmpL = beatSmp >> 1;
     else if (fx.delaySync === 3) delSmpL = (beatSmp * 3) >> 2;
     else if (fx.delaySync >= 4) delSmpL = beatSmp;
+    // Same rule as the firmware: the longest on-grid subdivision that fits in the 371 ms line.
+    while (delSmpL > SKR_FX_DEL_LEN - 8) delSmpL >>= 1;
     delSmpL = clamp(delSmpL, 256, SKR_FX_DEL_LEN - 8);
     const delSmpR = (delSmpL * 3) >> 2;
     const delTgtLQ8 = delSmpL << 8, delTgtRQ8 = delSmpR << 8;
@@ -2201,6 +2392,29 @@ export class SkrewellEngine {
         fx.stutPlayPos = (fx.stutPlayPos + 1 >= sl) ? 0 : fx.stutPlayPos + 1;
       }
 
+      // colour stage, AFTER the core: the crush belongs on the output, not on the input (the stutter ring
+      // is not written while a core replays, so a pre-crush would be lost)
+      if (fx.liveMask & (LFX_CRUSH | LFX_CHOP | LFX_RING | LFX_PUMP)) {
+        if (fx.liveMask & LFX_CRUSH) { l &= ~0x7FF; r &= ~0x7FF; }
+        if (fx.liveMask & LFX_CHOP) {
+          fx.chopPh = (fx.chopPh + 389566) >>> 0;          // ~2 Hz square gate
+          if (fx.chopPh & 0x80000000) { l = 0; r = 0; }
+        }
+        if (fx.liveMask & LFX_RING) {
+          const t = fx.ringPh >>> 16;
+          const s = (t < 32768) ? (t * 2 - 32768) : (98304 - t * 2);
+          fx.ringPh = (fx.ringPh + 21434000) >>> 0;        // 220 Hz triangle
+          l = (l * s) >> 15; r = (r * s) >> 15;
+        }
+        if (fx.liveMask & LFX_PUMP) {
+          const t = fx.pumpPh >>> 16;
+          const s = (t < 32768) ? (t * 2 - 32768) : (98304 - t * 2);
+          const g = 26214 + ((s * 6553) >> 15);            // 0.8 .. 1.0, ~8 Hz
+          fx.pumpPh = (fx.pumpPh + 779000) >>> 0;
+          l = (l * g) >> 15; r = (r * g) >> 15;
+        }
+      }
+
       if (effDelMix > 0) {
         const dw = (fx.delW + 1) & SKR_FX_DEL_MASK;
         fx.delCurLQ8 = (fx.delCurLQ8 + ((delTgtLQ8 - fx.delCurLQ8) >> 10)) >>> 0;
@@ -2241,9 +2455,64 @@ export class SkrewellEngine {
     }
   }
 
+  // The SHAPE engine (same figures as skr_render_shape in skrewell_dsp.c): the voice traces a closed
+  // figure in the L/R plane and the XY visualizer draws it. The macros go through shapeBar() exactly as
+  // the chaotic path does, so PTCH moves the phasor, CUT opens the figure and DEL counts its lobes.
+  renderShape(outLR, nFrames) {
+    const flow = clamp(this.patch.flow + this.modFlow, 0, 1023);
+    const mPitch = clamp(this.patch.macroPitch + this.modPitch, 0, 1023);
+    const mCut = clamp(this.patch.macroCutoff + this.modCutoff, 0, 1023);
+    const mDel = clamp(this.patch.macroDelay + this.modDelay, 0, 1023);
+    const g = (this.patch.masterQ15 * this.modAmpQ15) / 32768 / 32768;
+    const B = this.patch.bars;
+    for (let n = 0; n < nFrames; n++) {
+      let sumL = 0, sumR = 0;
+      for (let c = 0; c < SKR_NV; c++) {
+        const pb = shapeBar(B[0][c], mPitch);
+        const cb = shapeBar(B[4][c], mCut);
+        const tb = shapeBar(B[6][c], mDel);
+        const size = (8192 + B[2][c] * 24) / 32768;
+        const lis = B[5][c] >= 512;
+        const inc = (((1 << 24) + (pb << 14) + (flow << 13) + (c << 20)) >>> 0);
+        this.phase[c * 2] = (this.phase[c * 2] + inc) >>> 0;
+        const th = (((this.phase[c * 2] + (c << 28)) >>> 0) / 4294967296) * Math.PI * 2;
+        let l, r;
+        if (!lis) {
+          const k = 3 + ((tb * 10) >> 10);                 // 3..12 lobes
+          const depth = (cb * 26) / 32767;                 // 0..~0.8
+          let ct = Math.cos(th), st = Math.sin(th);
+          if (depth > 0) {
+            const rad = 1 + depth * Math.sin(k * th);
+            ct *= rad; st *= rad;
+          }
+          l = ct; r = st;
+        } else {
+          const a = 1 + (tb >> 7), b = 2 + (cb >> 7);
+          l = Math.sin(a * th); r = Math.sin(b * th);
+        }
+        this.y[c * 2] = clamp(Math.round(l * size * 32767), -32767, 32767);
+        this.y[c * 2 + 1] = clamp(Math.round(r * size * 32767), -32767, 32767);
+        sumL += this.y[c * 2]; sumR += this.y[c * 2 + 1];
+      }
+      if ((n & 7) === 0) {
+        const sidx = this.scopeIdx & (SKR_SCOPE_PTS - 1);
+        for (let c = 0; c < SKR_NV; c++) {
+          this.scopeLpX[c] += (this.y[c * 2] - this.scopeLpX[c]) >> 1;
+          this.scopeLpY[c] += (this.y[c * 2 + 1] - this.scopeLpY[c]) >> 1;
+          this.scopeRingX[sidx][c] = clamp(this.scopeLpX[c], -24576, 24576);
+          this.scopeRingY[sidx][c] = clamp(this.scopeLpY[c], -24576, 24576);
+        }
+        this.scopeIdx = (sidx + 1) & (SKR_SCOPE_PTS - 1);
+      }
+      outLR[2 * n] += Math.round((sumL / 4) * g);
+      outLR[2 * n + 1] += Math.round((sumR / 4) * g);
+    }
+  }
+
   renderInt32(outLR, nFrames) {
     this.modTick(nFrames);
     const vca = mulSr(this.patch.masterQ15, this.modAmpQ15, 15), topo = this.patch.topology;
+    if (topo === TOPO_SHAPE) { this.renderShape(outLR, nFrames); return; }
 
     for (let n = 0; n < nFrames; n++) {
       let sumL = 0, sumR = 0;
@@ -2356,6 +2625,7 @@ export class SkrewellEngine {
 
     const savedPerf = this.fx.perfFlags;
     if (this.synth.liveFxMask & SYN_FX_ECHO) this.fx.perfFlags |= PERF_ECHO_THROW;
+    this.busLimit(outLR, nFrames);
     this.fxProcess(outLR, nFrames);
     this.fx.perfFlags = savedPerf;
 

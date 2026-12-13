@@ -270,6 +270,7 @@ void skr_drums_reset(skr_drums_t *d)
         d->step_pitch[i] = 0;
     }
     d->ch_env_q24 = d->oh_env_q24 = 0u;
+    d->oh_choke = 0u;
     d->hat_svf_ic1 = d->hat_svf_ic2 = 0;
     d->cp_tick = d->cp_ph = d->cp_env_q24 = d->cp_slap_q24 = 0u;
     d->cp_svf_ic1 = d->cp_svf_ic2 = 0;
@@ -283,17 +284,35 @@ void skr_drums_reset(skr_drums_t *d)
     d->ratchet_acc = 0u;
 }
 
+/* Put the engine at rest without touching a single user parameter (kit, tune, levels, mutes, drive).
+ * Used when the DRUM track is muted or the kit level is zero: if the render is skipped, the Q24 envelopes
+ * would stay frozen, the cached telemetry (bd_env) with them, and the kick sidechain would stay latched on
+ * the other three tracks; unmuting would then resume a stale hit. Clearing them here keeps the mix honest. */
+void skr_drums_silence(skr_drums_t *d)
+{
+    if (!d) return;
+    d->bd_env_q24 = d->bd_click_q24 = d->bd_sweep_q24 = d->bd_sub_sw_q24 = 0u;
+    d->sd_env_q24 = d->sd_n_env_q24 = d->sd_crack_q24 = d->sd_sweep_q24 = 0u;
+    d->ch_env_q24 = d->oh_env_q24 = 0u;
+    d->oh_choke = 0u;
+    d->cp_env_q24 = d->cp_slap_q24 = 0u;
+    d->pc_env_q24 = d->pc_sweep_q24 = 0u;
+    d->bd_env = d->sd_env = d->sd_n_env = d->ch_env = d->oh_env = d->cp_env = d->pc_env = 0;
+}
+
 void skr_drums_load_kit(skr_drums_t *d, uint8_t kit_id)
 {
-    uint32_t i;
     if (!d) return;
     d->kit_id = (uint8_t)(kit_id % DRM_NUM_KITS);
-    for (i = 0u; i < DRM_NUM_VOICES; i++) {
-        d->v_tune[i]  = 512u;
-        d->v_decay[i] = 512u;
-        d->v_tone[i]  = 512u;
-    }
+    /* Do NOT reset v_tune/v_decay/v_tone here: they are the user's per-voice edits (ARP 3/5) and the kit
+     * encoder used to wipe them on every turn, which is why TUNE/TONE seemed not to work. */
     d->drive = DRM_KITS[d->kit_id].def_drive;
+}
+
+uint16_t skr_drums_kit_hz(uint8_t kit_id)
+{
+    uint32_t inc = DRM_KITS[kit_id % DRM_NUM_KITS].bd_base_inc;
+    return (uint16_t)(((uint64_t)inc * 44100u) >> 32);
 }
 
 void skr_drums_init(skr_drums_t *d, uint32_t seed)
@@ -305,6 +324,11 @@ void skr_drums_init(skr_drums_t *d, uint32_t seed)
     d->to_fx = 1u;
     for (i = 0u; i < DRM_NUM_VOICES; i++) {
         d->v_lvl[i] = DEF_LVL[i];
+        /* 512 = nominal. Leaving these at 0 (the memset) made every voice start 12 st down, with a 3x
+         * shorter decay and TONE at zero, which is why kicks went subsonic and TONE seemed dead. */
+        d->v_tune[i]  = 512u;
+        d->v_decay[i] = 512u;
+        d->v_tone[i]  = 512u;
     }
     d->tune = 512u;
     d->sidechain = 0u;
@@ -349,13 +373,13 @@ void skr_drums_trigger_plock(skr_drums_t *d, uint8_t mask, uint8_t vel_level, in
     if (active & DRM_BIT_CH) {
         d->step_pitch[2] = po;
         d->ch_env_q24 = amp_q24;
-        d->oh_env_q24 = 0u; /* Closed hat chokes Open hat cleanly */
+        d->oh_choke = 1u;   /* choke the open hat with a ~4 ms fade (zeroing it was a click) */
         d->ch_env = (int32_t)(amp_q24 >> 9);
-        d->oh_env = 0;
     }
     if ((active & DRM_BIT_OH) && !(active & DRM_BIT_CH)) {
         d->step_pitch[3] = po;
         d->oh_env_q24 = amp_q24;
+        d->oh_choke = 0u;
         d->oh_env = (int32_t)(amp_q24 >> 9);
     }
     if (active & DRM_BIT_CP) {
@@ -423,7 +447,8 @@ void skr_drums_render(skr_drums_t *d, int32_t *out_lr, uint32_t n_frames)
     int32_t snap_gain_q10;
     uint8_t hat_lane;
 
-    if (!d || d->master_lvl == 0u) return;
+    if (!d) return;
+    if (d->master_lvl == 0u) { skr_drums_silence(d); return; }   /* level zero: rest, never freeze */
     if ((d->bd_env_q24 | d->sd_env_q24 | d->sd_n_env_q24 | d->ch_env_q24 |
          d->oh_env_q24 | d->cp_env_q24 | d->pc_env_q24) == 0u) {
         d->bd_env = d->sd_env = d->sd_n_env = d->ch_env = d->oh_env = d->cp_env = d->pc_env = 0;
@@ -440,7 +465,7 @@ void skr_drums_render(skr_drums_t *d, int32_t *out_lr, uint32_t n_frames)
     pc_g = (int32_t)(d->v_lvl[5] << 5);
 
     /* Global tune + per-voice pitch + per-step P-Lock semitone offset */
-    tune_q15 = 23170u + (((uint32_t)d->tune * 23170u) >> 10);
+    tune_q15 = (uint32_t)drm_pitch_mul_q15(d->tune, 0);   /* 512 = 1.0000x exactly, +/-12 st around it */
     bd_t_q15 = (uint32_t)(((uint64_t)tune_q15 * drm_pitch_mul_q15(d->v_tune[0], d->step_pitch[0])) >> 15);
     sd_t_q15 = (uint32_t)(((uint64_t)tune_q15 * drm_pitch_mul_q15(d->v_tune[1], d->step_pitch[1])) >> 15);
     cp_t_q15 = (uint32_t)(((uint64_t)tune_q15 * drm_pitch_mul_q15(d->v_tune[4], d->step_pitch[4])) >> 15);
@@ -472,7 +497,9 @@ void skr_drums_render(skr_drums_t *d, int32_t *out_lr, uint32_t n_frames)
     /* Per-voice CH / OH metallic hat network with genuine kit-specific pitch & SVF filter */
     ch_r = drm_decay_rate(k->ch_rate, d->v_decay[2]);
     oh_r = drm_decay_rate(k->oh_rate, d->v_decay[3]);
-    hat_lane = (d->ch_env_q24 > 0u) ? 2u : 3u;
+    /* Pick the lane with the louder envelope instead of "CH if it is ringing at all": with the old rule the
+     * open hat inherited the closed hat's pitch and filter while the CH tail was still alive (audit D-5). */
+    hat_lane = (d->ch_env_q24 >= d->oh_env_q24) ? 2u : 3u;
     {
         uint32_t hg = ((uint32_t)k->hat_hp_g * (192u + ((uint32_t)d->v_tone[hat_lane] >> 1))) >> 9;
         uint32_t h_scale_q15 = (uint32_t)(((uint64_t)drm_pitch_mul_q15(d->v_tune[hat_lane], d->step_pitch[hat_lane]) *
@@ -605,6 +632,10 @@ void skr_drums_render(skr_drums_t *d, int32_t *out_lr, uint32_t n_frames)
         }
 
         /* ---- 3 & 4. 4-Mode Hi-Hat Synthesis (TR Metallic HP / Dark BP / Ring Clang / Shaker) ---- */
+        if (d->oh_choke && d->oh_env_q24 > 0u) {
+            d->oh_env_q24 -= (d->oh_env_q24 >> 3) + 1u;    /* ~0.2 ms tau: a choke, not a step */
+            if (d->oh_env_q24 < 1024u) { d->oh_env_q24 = 0u; d->oh_choke = 0u; }
+        }
         if (d->ch_env_q24 > 0u || d->oh_env_q24 > 0u) {
             uint32_t env_q24 = d->ch_env_q24 > d->oh_env_q24 ? d->ch_env_q24 : d->oh_env_q24;
             int32_t h_g = (d->ch_env_q24 > 0u) ? ch_g : oh_g;
@@ -732,6 +763,10 @@ void skr_drums_render(skr_drums_t *d, int32_t *out_lr, uint32_t n_frames)
                 drm_svf_step((s1 + s2) >> 1, &cp_svf, &d->pc_svf_ic1, &d->pc_svf_ic2, &lp, &bp, &hp);
                 sig = drm_clamp(lp + (bp >> 1), -32767, 32767);
             }
+            /* TONE must be audible in EVERY perc mode (audit D-4): modes 1 (cowbell), 4 (woodblock) and
+             * 5 (ping) never read v_tone, so a uniform tone gain is applied here. 512 = 1.0000x. */
+            sig = (sig * (512 + (int32_t)d->v_tone[5])) >> 10;
+            if (sig > 32767) sig = 32767; else if (sig < -32767) sig = -32767;
             pc = (((sig * (int32_t)(d->pc_env_q24 >> 9)) >> 15) * pc_g) >> 15;
             acc_l += pc;
             acc_r += (pc * 26500) >> 15;

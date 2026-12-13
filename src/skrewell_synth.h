@@ -55,6 +55,7 @@ typedef struct {
     uint8_t  pan_q8;     /* 64..192 (128 = center) */
     uint32_t age;
     uint32_t ph0, ph1, ph2, mod_ph;
+    uint32_t base0, base1, base2;   /* unbent increments: the pitch bend is applied per block */
     uint32_t inc0, inc1, inc2;
     uint32_t env_q24, fenv_q24;
 } syn_lead_voice_t;
@@ -85,6 +86,7 @@ typedef struct {
     uint16_t lead_rel;       /* 0..1023 (decay/release time) */
     uint16_t lead_fenv_amt;  /* 0..1023 filter envelope depth */
     uint16_t lead_lvl;       /* 0..1023 (default 780) */
+    uint8_t  chord_type;     /* 0 TRIAD (diatonic) 1 MIN 2 MAJ 3 SUS2 4 SUS4 5 POWER 6 MIN7 7 MAJ7 */
     int16_t  mod_lead_cut;   /* -512..+512 */
 
     /* Public Q15 telemetry envelopes (0..32767) for UI meters */
@@ -94,7 +96,8 @@ typedef struct {
     /* Audio state */
     uint32_t rng;
     uint32_t bass_ph, bass_ph2, bass_mod_ph, bass_pwm_ph;
-    uint32_t bass_inc, bass_tgt_inc;
+    uint32_t bass_inc, bass_tgt_inc, bass_base_inc; /* base: unbent; tgt/inc: bent for this block */
+    uint32_t bend_q16;                              /* pitch-bend multiplier in Q16 (65536 = no bend) */
     uint8_t  bass_slide, bass_stage, bass_gate, bass_acc_q4;
     uint32_t bass_env_q24, bass_fenv_q24;
     int32_t  bass_ic1, bass_ic2;
@@ -116,3 +119,5 @@ void skr_synth_rel_bass(skr_synth_t *s);
 void skr_synth_trig_lead(skr_synth_t *s, uint8_t midi_note, uint8_t chord_flag, uint8_t scale_id);
 void skr_synth_rel_lead(skr_synth_t *s, uint8_t midi_note); /* 0xFF = release all */
 void skr_synth_render(skr_synth_t *s, int32_t *out_lr, uint32_t n_frames, uint8_t skip_lead);
+/* pitch bend: 1/4096 semitone, the same unit as kit_midi's bend_q12(); applied once per block */
+void skr_synth_set_bend(skr_synth_t *s, int32_t bend_q12);

@@ -7,7 +7,8 @@
 #ifndef SKR_NV
 #define SKR_NV 4u                   /* 4 stereo voices = 8 coupled levers */
 #endif
-#define SKR_NLEV (SKR_NV * 2u)      /* even levers -> L, odd levers -> R */
+#define SKR_NLEV (SKR_NV * 2u)
+#define SKR_LIVE_VOICES 3u  /* voices actually computed and drawn: the format keeps 4 for compatibility */      /* even levers -> L, odd levers -> R */
 
 #ifndef SKR_DELAY_LEN
 #define SKR_DELAY_LEN 8192u         /* ~185.7 ms max at 44.1 kHz (128 KiB .pool) */
@@ -16,14 +17,18 @@
 
 #define SKR_CTRL_N 32u              /* control/smoothing sub-block size */
 #define SKR_NUM_BARS 8u             /* 8 bar functions per voice */
-#define SKR_NUM_PRESETS 24u
+#define SKR_NUM_PRESETS 32u
 #define SKR_SCOPE_PTS 32u           /* 32 smooth anti-aliased XY attractor points */
+/* the 32 scope points are sampled every 8 frames: one full revolution per ring = 256 frames = 172.3 Hz,
+ * which is why the shape presets run their phasor at exactly 1 << 24 per sample */
+#define SKR_SHAPE_INC (1u << 24)
 
 enum {
     SKR_TOPO_LOOP = 0,              /* pulse + HP->LP SVF inside feedback loop */
     SKR_TOPO_PRE  = 1,              /* pulse + multimode SVF before summer */
     SKR_TOPO_BARE = 2,              /* parabolic osc, pure feedback combs */
-    SKR_TOPO_FOLD = 3               /* West-Coast wavefolder inside feedback loop */
+    SKR_TOPO_FOLD = 3,              /* West-Coast wavefolder inside feedback loop */
+    SKR_TOPO_SHAPE = 4              /* visual engine: the voice traces a closed figure in L/R */
 };
 
 enum {
@@ -77,6 +82,8 @@ typedef struct {
     /* Morph state toward random target bank */
     uint8_t morph_active;
     uint16_t morph_speed;           /* 1..1023 */
+    uint8_t morph_mode;             /* 0=OFF 1=SMOOTH 2=STEP 3=RND (set from the app) */
+    uint8_t morph_step;             /* 1 on a sequencer step; consumed by the STEP/RND modes */
     uint16_t morph_target[SKR_NUM_BARS][SKR_NV];
     uint32_t morph_q16[SKR_NUM_BARS][SKR_NV];
 
@@ -132,6 +139,8 @@ typedef struct {
     volatile int16_t scope_ring_y[SKR_SCOPE_PTS][SKR_NV];
     volatile uint8_t scope_idx;
     volatile uint16_t voice_lvl[SKR_NV];
+    uint32_t inc_hold[SKR_NLEV];    /* FM increment reused across two samples (phase still advances every sample) */
+    int32_t vca_prev;               /* last VCA gain: the envelope arrives once per block, this declicks it */
     uint32_t ctrl_rem;
 } skr_engine_t;
 

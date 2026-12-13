@@ -25,6 +25,7 @@
 #endif
 
 static uint8_t midi_ch;                         /* 0 OMNI, 1..16 */
+/* (midi_in_ch is declared by the app before including this file: it routes notes per channel) */
 static uint32_t midi_src;
 static volatile int32_t midi_bend;              /* -8192..8191 */
 static volatile uint32_t midi_mod, midi_vol = 127, midi_sustain;
@@ -78,6 +79,7 @@ static void midi_poll(uint32_t notes_only)
         if (st >= 0xF0u) continue;              /* (clock and transport: kit_clock.h took them as they came) */
         if (midi_ch && (st & 15u) != midi_ch - 1u) continue;   /* not our channel */
         ty = st & 0xF0u;
+        midi_in_ch = (uint8_t)(st & 15u);
         if (notes_only && ty == 0xC0u) {        /* a program change loads a sound: not in the middle of a draw */
             mk_back[0] = st; mk_back[1] = d1; mk_back[2] = d2; mk_back[3] = (uint8_t)src;
             break;

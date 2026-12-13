@@ -40,6 +40,36 @@ enum {
     PERF_ECHO_THROW  = (1u << 3)
 };
 
+/* Combinable live-performance mask. The exclusive core (stutter/freeze/reverse/tape) is derived from it by
+ * priority, and the colour bits are applied on top of whatever core is running — that is what makes
+ * "stutter 32 + 8-bit" possible. Reusing the existing crush and tilt DSP keeps this almost free. */
+#define LFX_STUT4   (1u << 0)
+#define LFX_STUT8   (1u << 1)
+#define LFX_STUT16  (1u << 2)
+#define LFX_STUT32  (1u << 3)
+#define LFX_FREEZE  (1u << 4)
+#define LFX_REVERSE (1u << 5)
+#define LFX_TAPE    (1u << 6)
+#define LFX_CRUSH   (1u << 7)
+#define LFX_CHOP    (1u << 8)
+#define LFX_RING    (1u << 9)
+#define LFX_LPF     (1u << 10)
+#define LFX_HPF     (1u << 11)
+#define LFX_PUMP    (1u << 12)
+
+/* one exclusive core at a time, highest priority first */
+static inline uint8_t skr_fx_live_core(uint32_t mask)
+{
+    if (mask & LFX_TAPE)    return FX_LIVE_TAPE_STOP;
+    if (mask & LFX_FREEZE)  return FX_LIVE_FREEZE;
+    if (mask & LFX_REVERSE) return FX_LIVE_REVERSE;
+    if (mask & LFX_STUT32)  return FX_LIVE_STUT_32;
+    if (mask & LFX_STUT16)  return FX_LIVE_STUT_16;
+    if (mask & LFX_STUT8)   return FX_LIVE_STUT_8;
+    if (mask & LFX_STUT4)   return FX_LIVE_STUT_4;
+    return FX_LIVE_OFF;
+}
+
 typedef struct {
     /* FX1: Distortion / Wavefolder / Bitcrusher / Harmonic Shimmer */
     uint16_t drive;         /* 0..1023 */
@@ -66,6 +96,8 @@ typedef struct {
     /* FX5: Live Stutter / Freeze / Reverse / Tape-Stop + DJ Drops */
     uint8_t  live_mode;     /* FX_LIVE_* */
     uint8_t  live_prev_mode;
+    uint32_t live_mask;     /* LFX_* combinable bits (0 = the legacy single-mode path) */
+    uint32_t chop_ph, ring_ph, pump_ph;
     uint8_t  perf_flags;    /* PERF_* bitmask */
 
     /* FX6: Stereo Ping-Pong Delay */
@@ -117,6 +149,7 @@ typedef struct {
     uint16_t rev_comb_pos[8];
     int32_t  rev_comb_lp[8];
     uint16_t rev_ap_pos[4];
+    int32_t  bus_env_q15;      /* peak follower of the bus limiter (see skr_fx_bus_limit) */
 
     /* 12-band lightweight spectrum telemetry (0..32767) */
     int32_t  spec_lp[SKR_SPEC_BANDS];
@@ -130,5 +163,13 @@ void skr_fx_init(skr_fx_t *fx,
                  int16_t (*chorus_buf)[SKR_FX_CHORUS_LEN]);
 void skr_fx_reset(skr_fx_t *fx);
 void skr_fx_process(skr_fx_t *fx, int32_t *out_lr, uint32_t n_frames, uint32_t bpm);
+/* The two send effects, fed by their own bus and adding only their wet to the dry bus. With the send bus
+ * equal to the dry bus this is mathematically identical to the old inline order: the shortest delay line
+ * (887 samples) is longer than a block (256), so interleaving per sample or per block cannot differ. */
+void skr_fx_send_process(skr_fx_t *fx, const int32_t *send_lr, int32_t *out_lr, uint32_t n_frames, uint32_t bpm);
+/* The four tracks sum well over full scale before the rack, so the delay and the reverb used to record an
+ * already clipped signal. This trims the bus only while it is hot (fast attack, ~80 ms release): quiet
+ * material passes untouched, hot material keeps its loudness without folding. */
+void skr_fx_bus_limit(skr_fx_t *fx, int32_t *out_lr, uint32_t n_frames);
 void skr_fx_master_glue(int32_t *out_lr, uint32_t n_frames, uint16_t glue_0_1023);
 void skr_fx_update_spec(skr_fx_t *fx, const int16_t *wave_l, const int16_t *wave_r, uint32_t len);

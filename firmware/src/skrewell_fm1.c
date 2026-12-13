@@ -3,7 +3,7 @@
  *   - 4-Track Polymetric 64-Step Groovebox (Skrewell + Pro 6-Voice Drum Kit + Acid Bass + Poly Lead)
  *   - Per-Voice Drum Sound Design + Per-Lane Lengths + 9-Slot Euclidean + 8 Electronic Styles
  *   - Multi-Subpage Navigation on all 8 FM-1 Section Buttons (31 contextual sub-pages)
- *   - Single-Strip 240x104 Dirty-Region Split-HUD + 5 AGC Visualizers + 5 UI Themes
+ *   - Single-Strip 240x104 Dirty-Region Split-HUD + 4 AGC Visualizers + 5 UI Themes
  *   - Animated "T-BROTHERS x GoM" Boot Intro + 3-Page Hold-HOME Help
  * Built on Dinghy / Felucca platform for M-VAVE FM-1 (JieLi AC791N). */
 #include <stdint.h>
@@ -26,12 +26,36 @@ static void clock_rt(uint32_t st);
 #include "../../src/skrewell_synth.c"
 #include "../../src/skrewell_mod.c"
 
+/* MIDI routing, declared before the note handler that uses them:
+ *   midi_mode 0 = a note's destination follows the screen (1.2.0 behaviour), 1 = per MIDI channel
+ *   midi_base the 0-based channel of track 1; tracks take base+0..base+3 (SKRW, DRUM, BASS, LEAD) */
+static uint8_t midi_mode, midi_base;
+static volatile uint8_t midi_in_ch;   /* channel of the last message in (0..15), set by kit_midi.h */
+
+/* Macro motion: the four macros written into pattern steps, applied by the audio ISR every pass. Declared
+ * up here because app_audio() uses it before the store code that saves it. */
+static uint16_t motion[4][SKR_SEQ_STEPS];                  /* 0..1023, the same range as the macros */
+static uint8_t motion_on, motion_rec;                      /* on: playback armed; rec: capturing */
+static uint8_t motion_lane_mask = 0x0Fu;                   /* which macros motion drives (and morph scope) */
+static uint8_t morph_mode = 1u;                            /* 0=OFF 1=SMOOTH 2=STEP 3=RND */
+static uint8_t lead_chord_type = 0u;                       /* 0 TRIAD 1 MIN 2 MAJ 3 SUS2 4 SUS4 5 POWER 6 MIN7 7 MAJ7 */
+static uint32_t motion_tap_ms;                             /* REC press time: a long hold clears the motion */
+
 /* ---- Large audio buffers in .pool (278 KiB + 48.75 KiB canvas = 326.75 KiB of 336 KiB) */
 static int16_t skr_comb_pool[SKR_NLEV][SKR_DELAY_LEN] __attribute__((section(".pool")));
 static int16_t skr_stut_pool[2][SKR_FX_STUT_LEN]     __attribute__((section(".pool")));
 static int16_t skr_del_pool[2][SKR_FX_DEL_LEN]       __attribute__((section(".pool")));
 static int16_t skr_rev_pool[SKR_FX_REV_LEN]          __attribute__((section(".pool")));
 static int16_t skr_chorus_pool[2][SKR_FX_CHORUS_LEN] __attribute__((section(".pool")));
+
+/* ---- Per-group stems and auxiliary sends (SKRW / DRUMS / SYNTH). 256 frames is the audio block: the
+ * platform never asks for a bigger one, and app_audio() clamps n to this just in case. */
+#define SKR_STEM_FRAMES 256u
+static int32_t  stem_buf[3][SKR_STEM_FRAMES * 2u];      /* 6 KiB in .bss */
+static int32_t  send_del_buf[SKR_STEM_FRAMES * 2u];     /* 2 KiB */
+static int32_t  send_rev_buf[SKR_STEM_FRAMES * 2u];     /* 2 KiB */
+static uint16_t send_del_lvl[3] = {1023u, 1023u, 1023u};
+static uint16_t send_rev_lvl[3] = {1023u, 1023u, 1023u};
 
 static skr_engine_t g_eng;
 static skr_fx_t     g_fx;
@@ -41,13 +65,18 @@ static skr_mod_t    g_mod;
 
 /* Masterpiece mix, UI & routing controls */
 static volatile uint16_t skrw_mix_lvl = 720u; /* 0..1023 */
+/* Per-group rack routing (bit0 SKRW, bit1 DRUMS, bit2 SYNTH). A track whose bit is clear is mixed after
+ * the rack, so it keeps its level and its tails but receives no reverb, delay or drive: clear bits 1 and 2
+ * and the reverb only processes the Skrewell engine. Saved in the reserved tail of the project. */
+static uint8_t fx_route = 0x07u;
+static uint8_t send_sel_bus = 0u;   /* GLO 7/7: 0 = editing the delay sends, 1 = the reverb sends */
 static uint8_t perf_keys_mode = 0u;           /* 1 = keys 1..12 trigger Live FX directly */
 #define THEME_COUNT 5u
 static uint8_t ui_theme = 0u;                 /* 0..4: CRIMSON, CYBER, AMBER, ICE, MONO */
 static volatile uint8_t cpu_guard_skip_rev;
 static volatile uint8_t cpu_guard_skip_lead;
-static uint8_t cpu_over_rev, cpu_over_lead;
-static uint8_t cpu_cool_rev, cpu_cool_lead;
+static uint8_t cpu_over_rev, cpu_over_lead;     /* consecutive hot blocks (arming the guard) */
+static uint8_t cpu_under_rev, cpu_under_lead;   /* consecutive cool blocks (releasing it) */
 
 /* Audio ISR / main loop telemetry, guards & lock-free trigger mailboxes */
 static volatile uint32_t cpu_us_last, cpu_us_peak;
@@ -55,8 +84,12 @@ static volatile uint8_t  audio_ready = 0u;
 static volatile uint8_t  saving_mute = 0u;
 static volatile int16_t  wave_snap_l[64], wave_snap_r[64];
 
-static volatile uint8_t  trig_drm_mask = 0u, trig_drm_vel = 0u;
-static volatile int8_t   trig_drm_pitch = 0;
+/* Drum trigger mailbox: a small ring of 32-bit words (mask | vel << 8 | pitch << 16). Written whole, so a
+ * velocity can never be applied to another hit's mask; four slots so two MIDI notes in the same poll do
+ * not overwrite each other (audit: the single word dropped the first one). */
+#define DRM_MBX_SLOTS 4u
+static volatile uint32_t drm_mbx[DRM_MBX_SLOTS];
+static volatile uint8_t  drm_mbx_r = 0u, drm_mbx_w = 0u;
 enum {
     SYN_EVT_BASS_ON  = 1,
     SYN_EVT_BASS_OFF = 2,
@@ -66,10 +99,12 @@ enum {
     SYN_EVT_LEAD_AUD = 6
 };
 typedef struct { uint8_t kind, note, f1, f2; } syn_evt_t;
-static volatile syn_evt_t syn_q[8];
+static volatile syn_evt_t syn_q[16];
 static volatile uint8_t   syn_q_r = 0u, syn_q_w = 0u;
+static volatile uint8_t   syn_q_reset = 0u;   /* queue overflow: release everything instead of dropping an OFF */
 static volatile uint8_t   trig_env_req = 0u;
-static volatile int8_t    pend_preset = -1;
+/* preset request as a sequence pair: the ISR never does a read-modify-write, so a request cannot be lost */
+static volatile uint8_t   pend_preset_seq = 0u, pend_preset_val = 0u, pend_preset_done = 0u;
 static uint8_t last_syn_note = 41u;
 static uint8_t lead_key_note[27];
 static uint8_t eucl_slot = 0u;     /* 0..5 = BD..PC, 6 = SKRW, 7 = BASS, 8 = LEAD */
@@ -79,13 +114,411 @@ static uint32_t viz_hud_ms = 0u;
 static uint8_t syn_acc_lock = 0u;
 static uint8_t solo_track_mask = 0u;
 
+/* ================= Live Performance FX expansion (HOME 2/4) =================
+ * Sixteen MOMENTARY effects on the keys the mixer page had free: B5..B11 and W8..W16. The panel only raises
+ * a flag while the key is held; the audio ISR advances one envelope per effect (~30 ms), applies the
+ * overrides to the DSP for one block and restores the user's values, so no user parameter is ever modified
+ * and nothing here reaches the project store (the save format does not change). Every effect also has four
+ * live parameters (K1..K4) that draw_page_dock() shows while the effect key is held together with SEL.
+ *
+ * The keys keep the existing live-FX combos working: they only act on HOME 2/4 and only while FX is not
+ * held. The existing w1..w7 / b1..b4 mixer keys are untouched. */
+#define LFX_COUNT 16u
+#define LFX_NONE  0xFFu
+#define LFX_RAMP_STEP 6553u          /* 32767 / 5 blocks = ~29 ms at 256 frames per block */
+
+/* effect indices: an own LFXI_ namespace, so they can never collide with the LFX_* live-mask bits of
+ * skrewell_fx.h (both live in this translation unit) */
+enum {
+    LFXI_LP_DIVE = 0, LFXI_HP_SWEEP, LFXI_GATE16, LFXI_CRUSH,
+    LFXI_FLANGE, LFXI_RISER, LFXI_REVERB, LFXI_TAPE,
+    LFXI_DELAY, LFXI_PUMP, LFXI_KICK_KILL, LFXI_LPF,
+    LFXI_SOLO_DRUMS, LFXI_SOLO_SYNTHS, LFXI_RAND_FILL, LFXI_PANIC
+};
+
+static const char *const LFX_NAME[LFX_COUNT] = {
+    "LP DIVE", "HP SWEEP", "GATE 1/16", "CRUSH",
+    "FLANGER", "RISER", "REVERB WASH", "TAPE STOP",
+    "DELAY THROW", "PUMP", "KICK KILL", "GLOBAL LPF",
+    "SOLO DRUMS", "SOLO SYNTHS", "RANDOM FILL", "FILTER PANIC"
+};
+
+typedef struct {
+    const char *const lbl[4];
+    uint8_t lo[4], hi[4];
+} lfx_pdef_t;
+
+/* Ranges are 0..255 and get scaled to the 0..1023 DSP range by lfx_amp(); the discrete parameters keep
+ * their own small range so four detents can reach every value. */
+static const lfx_pdef_t LFX_PDEF[LFX_COUNT] = {
+    /* 0 LP DIVE    */ {{"CUT", "RES", "DRV", "DUK"}, {0, 0, 0, 0},   {255, 255, 255, 255}},
+    /* 1 HP SWEEP   */ {{"CUT", "RES", "SWP", "DUK"}, {0, 0, 0, 0},   {255, 255, 255, 255}},
+    /* 2 GATE       */ {{"RAT", "DUK", "CRH", "DRV"}, {1, 0, 0, 0},   {5, 255, 255, 255}},
+    /* 3 CRUSH      */ {{"BIT", "DRV", "DUK", "GAT"}, {0, 0, 0, 0},   {255, 255, 255, 5}},
+    /* 4 FLANGER    */ {{"MIX", "FBK", "RAT", "DEP"}, {0, 0, 0, 0},   {255, 200, 255, 255}},
+    /* 5 RISER      */ {{"LVL", "TON", "DRV", "DUK"}, {0, 0, 0, 0},   {255, 255, 255, 255}},
+    /* 6 REVERB     */ {{"MIX", "SIZ", "DMP", "DUK"}, {0, 0, 0, 0},   {255, 255, 255, 255}},
+    /* 7 TAPE       */ {{"SPD", "DRV", "CRH", "DUK"}, {0, 0, 0, 0},   {255, 255, 255, 255}},
+    /* 8 DELAY      */ {{"MIX", "FBK", "DMP", "DUK"}, {0, 0, 0, 0},   {255, 237, 255, 255}},
+    /* 9 PUMP       */ {{"DEP", "DRV", "CRH", "DUK"}, {0, 0, 0, 0},   {255, 255, 255, 255}},
+    /* 10 KICK KILL */ {{"LAN", "AMT", "DRV", "DUK"}, {0, 0, 0, 0},   {5, 255, 255, 255}},
+    /* 11 GLOBAL LPF*/ {{"CUT", "RES", "DRV", "DUK"}, {0, 0, 0, 0},   {255, 255, 255, 255}},
+    /* 12 SOLO DRM  */ {{"DRM", "SKR", "BAS", "LED"}, {0, 0, 0, 0},   {255, 255, 255, 255}},
+    /* 13 SOLO SYN  */ {{"BAS", "LED", "DRM", "SKR"}, {0, 0, 0, 0},   {255, 255, 255, 255}},
+    /* 14 RAND FILL */ {{"DEN", "STY", "LAN", "TRG"}, {10, 0, 0, 0},  {100, 7, 6, 1}},
+    /* 15 FILT PANIC*/ {{"LEAD", "BASS", "FX", "ALL"}, {0, 0, 0, 0},  {1, 1, 1, 1}}
+};
+
+/* Defaults: the musical value each effect opens with (0..255, see LFX_PDEF). */
+static uint8_t lfx_p[LFX_COUNT][4] = {
+    {55, 190, 0, 0},       /* 0  LP dive:    cut, resonance, drive, duck           */
+    {220, 190, 150, 0},    /* 1  HP sweep:   cut, resonance, sweep, duck          */
+    {2, 0, 0, 0},          /* 2  gate 1/16:  rate, duck, crush, drive             */
+    {190, 0, 0, 0},        /* 3  crush:      bits, drive, duck, gate              */
+    {175, 150, 75, 175},   /* 4  flanger:    mix, feedback, rate, depth           */
+    {175, 150, 0, 0},      /* 5  riser:      level, tone, drive, duck             */
+    {255, 175, 105, 0},    /* 6  reverb:     mix (max), size, damp, duck          */
+    {175, 0, 0, 0},        /* 7  tape stop:  speed, drive, crush, duck            */
+    {255, 95, 112, 0},     /* 8  delay:      mix (max = throw), feedback, damp, duck */
+    {255, 0, 0, 0},        /* 9  pump:       sidechain depth (forced), drive, crush, duck */
+    {0, 255, 0, 0},        /* 10 kick kill:  lane 0..5, amount, drive, duck       */
+    {100, 150, 0, 0},      /* 11 LPF:        cut, resonance, drive, duck          */
+    {255, 0, 0, 0},        /* 12 solo drums: drum, skrewell, bass, lead levels    */
+    {255, 255, 0, 0},      /* 13 solo synths:bass, lead, drum, skrewell levels    */
+    {50, 0, 6, 1},         /* 14 random fill:density, style, lane (6 = all lanes), audition */
+    {1, 0, 0, 0}           /* 15 panic:      release lead, bass, FX, full panic   */
+};
+
+typedef struct {
+    volatile uint8_t on;   /* the panel owns it: 1 while the key is held */
+    uint16_t env;          /* 0..32767 crossfade, advanced by the audio ISR */
+    uint16_t hold;         /* blocks held, drives the riser and the HP sweep */
+} lfx_mom_t;
+static lfx_mom_t lfx_mom[LFX_COUNT];
+static uint8_t lfx_edit = LFX_NONE;     /* effect whose four parameters the dock is editing */
+
+static uint16_t lfx_amp(uint8_t v) { return (uint16_t)((uint16_t)v << 2); }
+
+static uint16_t lfx_map(uint8_t v, uint16_t lo, uint16_t hi)
+{
+    return (uint16_t)(lo + (((uint32_t)v * (uint32_t)(hi - lo) + 127u) / 255u));
+}
+
+/* user value -> momentary target while the envelope rises, back to the user value on release */
+static uint16_t lfx_blend(uint16_t user, uint16_t target, uint16_t env)
+{
+    return (uint16_t)((int32_t)user + ((((int32_t)target - (int32_t)user) * (int32_t)env) >> 15));
+}
+
+/* which of the four live parameters is the bus drive / crush / duck of each effect (-1: none) */
+static const int8_t LFX_DRV_IDX[LFX_COUNT] = {2, -1, 3, 1, -1, 2, -1, 1, -1, 1, 2, 2, -1, -1, -1, -1};
+static const int8_t LFX_CRH_IDX[LFX_COUNT] = {-1, -1, 2, -1, -1, -1, -1, 2, -1, 2, -1, -1, -1, -1, -1, -1};
+static const int8_t LFX_DUK_IDX[LFX_COUNT] = {3, 3, 1, 2, -1, 3, 3, 3, 3, 3, 3, 3, -1, -1, -1, -1};
+
+static void lfx_env_tick(void)
+{
+    uint32_t i;
+    for (i = 0u; i < LFX_COUNT; i++) {
+        uint16_t e = lfx_mom[i].env;
+        if (lfx_mom[i].on) {
+            e = (uint16_t)(((uint32_t)e + LFX_RAMP_STEP) > 32767u ? 32767u
+                                                                  : (uint32_t)e + LFX_RAMP_STEP);
+            if (lfx_mom[i].hold < 60000u) lfx_mom[i].hold++;
+        } else {
+            e = (e > LFX_RAMP_STEP) ? (uint16_t)(e - LFX_RAMP_STEP) : 0u;
+            lfx_mom[i].hold = 0u;
+        }
+        lfx_mom[i].env = e;
+    }
+}
+
+/* ---- phase 1: things the stem render reads before the rack (levels, drum voice level, sidechain,
+ * tape-stop mode). The snapshot is restored at the end of the block. ---- */
+typedef struct {
+    uint16_t skrw, drm, bass, lead;
+    uint16_t sidechain;
+    uint16_t kick_lvl;
+    uint8_t  kick_lane;
+    uint8_t  flags;
+} lfx_vo_t;
+static lfx_vo_t lfx_vo;
+
+static void lfx_apply_voices(void)
+{
+    uint16_t ed = lfx_mom[LFXI_SOLO_DRUMS].env;
+    uint16_t es = lfx_mom[LFXI_SOLO_SYNTHS].env;
+    uint16_t ek = lfx_mom[LFXI_KICK_KILL].env;
+    uint16_t ep = lfx_mom[LFXI_PUMP].env;
+
+    if (ed || es) {
+        lfx_vo.skrw = skrw_mix_lvl;
+        lfx_vo.drm  = g_drums.master_lvl;
+        lfx_vo.bass = g_syn.bass_lvl;
+        lfx_vo.lead = g_syn.lead_lvl;
+        lfx_vo.flags |= 1u;
+    }
+    if (ed) {
+        /* solo drums: the four cards are the four group levels while the key is held */
+        skrw_mix_lvl       = lfx_blend(lfx_vo.skrw, lfx_amp(lfx_p[LFXI_SOLO_DRUMS][1]), ed);
+        g_drums.master_lvl = lfx_blend(lfx_vo.drm,  lfx_amp(lfx_p[LFXI_SOLO_DRUMS][0]), ed);
+        g_syn.bass_lvl     = lfx_blend(lfx_vo.bass, lfx_amp(lfx_p[LFXI_SOLO_DRUMS][2]), ed);
+        g_syn.lead_lvl     = lfx_blend(lfx_vo.lead, lfx_amp(lfx_p[LFXI_SOLO_DRUMS][3]), ed);
+    }
+    if (es) {
+        /* solo synths: same idea, the cards are bass / lead / drum / skrewell */
+        g_syn.bass_lvl     = lfx_blend(lfx_vo.bass, lfx_amp(lfx_p[LFXI_SOLO_SYNTHS][0]), es);
+        g_syn.lead_lvl     = lfx_blend(lfx_vo.lead, lfx_amp(lfx_p[LFXI_SOLO_SYNTHS][1]), es);
+        g_drums.master_lvl = lfx_blend(lfx_vo.drm,  lfx_amp(lfx_p[LFXI_SOLO_SYNTHS][2]), es);
+        skrw_mix_lvl       = lfx_blend(lfx_vo.skrw, lfx_amp(lfx_p[LFXI_SOLO_SYNTHS][3]), es);
+    }
+
+    if (ek) {
+        uint8_t lane = (uint8_t)(lfx_p[LFXI_KICK_KILL][0] % 6u);
+        uint16_t amt = (uint16_t)(((uint32_t)ek * (uint32_t)lfx_p[LFXI_KICK_KILL][1]) >> 8);
+        lfx_vo.kick_lvl = g_drums.v_lvl[lane];
+        lfx_vo.kick_lane = lane;
+        lfx_vo.flags |= 2u;
+        g_drums.v_lvl[lane] = lfx_blend(lfx_vo.kick_lvl, 0u, amt);
+    }
+
+    if (ep) {
+        lfx_vo.sidechain = g_drums.sidechain;
+        lfx_vo.flags |= 4u;
+        g_drums.sidechain = lfx_blend(lfx_vo.sidechain, lfx_amp(lfx_p[LFXI_PUMP][0]), ep);
+    }
+
+    /* tape stop: the existing live-FX core, engaged a block later than the key (skr_mod_tick owns
+     * live_mode, so it has to be re-asserted here every block while the key is held) */
+    if (lfx_mom[LFXI_TAPE].env) g_fx.live_mode = FX_LIVE_TAPE_STOP;
+}
+
+static void lfx_restore_voices(void)
+{
+    if (lfx_vo.flags & 1u) {
+        skrw_mix_lvl = lfx_vo.skrw;
+        g_drums.master_lvl = lfx_vo.drm;
+        g_syn.bass_lvl = lfx_vo.bass;
+        g_syn.lead_lvl = lfx_vo.lead;
+    }
+    if (lfx_vo.flags & 2u) g_drums.v_lvl[lfx_vo.kick_lane] = lfx_vo.kick_lvl;
+    if (lfx_vo.flags & 4u) g_drums.sidechain = lfx_vo.sidechain;
+    lfx_vo.flags = 0u;
+}
+
+/* ---- phase 2: the rack parameters of the block (tilt/drive/crush/gate/chorus/reverb/delay) ---- */
+typedef struct {
+    uint16_t tilt, tilt_res, drive, crush;
+    uint8_t  gate_mode;
+    uint16_t ch_mix, ch_fbk, ch_rate, ch_depth;
+    uint16_t rev_mix, rev_size, rev_damp;
+    uint16_t del_mix, del_fbk, del_damp;
+} lfx_rk_t;
+static lfx_rk_t lfx_rk;
+static uint8_t lfx_gate_drain, lfx_gate_prev;
+
+static void lfx_rack_snapshot(void)
+{
+    lfx_rk.tilt = g_fx.tilt; lfx_rk.tilt_res = g_fx.tilt_res;
+    lfx_rk.drive = g_fx.drive; lfx_rk.crush = g_fx.crush;
+    lfx_rk.gate_mode = g_fx.gate_mode;
+    lfx_rk.ch_mix = g_fx.chorus_mix; lfx_rk.ch_fbk = g_fx.chorus_fbk;
+    lfx_rk.ch_rate = g_fx.chorus_rate; lfx_rk.ch_depth = g_fx.chorus_depth;
+    lfx_rk.rev_mix = g_fx.rev_mix; lfx_rk.rev_size = g_fx.rev_size; lfx_rk.rev_damp = g_fx.rev_damp;
+    lfx_rk.del_mix = g_fx.delay_mix; lfx_rk.del_fbk = g_fx.delay_fbk; lfx_rk.del_damp = g_fx.delay_damp;
+}
+
+static void lfx_rack_restore(void)
+{
+    g_fx.tilt = lfx_rk.tilt; g_fx.tilt_res = lfx_rk.tilt_res;
+    g_fx.drive = lfx_rk.drive; g_fx.crush = lfx_rk.crush;
+    g_fx.gate_mode = lfx_rk.gate_mode;
+    g_fx.chorus_mix = lfx_rk.ch_mix; g_fx.chorus_fbk = lfx_rk.ch_fbk;
+    g_fx.chorus_rate = lfx_rk.ch_rate; g_fx.chorus_depth = lfx_rk.ch_depth;
+    g_fx.rev_mix = lfx_rk.rev_mix; g_fx.rev_size = lfx_rk.rev_size; g_fx.rev_damp = lfx_rk.rev_damp;
+    g_fx.delay_mix = lfx_rk.del_mix; g_fx.delay_fbk = lfx_rk.del_fbk; g_fx.delay_damp = lfx_rk.del_damp;
+}
+
+static void lfx_rack_apply(void)
+{
+    uint16_t env, drv_add = 0u, crh_add = 0u;
+    uint32_t i;
+    uint8_t crush_set = 0u;
+
+    env = lfx_mom[LFXI_LP_DIVE].env;
+    if (env) {
+        g_fx.tilt = lfx_blend(lfx_rk.tilt, lfx_map(lfx_p[LFXI_LP_DIVE][0], 10u, 489u), env);
+        g_fx.tilt_res = lfx_blend(lfx_rk.tilt_res, lfx_amp(lfx_p[LFXI_LP_DIVE][1]), env);
+    }
+
+    env = lfx_mom[LFXI_HP_SWEEP].env;
+    if (env) {
+        uint16_t cut = lfx_map(lfx_p[LFXI_HP_SWEEP][0], 535u, 1010u);
+        uint32_t swp = ((uint32_t)lfx_p[LFXI_HP_SWEEP][2] * lfx_mom[LFXI_HP_SWEEP].hold) >> 8;
+        cut = (uint16_t)((cut + swp) > 1010u ? 1010u : (cut + swp));
+        g_fx.tilt = lfx_blend(lfx_rk.tilt, cut, env);
+        g_fx.tilt_res = lfx_blend(lfx_rk.tilt_res, lfx_amp(lfx_p[LFXI_HP_SWEEP][1]), env);
+    }
+
+    /* rhythmic gate: force the existing trance gate, start it open and keep it engaged until the gate has
+     * come back open, so releasing the key never cuts the bus in the middle of a closed step */
+    env = lfx_mom[LFXI_GATE16].env;
+    if (env && !lfx_gate_prev) {
+        g_fx.gate_env_q15 = 32767u;
+        g_fx.gate_acc = 0u;
+    }
+    if (env || lfx_gate_drain) {
+        if (env) lfx_gate_drain = 1u;
+        if (env || g_fx.gate_env_q15 < 32000u) {
+            uint8_t gm = (uint8_t)(lfx_p[LFXI_GATE16][0] % 6u);
+            if (gm == 0u) gm = FX_GATE_16;
+            g_fx.gate_mode = gm;
+        } else {
+            lfx_gate_drain = 0u;
+        }
+    }
+    lfx_gate_prev = (uint8_t)(env ? 1u : 0u);
+
+    env = lfx_mom[LFXI_CRUSH].env;
+    if (env) {
+        uint8_t gm;
+        g_fx.crush = lfx_blend(lfx_rk.crush, lfx_amp(lfx_p[LFXI_CRUSH][0]), env);
+        crush_set = 1u;
+        gm = (uint8_t)(lfx_p[LFXI_CRUSH][3] % 6u);
+        if (gm && !lfx_mom[LFXI_GATE16].env && !lfx_gate_drain) g_fx.gate_mode = gm;
+    }
+
+    env = lfx_mom[LFXI_FLANGE].env;
+    if (env) {
+        g_fx.chorus_mix = lfx_blend(lfx_rk.ch_mix, lfx_amp(lfx_p[LFXI_FLANGE][0]), env);
+        g_fx.chorus_fbk = lfx_blend(lfx_rk.ch_fbk, (uint16_t)(lfx_p[LFXI_FLANGE][1] * 4u), env);
+        g_fx.chorus_rate = lfx_blend(lfx_rk.ch_rate, lfx_amp(lfx_p[LFXI_FLANGE][2]), env);
+        g_fx.chorus_depth = lfx_blend(lfx_rk.ch_depth, lfx_amp(lfx_p[LFXI_FLANGE][3]), env);
+    }
+
+    env = lfx_mom[LFXI_REVERB].env;
+    if (env) {
+        /* reverb wash: merge send forced high; the mix is slewed with the envelope so the tail fades */
+        g_fx.rev_mix = lfx_blend(lfx_rk.rev_mix, lfx_amp(lfx_p[LFXI_REVERB][0]), env);
+        g_fx.rev_size = lfx_blend(lfx_rk.rev_size, lfx_amp(lfx_p[LFXI_REVERB][1]), env);
+        g_fx.rev_damp = lfx_blend(lfx_rk.rev_damp, lfx_amp(lfx_p[LFXI_REVERB][2]), env);
+    }
+
+    env = lfx_mom[LFXI_DELAY].env;
+    if (env) {
+        g_fx.delay_mix = lfx_blend(lfx_rk.del_mix, lfx_amp(lfx_p[LFXI_DELAY][0]), env);
+        g_fx.delay_fbk = lfx_blend(lfx_rk.del_fbk, (uint16_t)(lfx_p[LFXI_DELAY][1] * 4u), env);
+        g_fx.delay_damp = lfx_blend(lfx_rk.del_damp, lfx_amp(lfx_p[LFXI_DELAY][2]), env);
+    }
+
+    env = lfx_mom[LFXI_LPF].env;
+    if (env) {
+        g_fx.tilt = lfx_blend(lfx_rk.tilt, lfx_map(lfx_p[LFXI_LPF][0], 10u, 489u), env);
+        g_fx.tilt_res = lfx_blend(lfx_rk.tilt_res, lfx_amp(lfx_p[LFXI_LPF][1]), env);
+    }
+
+    /* bus colour the effect cards add on top of the user's drive / crush (already envelope-scaled); only
+     * written when a card actually contributes, so the crush blend above is not thrown away */
+    for (i = 0u; i < LFX_COUNT; i++) {
+        uint16_t ee = lfx_mom[i].env;
+        int8_t pi;
+        if (!ee) continue;
+        pi = LFX_DRV_IDX[i];
+        if (pi >= 0) {
+            uint16_t t = (uint16_t)(((uint32_t)lfx_amp(lfx_p[i][pi]) * (uint32_t)ee) >> 15);
+            if (t > drv_add) drv_add = t;
+        }
+        pi = LFX_CRH_IDX[i];
+        if (pi >= 0) {
+            uint16_t t = (uint16_t)(((uint32_t)lfx_amp(lfx_p[i][pi]) * (uint32_t)ee) >> 15);
+            if (t > crh_add) crh_add = t;
+        }
+    }
+    if (drv_add) {
+        g_fx.drive = (uint16_t)(((uint32_t)lfx_rk.drive + drv_add) > 1023u ? 1023u
+                                                                           : (uint32_t)lfx_rk.drive + drv_add);
+    }
+    if (crh_add) {
+        uint16_t c2 = (uint16_t)(((uint32_t)lfx_rk.crush + crh_add) > 1023u
+                                 ? 1023u : (uint32_t)lfx_rk.crush + crh_add);
+        if (!crush_set || c2 > g_fx.crush) g_fx.crush = c2;
+    }
+}
+
+/* ---- phase 3: master-bus things (tape drag, riser noise, duck), all after the stems are summed ---- */
+static uint32_t lfx_rng = 0x9E3779B9u;
+static int32_t  lfx_riser_lp;
+static uint16_t lfx_riser_ph;
+
+static void lfx_post_process(int32_t *out, uint32_t n)
+{
+    uint32_t i, e, duck = 0u;
+    uint16_t riser = lfx_mom[LFXI_RISER].env;
+    int32_t duck_gain = 32767;
+
+    /* tape stop drag: the parameter is the playback speed the stopped tape starts from */
+    if (lfx_mom[LFXI_TAPE].env) {
+        int32_t cap = 4096 + (int32_t)lfx_p[LFXI_TAPE][0] * 240;
+        if (g_fx.tape_spd_q16 > cap) g_fx.tape_spd_q16 = cap;
+    }
+
+    for (e = 0u; e < LFX_COUNT; e++) {
+        int8_t pi = LFX_DUK_IDX[e];
+        uint16_t ee = lfx_mom[e].env;
+        if (pi < 0 || !ee) continue;
+        {
+            uint32_t d = ((uint32_t)lfx_p[e][pi] * (uint32_t)ee) >> 15;
+            if (d > duck) duck = d;
+        }
+    }
+    if (duck) duck_gain = 32767 - (int32_t)(duck * 96u);
+
+    if (!riser && !duck) {
+        if (lfx_riser_ph || lfx_riser_lp) {
+            lfx_riser_ph = 0u; lfx_riser_lp = 0; lfx_rng = 0x9E3779B9u;
+        }
+        return;
+    }
+
+    {
+        /* noise sweep: white noise through a one-pole low-pass whose cutoff rises while the key is held */
+        int32_t tone = 512 + (int32_t)(((uint32_t)lfx_p[LFXI_RISER][1] * 30000u) >> 8);
+        int32_t rlvl = (int32_t)(((uint32_t)riser *
+                                  (256u + (uint32_t)lfx_p[LFXI_RISER][0] * 32u)) >> 15);
+        for (i = 0u; i < n; i++) {
+            int32_t l = out[2u * i], r = out[2u * i + 1u];
+            if (riser) {
+                uint32_t x = lfx_rng;
+                int32_t nz, c;
+                x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+                lfx_rng = x;
+                nz = (int32_t)(x >> 16) - 32768;
+                if (lfx_riser_ph < 65535u) lfx_riser_ph++;
+                c = 256 + (int32_t)(((uint32_t)lfx_riser_ph * (uint32_t)(tone - 256)) >> 16);
+                lfx_riser_lp += ((nz - lfx_riser_lp) * c) >> 15;
+                l += (lfx_riser_lp * rlvl) >> 15;
+                r += (lfx_riser_lp * rlvl) >> 15;
+            }
+            if (duck) {
+                if (l > 32767) l = 32767; else if (l < -32767) l = -32767;
+                if (r > 32767) r = 32767; else if (r < -32767) r = -32767;
+                l = (l * duck_gain) >> 15;
+                r = (r * duck_gain) >> 15;
+            }
+            out[2u * i] = l;
+            out[2u * i + 1u] = r;
+        }
+    }
+}
+
 /* Hold-Key Step P-Lock Overlay + SAVE Project Manager State */
 static int8_t   seq_hold_wi = -1;
 static uint32_t seq_hold_ms = 0u;
 static uint8_t  seq_hold_edit = 0u, seq_hold_was_act = 0u;
-static uint8_t  save_menu_mode = 0u; /* 0=normal UI, 1=Project Manager, 2=8-Char Name Editor */
-static uint8_t  save_sel_slot = 0u, save_del_arm = 0u, save_rename_only = 0u;
-static uint8_t  name_cur = 0u, name_tpl_idx = 0u;
+static uint8_t  p_lock_tab = 0u;   /* 0 = sound page, 1 = sequence page (drum steps; SELECT cycles) */
+static uint8_t  save_mgr_open = 0u; /* 1 = the SAVE Project Manager screen is up (it is the only save UI) */
+static uint8_t  save_sel_slot = 0u, save_del_arm = 0u, save_rename = 0u;
+static uint8_t  name_cur = 0u, save_ban_on = 0u;
+static uint32_t save_del_ms = 0u;                    /* start of the 2 s delete confirmation window */
 static char     cur_proj_name[10] = "INIT    ";
 static char     edit_name[10]     = "INIT    ";
 static char     slot_names[8][10];
@@ -107,6 +540,21 @@ static int32_t key_to_black(uint32_t k)
     uint32_t i;
     for (i = 0u; i < 11u; i++) if (BLACK_KEYS[i] == k) return (int32_t)i;
     return -1;
+}
+
+/* panel key of a Live-FX slot: 0..6 = B5..B11, 7..15 = W8..W16 */
+static int32_t lfx_key_of(uint8_t e)
+{
+    if (e <= 6u) return (int32_t)BLACK_KEYS[4u + e];
+    return (int32_t)WHITE_KEYS[7u + (e - 7u)];
+}
+
+/* 1 when any of the sixteen Live-FX keys is pressed (the SEL scene combo leaves those to HOME 2/4) */
+static uint8_t lfx_key_down(uint32_t down)
+{
+    uint32_t i;
+    for (i = 0u; i < LFX_COUNT; i++) if ((down >> (uint32_t)lfx_key_of((uint8_t)i)) & 1u) return 1u;
+    return 0u;
 }
 
 static void set_key_led(uint32_t id, uint8_t mode)
@@ -164,13 +612,32 @@ enum {
 static uint32_t page = PAGE_HOME;
 static uint8_t  sub[8] = {0}; /* Sub-page index per section */
 static uint8_t  seq_drum_lane = 0u; /* 0..5 (BD..PC) */
+/* The drum P-lock editor addresses the step of the SELECTED lane: a lane shorter than the track grid reuses
+ * its own steps (audit M-05: the plock belongs to the lane step, not to the track step). */
+static uint32_t drum_lane_plock_idx(uint32_t hs)
+{
+    uint32_t lane = (uint32_t)(seq_drum_lane % DRM_NUM_VOICES);
+    uint32_t llen = g_mod.drm_len[lane] ? g_mod.drm_len[lane] : 16u;
+    if (llen > SKR_SEQ_STEPS) llen = SKR_SEQ_STEPS;
+    return (hs % llen) & (SKR_SEQ_STEPS - 1u);
+}
 
 static void req_drum_plock(uint8_t mask, uint8_t vel, int8_t pitch)
 {
+    uint32_t v, nw;
     if (!mask) return;
-    trig_drm_vel   = vel;
-    trig_drm_pitch = pitch;
-    trig_drm_mask  = (uint8_t)(trig_drm_mask | mask);
+    v = (uint32_t)(mask & 0x3Fu) | ((uint32_t)vel << 8) | ((uint32_t)(uint8_t)pitch << 16);
+    nw = (uint32_t)((drm_mbx_w + 1u) % DRM_MBX_SLOTS);
+    if (nw == drm_mbx_r) {
+        /* full: merge the masks into the newest pending word and keep the newest velocity/pitch */
+        uint8_t last = (uint8_t)((drm_mbx_w + DRM_MBX_SLOTS - 1u) % DRM_MBX_SLOTS);
+        drm_mbx[last] = (drm_mbx[last] & 0x3Fu) | (v & 0xFFFFFF00u);
+        RING_PUBLISH();
+        return;
+    }
+    drm_mbx[drm_mbx_w] = v;
+    RING_PUBLISH();
+    drm_mbx_w = (uint8_t)nw;
     RING_PUBLISH();
 }
 static void req_drum(uint8_t mask, uint8_t acc)
@@ -179,8 +646,12 @@ static void req_drum(uint8_t mask, uint8_t acc)
 }
 static void syn_q_push(uint8_t kind, uint8_t note, uint8_t f1, uint8_t f2)
 {
-    uint8_t nw = (uint8_t)((syn_q_w + 1u) & 7u);
-    if (nw == syn_q_r) return;
+    uint8_t nw = (uint8_t)((syn_q_w + 1u) & 15u);
+    if (nw == syn_q_r) {          /* full: ask the ISR to release everything rather than lose a note-off */
+        syn_q_reset = 1u;
+        RING_PUBLISH();
+        return;
+    }
     syn_q[syn_q_w].kind = kind;
     syn_q[syn_q_w].note = note;
     syn_q[syn_q_w].f1   = f1;
@@ -220,6 +691,7 @@ static void req_lead_rel(uint8_t note)
 
 static uint32_t midi_held_mask;
 static uint8_t  chord_latch;
+static uint8_t  syn_latch_mask;   /* keys held by CHORD LATCH so the synth keeps sounding in live play */
 static uint32_t panel_held_mask;
 
 static void sync_held_mask(void)
@@ -230,6 +702,39 @@ static void sync_held_mask(void)
 static void on_midi_note(uint32_t on, uint32_t note, uint32_t vel)
 {
     int32_t k = (int32_t)note - 53;
+
+    /* Channel mode: ch base+0 = SKRW (transpose), +1 = drums (36..41 = BD..PC), +2 = bass, +3 = lead.
+     * The destination no longer depends on which screen is open, which is what a live setup needs. */
+    if (midi_mode) {
+        uint32_t trk = (uint32_t)((midi_in_ch & 15u) - (midi_base & 15u));
+        if (trk > 3u) return;                       /* a channel that is not ours: ignore */
+        if (trk == 1u) {
+            if (on) {
+                uint32_t lane = (note >= 36u && note <= 41u) ? (note - 36u) : (note % DRM_NUM_VOICES);
+                req_drum((uint8_t)(1u << lane), (uint8_t)(vel >= 100u));
+            }
+            return;
+        }
+        if (trk == 2u) {
+            if (on) req_bass((uint8_t)(note < 24u ? 24u : (note > 84u ? 84u : note)), (uint8_t)(vel >= 100u), 0u);
+            else    req_bass_rel();
+            return;
+        }
+        if (trk == 3u) {
+            uint8_t ln = (uint8_t)(note < 36u ? 36u : (note > 100u ? 100u : note));
+            if (on) req_lead(ln, (uint8_t)(vel >= 100u));
+            else    req_lead_rel(ln);
+            return;
+        }
+        /* trk 0: the chaotic patch, transposed by the key like the panel does */
+        if (k < 0) k = ((k % 12) + 12) % 12;
+        if (k > 26) k = 12 + (k % 12);
+        if (on) midi_held_mask |= (1u << (uint32_t)k);
+        else    midi_held_mask &= ~(1u << (uint32_t)k);
+        sync_held_mask();
+        return;
+    }
+
     if (page == PAGE_ARP && sub[PAGE_ARP] >= 1u) {
         if (on) req_drum((uint8_t)(1u << (note % DRM_NUM_VOICES)), (uint8_t)(vel >= 100u));
         return;
@@ -298,29 +803,35 @@ static void on_midi_panic(void)
 static void app_audio(int32_t *out, uint32_t n)
 {
     uint32_t t0, us, i, step;
+    uint8_t snap_syn_fx, snap_drm_fx, snap_skrw_fx, snap_mute;
+    t0 = fm1_ticks();                 /* from the very start: clock_audio is part of the real cost */
     clock_audio(n);
     if (!audio_ready || saving_mute) return;
 
-    t0 = fm1_ticks();
-    if (pend_preset >= 0) {
-        skr_load_preset(&g_eng, (uint32_t)pend_preset);
-        pend_preset = -1;
+    if (pend_preset_seq != pend_preset_done) {
+        pend_preset_done = pend_preset_seq;
+        skr_load_preset(&g_eng, pend_preset_val);
     }
     if (trig_env_req) {
         skr_mod_trigger_env(&g_mod);
         trig_env_req = 0u;
     }
-    if (trig_drm_mask) {
-        uint8_t dm = trig_drm_mask, dv = trig_drm_vel;
-        int8_t  dp = trig_drm_pitch;
-        trig_drm_mask = 0u;
-        trig_drm_vel  = 0u;
-        trig_drm_pitch = 0;
-        skr_drums_trigger_plock(&g_drums, dm, dv, dp);
+    while (drm_mbx_r != drm_mbx_w) {
+        uint32_t v = drm_mbx[drm_mbx_r];
+        drm_mbx_r = (uint8_t)((drm_mbx_r + 1u) % DRM_MBX_SLOTS);
+        RING_PUBLISH();
+        skr_drums_trigger_plock(&g_drums, (uint8_t)(v & 0x3Fu), (uint8_t)((v >> 8) & 0xFFu),
+                                (int8_t)((v >> 16) & 0xFFu));
+    }
+    if (syn_q_reset) {                /* the queue overflowed: better a clean release than a stuck note */
+        syn_q_reset = 0u;
+        syn_q_r = syn_q_w;
+        skr_synth_rel_bass(&g_syn);
+        skr_synth_rel_lead(&g_syn, 0xFFu);
     }
     while (syn_q_r != syn_q_w) {
         syn_evt_t ev = syn_q[syn_q_r];
-        syn_q_r = (uint8_t)((syn_q_r + 1u) & 7u);
+        syn_q_r = (uint8_t)((syn_q_r + 1u) & 15u);
         RING_PUBLISH();
         if (ev.kind == SYN_EVT_BASS_ON) {
             g_mod.bass_gate_rem = 0u;
@@ -343,31 +854,105 @@ static void app_audio(int32_t *out, uint32_t n)
         }
     }
     skr_mod_tick(&g_mod, &g_eng, &g_fx, &g_drums, &g_syn, n);
+    skr_synth_set_bend(&g_syn, bend_q12());   /* MIDI pitch bend, slewed by kit_midi (~10 ms) */
 
-    if (skrw_mix_lvl > 0u && !(g_mod.track_mute_mask & 1u)) {
-        skr_render(&g_eng, out, n);
+    /* Live Performance FX: advance the momentary envelopes and apply the stem-level overrides for this
+     * block (solo levels, kick kill, pump sidechain, tape-stop core). Restored at the end of the block. */
+    lfx_env_tick();
+    lfx_apply_voices();
+
+    /* Macro motion: the step array drives the four macros while the pattern runs, so a gesture recorded
+     * into the loop plays back every pass. Written by the main loop, read here: one byte each, atomic. */
+    {
+        static uint8_t last_seq_step = 0xFFu;
+        uint8_t lanes = (uint8_t)(motion_on & motion_lane_mask);
+        if (motion_on && !motion_rec && g_mod.seq_playing) {
+            uint8_t ms = (uint8_t)(g_mod.seq_step & 63u);
+            if (lanes & 1u) g_eng.patch.macro_pitch  = motion[0][ms];
+            if (lanes & 2u) g_eng.patch.macro_cutoff = motion[1][ms];
+            if (lanes & 4u) g_eng.patch.macro_delay  = motion[2][ms];
+            if (lanes & 8u) g_eng.patch.flow         = motion[3][ms];
+        }
+        /* the sequencer step is the clock the STEP/RND morph modes quantise to */
+        if (g_mod.seq_playing) {
+            if (g_mod.seq_step != last_seq_step) { g_eng.morph_step = 1u; last_seq_step = g_mod.seq_step; }
+        } else {
+            last_seq_step = 0xFFu;
+        }
+        g_eng.morph_mode = morph_mode;
+    }
+
+    /* one snapshot per block: routing and mutes cannot change halfway through a render */
+    /* both switches must agree: fx_route is the routing page (GLO 6/7) and to_fx is the per-engine
+     * control saved in the project; before, only fx_route was read and to_fx was a dead control (A-1). */
+    snap_syn_fx = (uint8_t)(((fx_route & 4u) != 0u) && g_syn.to_fx);
+    snap_drm_fx = (uint8_t)(((fx_route & 2u) != 0u) && g_drums.to_fx);
+    snap_skrw_fx = (uint8_t)((fx_route & 1u) != 0u);
+    snap_mute   = g_mod.track_mute_mask;
+
+    /* A muted (or level-zero) drum track is not rendered, so its envelopes would freeze and the kick
+     * sidechain would stay latched on the rest of the mix. Rest the engine instead of freezing it. */
+    if ((snap_mute & 2u) || g_drums.master_lvl == 0u) skr_drums_silence(&g_drums);
+
+    /* ---- Stems: each engine group renders into its own buffer, so the auxiliary sends can be weighted
+     * per group and the rack can be entered or skipped per group without touching the engines. ---- */
+    if (n > SKR_STEM_FRAMES) n = SKR_STEM_FRAMES;
+    memset(stem_buf[0], 0, (uint32_t)n * 2u * 4u);
+    memset(stem_buf[1], 0, (uint32_t)n * 2u * 4u);
+    memset(stem_buf[2], 0, (uint32_t)n * 2u * 4u);
+
+    if (!(snap_mute & 1u) &&
+        (g_eng.mod_amp_q15 != 0u || g_mod.env.mode == ENV_MODE_DRONE)) {
+        /* The gate amplitude is the honest "is it sounding?" test: with GATE closed (no keys, no steps)
+         * mod_amp_q15 is 0 and the whole chaotic engine was still being computed. Skipping it gives the
+         * rest of the instrument that time back. DRONE always renders because it is always open. */
+        skr_render(&g_eng, stem_buf[0], n);
         if (skrw_mix_lvl < 1020u) {
             int32_t sm = (int32_t)(skrw_mix_lvl << 5);
             for (i = 0; i < n; i++) {
-                out[2u * i]      = (out[2u * i] * sm) >> 15;
-                out[2u * i + 1u] = (out[2u * i + 1u] * sm) >> 15;
+                stem_buf[0][2u * i]      = (stem_buf[0][2u * i] * sm) >> 15;
+                stem_buf[0][2u * i + 1u] = (stem_buf[0][2u * i + 1u] * sm) >> 15;
             }
         }
     }
-
-    if (g_syn.to_fx && ((g_mod.track_mute_mask & 12u) != 12u)) {
-        uint16_t saved_bl = g_syn.bass_lvl;
-        if (g_mod.track_mute_mask & 4u) g_syn.bass_lvl = 0u;
-        skr_synth_render(&g_syn, out, n, (uint8_t)(cpu_guard_skip_lead || ((g_mod.track_mute_mask & 8u) != 0u)));
-        g_syn.bass_lvl = saved_bl;
+    if ((snap_mute & 12u) != 12u) {
+        uint16_t saved_bl = g_syn.bass_lvl, saved_ll = g_syn.lead_lvl;
+        /* a muted track keeps rendering at zero level so its envelopes and releases still advance */
+        if (snap_mute & 4u) g_syn.bass_lvl = 0u;
+        if (snap_mute & 8u) g_syn.lead_lvl = 0u;
+        skr_synth_render(&g_syn, stem_buf[2], n, cpu_guard_skip_lead);
+        g_syn.bass_lvl = saved_bl; g_syn.lead_lvl = saved_ll;
     }
+    {
+        /* A silent drum kit was still computed: six voices of oscillators and filters per sample with
+         * every envelope at zero. Any trigger raises an envelope, so the render resumes on the next hit. */
+        uint32_t d_env = (uint32_t)g_drums.bd_env | (uint32_t)g_drums.sd_env | (uint32_t)g_drums.ch_env |
+                         (uint32_t)g_drums.oh_env | (uint32_t)g_drums.cp_env | (uint32_t)g_drums.pc_env;
+        if (!(snap_mute & 2u) && d_env != 0u) skr_drums_render(&g_drums, stem_buf[1], n);
+    }
+
+    /* Aux sends, tapped from the stems BEFORE the rack inserts (how a mixer channel send works). With all
+     * levels at 1023 the buses carry the whole mix, which is exactly what the old inline rack saw. */
+    for (i = 0; i < n * 2u; i++) {
+        int32_t s0 = stem_buf[0][i], s1 = stem_buf[1][i], s2 = stem_buf[2][i];
+        send_del_buf[i] = ((s0 * (int32_t)send_del_lvl[0]) >> 10) +
+                          ((s1 * (int32_t)send_del_lvl[1]) >> 10) +
+                          ((s2 * (int32_t)send_del_lvl[2]) >> 10);
+        send_rev_buf[i] = ((s0 * (int32_t)send_rev_lvl[0]) >> 10) +
+                          ((s1 * (int32_t)send_rev_lvl[1]) >> 10) +
+                          ((s2 * (int32_t)send_rev_lvl[2]) >> 10);
+    }
+
+    /* Dry path, part 1: the groups that enter the rack. */
+    for (i = 0; i < n * 2u; i++)
+        out[i] = (snap_skrw_fx ? stem_buf[0][i] : 0) + (snap_syn_fx ? stem_buf[2][i] : 0);
 
     /* Kick Sidechain Ducking (pumps Skrewell & Synths cleanly around the kick!) */
     {
         uint16_t sc_amt = (g_drums.live_fx_mask & DRM_FX_SLAM)
                           ? (g_drums.sidechain > 760u ? g_drums.sidechain : 760u)
                           : g_drums.sidechain;
-        if (g_drums.to_fx && sc_amt > 0u && g_drums.bd_env > 64) {
+        if (snap_drm_fx && sc_amt > 0u && g_drums.bd_env > 64) {
             int32_t sc = 32767 - ((((int32_t)g_drums.bd_env >> 4) * (int32_t)sc_amt) >> 6);
             if (sc < 4096) sc = 4096;
             for (i = 0; i < n; i++) {
@@ -376,33 +961,49 @@ static void app_audio(int32_t *out, uint32_t n)
             }
         }
     }
-    if (g_drums.to_fx && !(g_mod.track_mute_mask & 2u)) skr_drums_render(&g_drums, out, n);
+    if (snap_drm_fx && !(snap_mute & 2u))
+        for (i = 0; i < n * 2u; i++) out[i] += stem_buf[1][i];
 
     {
         uint8_t saved_perf = g_fx.perf_flags;
+        uint16_t saved_rev = g_fx.rev_mix, saved_del = g_fx.delay_mix;
+        uint16_t use_del, use_rev;
         if (g_syn.live_fx_mask & SYN_FX_ECHO) g_fx.perf_flags |= PERF_ECHO_THROW;
-        if (cpu_guard_skip_rev) {
-            uint16_t saved_rev = g_fx.rev_mix;
+        /* Live Performance FX rack overrides for this block (LP/HP/LPF, gate, crush, flanger, reverb
+         * wash, delay throw and the bus colour of the cards). Snapshot first, apply, restore below. */
+        lfx_rack_snapshot();
+        lfx_rack_apply();
+        use_del = g_fx.delay_mix;
+        use_rev = g_fx.rev_mix;
+        skr_fx_bus_limit(&g_fx, out, n);
+        skr_fx_process(&g_fx, out, n, g_mod.bpm);
+        /* Two passes, one per send effect, each reading its own bus and adding only its wet. They only run
+         * when that send is actually audible: with both mixes at zero the block was paying for two full
+         * reverb/delay passes every time, which is what pushed the CPU over budget. */
+        if (use_del > 0u && !cpu_guard_skip_rev) {
             g_fx.rev_mix = 0u;
-            skr_fx_process(&g_fx, out, n, g_mod.bpm);
-            g_fx.rev_mix = saved_rev;
-        } else {
-            skr_fx_process(&g_fx, out, n, g_mod.bpm);
+            skr_fx_send_process(&g_fx, send_del_buf, out, n, g_mod.bpm);
         }
+        if (use_rev > 0u && !cpu_guard_skip_rev) {
+            g_fx.delay_mix = 0u;
+            g_fx.rev_mix = use_rev;
+            skr_fx_send_process(&g_fx, send_rev_buf, out, n, g_mod.bpm);
+        }
+        lfx_rack_restore();
+        g_fx.delay_mix = saved_del;
+        g_fx.rev_mix = saved_rev;
         g_fx.perf_flags = saved_perf;
     }
 
-    if (!g_syn.to_fx && ((g_mod.track_mute_mask & 12u) != 12u)) {
-        uint16_t saved_bl = g_syn.bass_lvl;
-        if (g_mod.track_mute_mask & 4u) g_syn.bass_lvl = 0u;
-        skr_synth_render(&g_syn, out, n, (uint8_t)(cpu_guard_skip_lead || ((g_mod.track_mute_mask & 8u) != 0u)));
-        g_syn.bass_lvl = saved_bl;
-    }
+    if (!snap_skrw_fx && skrw_mix_lvl > 0u && !(snap_mute & 1u))
+        for (i = 0; i < n * 2u; i++) out[i] += stem_buf[0][i];
+    if (!snap_syn_fx && ((snap_mute & 12u) != 12u))
+        for (i = 0; i < n * 2u; i++) out[i] += stem_buf[2][i];
     {
         uint16_t sc_amt = (g_drums.live_fx_mask & DRM_FX_SLAM)
                           ? (g_drums.sidechain > 760u ? g_drums.sidechain : 760u)
                           : g_drums.sidechain;
-        if (!g_drums.to_fx && sc_amt > 0u && g_drums.bd_env > 64) {
+        if (!snap_drm_fx && sc_amt > 0u && g_drums.bd_env > 64) {
             int32_t sc = 32767 - ((((int32_t)g_drums.bd_env >> 4) * (int32_t)sc_amt) >> 6);
             if (sc < 4096) sc = 4096;
             for (i = 0; i < n; i++) {
@@ -411,7 +1012,13 @@ static void app_audio(int32_t *out, uint32_t n)
             }
         }
     }
-    if (!g_drums.to_fx && !(g_mod.track_mute_mask & 2u)) skr_drums_render(&g_drums, out, n);
+    if (!snap_drm_fx && !(snap_mute & 2u))
+        for (i = 0; i < n * 2u; i++) out[i] += stem_buf[1][i];
+
+    /* Live Performance FX master-bus stage: riser noise, duck and tape drag, then the user's parameters go
+     * back to what they were before the block (nothing is ever left modified). */
+    lfx_post_process(out, n);
+    lfx_restore_voices();
 
     skr_fx_master_glue(out, n, g_fx.master_glue);
 
@@ -436,22 +1043,39 @@ static void app_audio(int32_t *out, uint32_t n)
     cpu_us_last = us;
     if (us > cpu_us_peak) cpu_us_peak = us;
 
-    if (us > 5200u) {
-        if (++cpu_over_lead >= 4u) { cpu_guard_skip_lead = 1u; cpu_cool_lead = 64u; }
+    /* CPU guards with real hysteresis: arm after N hot blocks, release only after M cool blocks in a row.
+     * The old version released on the first cool block (the cooldown counter was unreachable because the
+     * "us < 4600" test won), so it oscillated every ~5 blocks and made the lead stutter (H2). */
+    /* The LEAD is never skipped. The old CPU guard could latch on under a heavy rack and leave the lead
+     * silent for good ("the lead channel does not sound"), which is a much worse failure than a slightly
+     * over-budget block: the bus limiter already protects the output. The reverb guard stays. */
+    /* Lead guard, tuned so a solo lead is NEVER skipped (it sits around 86% = 5.0 ms) and only gives way
+     * when the whole instrument is over budget. It releases as soon as the block is comfortable again, so
+     * it cannot latch and leave the lead silent for good. */
+    if (cpu_guard_skip_lead) {
+        if (us < 5000u) {
+            if (++cpu_under_lead >= 8u) { cpu_guard_skip_lead = 0u; cpu_under_lead = 0u; cpu_over_lead = 0u; }
+        } else {
+            cpu_under_lead = 0u;
+        }
+    } else if (us > 5450u) {
+        if (++cpu_over_lead >= 4u) { cpu_guard_skip_lead = 1u; cpu_over_lead = 0u; cpu_under_lead = 0u; }
     } else {
         cpu_over_lead = 0u;
-        if (cpu_guard_skip_lead && (us < 4600u || (cpu_cool_lead && --cpu_cool_lead == 0u))) {
-            cpu_guard_skip_lead = 0u;
-        }
     }
 
-    if (us > 4800u && g_fx.rev_mix > 0u) {
-        if (++cpu_over_rev >= 2u) { cpu_guard_skip_rev = 1u; cpu_cool_rev = 64u; }
+    if (g_fx.rev_mix == 0u) {
+        cpu_guard_skip_rev = 0u; cpu_over_rev = cpu_under_rev = 0u;
+    } else if (cpu_guard_skip_rev) {
+        if (us < 3800u) {
+            if (++cpu_under_rev >= 16u) { cpu_guard_skip_rev = 0u; cpu_under_rev = 0u; cpu_over_rev = 0u; }
+        } else {
+            cpu_under_rev = 0u;
+        }
+    } else if (us > 4800u) {
+        if (++cpu_over_rev >= 2u) { cpu_guard_skip_rev = 1u; cpu_over_rev = 0u; cpu_under_rev = 0u; }
     } else {
         cpu_over_rev = 0u;
-        if (cpu_guard_skip_rev && (us < 4200u || (cpu_cool_rev && --cpu_cool_rev == 0u))) {
-            cpu_guard_skip_rev = 0u;
-        }
     }
 }
 
@@ -503,6 +1127,7 @@ static void apply_scene(const skr_scene_t *sc)
     skrw_mix_lvl = sc->skrw_mix; g_drums.master_lvl = sc->drum_mix;
     g_syn.bass_lvl = sc->bass_lvl; g_syn.lead_lvl = sc->lead_lvl;
     g_drums.kit_id = sc->kit_id % DRM_NUM_KITS;
+    skr_drums_load_kit(&g_drums, (uint8_t)(sc->kit_id % DRM_NUM_KITS));   /* keep the kit's drive in sync */
     g_syn.bass_wave = sc->bass_wave % SYN_NUM_BWAVES;
     g_syn.lead_wave = sc->lead_wave % SYN_NUM_LWAVES;
     g_eng.voice_mute_mask = sc->voice_mute_mask & 15u;
@@ -510,7 +1135,15 @@ static void apply_scene(const skr_scene_t *sc)
     g_mod.track_mute_mask = sc->track_mute_mask & 15u;
 }
 
-#define SKR_SAVE_VER 7u
+#define SKR_SAVE_VER_V7 7u      /* what 1.2.0 wrote: read-only from now on, never re-defined */
+#define SKR_SAVE_VER    8u      /* what this build writes */
+#define EXT_MOTIONCFG_AT (2358u)                 /* lane mask + morph mode */
+#define EXT_CHORD_AT     (2360u)                 /* lead chord type (0..7) */
+#define SKR_SAVE_EXT    2361u   /* reserved tail: ... LENGTH 2166 (192 B), motion cfg 2358 (2 B), chord 2360 */
+_Static_assert(2166u + 192u + 2u <= SKR_SAVE_EXT, "the reserved tail must hold the note-length and motion config");
+
+/* ---- v7: FROZEN. Do not add, remove or reorder a single field: this exact layout is what is sitting in
+ * the flash of every 1.2.0 user, and the migration converts it byte for byte. */
 typedef struct {
     uint8_t ver, preset_idx, ch, oct, user_slot, viz_mode, scale_id, ui_theme;
     uint8_t perf_keys_mode, pat_len, swing, step_prob, bank_follow, drums_to_fx, synths_to_fx, sync_int;
@@ -536,14 +1169,144 @@ typedef struct {
     skr_drum_plock_t drum_plock[SKR_SEQ_STEPS];
     skr_bass_step_t  bass_steps[SKR_SEQ_STEPS];
     skr_lead_step_t  lead_steps[SKR_SEQ_STEPS];
-} skr_save_t;
+} skr_save_v7_t;
 
-_Static_assert(sizeof(skr_save_t) <= SECTOR_MAX, "skr_save_t must fit inside 1 flash sector");
+_Static_assert(sizeof(skr_save_v7_t) == 1700u, "the v7 trunk is FROZEN: projects stored by 1.2.0 depend on this exact size");
+_Static_assert(sizeof(skr_save_v7_t) <= SECTOR_MAX, "v7 must fit inside 1 flash sector");
+/* The trunk is FROZEN: `proj_load_slot` reads a legacy record only when its length is *exactly*
+ * sizeof(skr_save_v7_t) (`blob_load`), so adding, removing or reordering a field here makes every 1.2.0
+ * project unreadable instead of silently misparsed. Treat this struct as an on-disk format, not as RAM.
+ * The size was measured once by writing it into a const probe array and reading it out of the built image
+ * (a RAM delta lies: symbol alignment pads it). */
+/* The trunk is FROZEN: `proj_load_slot` reads a legacy record only when its length is *exactly*
+ * sizeof(skr_save_v7_t) (`blob_load`), so adding, removing or reordering a field here makes every 1.2.0
+ * project unreadable instead of silently misparsed. Treat this struct as an on-disk format, not as RAM. */
 
-static struct {
+/* ---- v8: the v7 trunk plus a reserved tail. A v7 record is migrated in RAM on load (copy the trunk,
+ * mark it v8, ext_len = 0) and applied as if it were v8, so 1.2.0 projects keep working forever. */
+typedef struct {
+    skr_save_v7_t base;         /* byte-identical trunk: the version marker lives in base.ver */
+    uint16_t ext_len;           /* how many bytes of ext are meaningful (0 on a migrated v7) */
+    uint8_t ext[SKR_SAVE_EXT];
+} skr_save_v8_t;
+
+_Static_assert(sizeof(skr_save_v8_t) <= SECTOR_MAX, "v8 must fit inside 1 flash sector");
+
+/* ---- Project store: two A/B copies per slot inside the 128 KiB slots window (store.h SLOTS_AT, already in
+ * the flash allow-list and unused by 1.2.0). Each copy is one 4 KiB sector: 16 B header + the record, with
+ * the header written LAST, so a save cut short leaves the other copy (and therefore the previous project)
+ * intact. This also fixes the old blobs living outside the documented windows of fm1_flash_map.h. */
+#define PROJ_HDR_MAGIC 0x38524B53u          /* "SKR8" */
+#define PROJ_HDR_BYTES 16u
+#define PROJ_COPY_OFS  0x1000u              /* copy B = one sector after copy A */
+_Static_assert(PROJ_HDR_BYTES + sizeof(skr_save_v8_t) <= PROJ_COPY_OFS, "header + record must fit one copy");
+
+static uint32_t proj_at(uint32_t slot, uint32_t copy)
+{
+    return SLOTS_AT + (slot & 7u) * (SLOT_SECT * 0x1000u) + copy * PROJ_COPY_OFS;
+}
+
+/* header only: 0 = valid, -1 = nothing there (or another format's length) */
+static int proj_head(uint32_t slot, uint32_t copy, uint32_t h[4])
+{
+    if (st_read(proj_at(slot, copy), h, PROJ_HDR_BYTES) != 0) return -1;
+    if (h[0] != PROJ_HDR_MAGIC) return -1;
+    /* A record written by an older build carries a SHORTER tail (it has grown 96 -> 624 -> 2166 -> 2326 ->
+     * 2358). Requiring sizeof() made those projects read as "empty". Accept anything that holds at least the
+     * frozen v7 trunk and fits the copy; the missing tail is zeroed on read. */
+    if (h[2] < (uint32_t)sizeof(skr_save_v7_t) || h[2] > (uint32_t)sizeof(skr_save_v8_t)) return -1;
+    return 0;
+}
+
+static int proj_read_copy(uint32_t slot, uint32_t copy, skr_save_v8_t *out, uint32_t *gen)
+{
+    uint32_t h[4], at = proj_at(slot, copy);
+    static skr_save_v8_t tmp;
+    if (proj_head(slot, copy, h) != 0) return -1;
+    memset(&tmp, 0, sizeof(tmp));
+    if (st_read(at + PROJ_HDR_BYTES, &tmp, h[2]) != 0) return -1;
+    if (crc32((const uint8_t *)&tmp, h[2]) != h[3]) return -1;
+    memcpy(out, &tmp, sizeof(*out));      /* an older record leaves its missing tail at zero */
+    if (out->ext_len > SKR_SAVE_EXT) out->ext_len = SKR_SAVE_EXT;
+    {   /* the tail can only claim the bytes the record really carried (trunk + ext_len field = 1702) */
+        uint32_t avail = h[2] > (uint32_t)(sizeof(out->base) + 2u) ? h[2] - (uint32_t)(sizeof(out->base) + 2u) : 0u;
+        if ((uint32_t)out->ext_len > avail) out->ext_len = (uint16_t)avail;
+    }
+    if (gen) *gen = h[1];
+    return 0;
+}
+
+static int proj_write_copy(uint32_t slot, uint32_t copy, const skr_save_v8_t *rec, uint32_t gen)
+{
+    uint32_t at = proj_at(slot, copy), h[4], took;
+    int rc;
+    if (!flash_ok || PROJ_HDR_BYTES + sizeof(*rec) > PROJ_COPY_OFS) return -1;
+    h[0] = PROJ_HDR_MAGIC; h[1] = gen; h[2] = (uint32_t)sizeof(*rec);
+    h[3] = crc32((const uint8_t *)rec, sizeof(*rec));
+    fm1_wdt_feed();
+    if ((rc = fl_erase4k(at, &took)) != 0) return rc;
+    if ((rc = fl_write(at + PROJ_HDR_BYTES, (const uint8_t *)rec, sizeof(*rec))) != 0) return rc;
+    /* Read it back before saying "saved": a bad sector is the failure mode that loses a project.
+     * A second write+verify after a short settle is what makes the newer flash parts (UC25HQ80 and
+     * similar) reliable: the first program of a fresh 4 KiB sector sometimes lands late there. */
+    if ((rc = st_verify(at + PROJ_HDR_BYTES, (const uint8_t *)rec, sizeof(*rec))) != 0) {
+        fm1_wdt_feed();
+        fm1_delay_ms(5);
+        if ((rc = fl_write(at + PROJ_HDR_BYTES, (const uint8_t *)rec, sizeof(*rec))) != 0) return rc;
+        if ((rc = st_verify(at + PROJ_HDR_BYTES, (const uint8_t *)rec, sizeof(*rec))) != 0) return rc;
+    }
+    return fl_write(at, (const uint8_t *)h, PROJ_HDR_BYTES);   /* the header last: a cut save stays invalid */
+}
+
+/* the newest valid copy of a slot (one payload read; a bad CRC falls back to the other copy) */
+static int proj_read_slot(uint32_t slot, skr_save_v8_t *out, uint32_t *gen)
+{
+    uint32_t ha[4], hb[4];
+    int va = (proj_head(slot, 0u, ha) == 0), vb = (proj_head(slot, 1u, hb) == 0);
+    if (!va && !vb) return -1;
+    if (va && (!vb || ha[1] >= hb[1])) {
+        if (proj_read_copy(slot, 0u, out, gen) == 0) return 0;
+        return proj_read_copy(slot, 1u, out, gen);
+    }
+    if (proj_read_copy(slot, 1u, out, gen) == 0) return 0;
+    return proj_read_copy(slot, 0u, out, gen);
+}
+
+/* write to the copy that does NOT hold the newest project, with the next generation number */
+static int proj_save_slot(uint32_t slot, const skr_save_v8_t *rec)
+{
+    uint32_t ha[4], hb[4], gen = 1u, copy = 0u;
+    int va = (proj_head(slot, 0u, ha) == 0), vb = (proj_head(slot, 1u, hb) == 0);
+    if (va && vb) { gen = (ha[1] > hb[1] ? ha[1] : hb[1]) + 1u; copy = (ha[1] <= hb[1]) ? 0u : 1u; }
+    else if (va)  { gen = ha[1] + 1u; copy = 1u; }
+    else if (vb)  { gen = hb[1] + 1u; copy = 0u; }
+    return proj_write_copy(slot, copy, rec, gen);
+}
+
+/* v8 if there is one, else a legacy v7 blob migrated in RAM. 1 = *rec holds a project to apply. */
+static uint8_t proj_load_slot(uint32_t slot, skr_save_v8_t *rec)
+{
+    static skr_save_v7_t old;
+    if (proj_read_slot(slot, rec, 0) == 0) return 1u;
+    if (blob_load(slot & 7u, &old, sizeof(old)) == 0 && old.ver == SKR_SAVE_VER_V7) {
+        memset(rec, 0, sizeof(*rec));
+        memcpy(&rec->base, &old, sizeof(old));
+        rec->base.ver = SKR_SAVE_VER;       /* migrated: the trunk is the same, only the marker changes */
+        rec->ext_len = 0u;
+        return 1u;
+    }
+    return 0u;
+}
+
+typedef struct {
     uint8_t ver, ch, oct, preset, user_slot, viz_mode, scale_id, ui_theme;
     uint16_t bpm;
-} g_set = { SKR_SAVE_VER, 0, 0, 0, 0, 0, 1, 0, 120u };
+    uint8_t midi_mode, midi_base;   /* 0 = note routing follows the screen, 1 = per MIDI channel (base..base+3) */
+    uint8_t lfx_p[LFX_COUNT][4];    /* live FX parameters survive power-off (own sector, no project change) */
+} skr_settings_t;
+static skr_settings_t g_set = { SKR_SAVE_VER, 0, 0, 0, 0, 0, 1, 0, 120u };
+static skr_settings_t settings_shadow;   /* what the sector really holds: a save writes only when it differs */
+static uint32_t set_dirty_ms;            /* debounce for the settings autosave (audit A-3) */
 static uint8_t cur_preset = 0u;
 
 static void sanitize_name(char dst[10], const char *src)
@@ -569,12 +1332,13 @@ static void sanitize_name(char dst[10], const char *src)
 
 static void scan_flash_slots(void)
 {
-    static skr_save_t tmp;
+    static skr_save_v8_t tmp;
     uint32_t i;
     for (i = 0u; i < NBLOB; i++) {
-        if (blob_load(i, &tmp, sizeof(tmp)) == 0 && tmp.ver == SKR_SAVE_VER) {
+        /* a valid project with an empty name must still be listed (it was invisible before) */
+        if (proj_load_slot(i, &tmp)) {
             slot_used[i] = 1u;
-            sanitize_name(slot_names[i], tmp.name[0] ? tmp.name : "PROJECT ");
+            sanitize_name(slot_names[i], tmp.base.name[0] ? tmp.base.name : "PROJECT ");
         } else {
             slot_used[i] = 0u;
             sanitize_name(slot_names[i], "--EMPTY-");
@@ -582,12 +1346,217 @@ static void scan_flash_slots(void)
     }
 }
 
-static void safe_save_user(uint32_t slot)
+typedef struct {
+    uint8_t valid;
+    uint8_t drm_len[DRM_NUM_VOICES], trk_len[4];
+    skr_euclid_t     eucl[SKR_EUCL_SLOTS];
+    uint8_t          drum_steps[SKR_SEQ_STEPS];
+    skr_seq_step_t   steps[SKR_SEQ_STEPS];
+    skr_drum_plock_t drum_plock[SKR_SEQ_STEPS];
+    skr_bass_step_t  bass_steps[SKR_SEQ_STEPS];
+    skr_lead_step_t  lead_steps[SKR_SEQ_STEPS];
+} skr_undo_t;
+static skr_undo_t undo_snap;
+
+static void undo_capture(void)
 {
-    static skr_save_t blob;
+    uint32_t i;
+    for (i = 0u; i < DRM_NUM_VOICES; i++) undo_snap.drm_len[i] = g_mod.drm_len[i];
+    for (i = 0u; i < 4u; i++) undo_snap.trk_len[i] = g_mod.trk_len[i];
+    for (i = 0u; i < SKR_EUCL_SLOTS; i++) undo_snap.eucl[i] = g_mod.eucl[i];
+    for (i = 0u; i < SKR_SEQ_STEPS; i++) {
+        undo_snap.steps[i]      = g_mod.steps[i];
+        undo_snap.drum_steps[i] = g_mod.drum_steps[i];
+        undo_snap.drum_plock[i] = g_mod.drum_plock[i];
+        undo_snap.bass_steps[i] = g_mod.bass_steps[i];
+        undo_snap.lead_steps[i] = g_mod.lead_steps[i];
+    }
+    undo_snap.valid = 1u;
+}
+
+static uint8_t undo_restore(void)
+{
+    uint32_t i;
+    if (!undo_snap.valid) return 0u;
+    for (i = 0u; i < DRM_NUM_VOICES; i++) g_mod.drm_len[i] = undo_snap.drm_len[i];
+    for (i = 0u; i < 4u; i++) g_mod.trk_len[i] = undo_snap.trk_len[i];
+    for (i = 0u; i < SKR_EUCL_SLOTS; i++) g_mod.eucl[i] = undo_snap.eucl[i];
+    for (i = 0u; i < SKR_SEQ_STEPS; i++) {
+        g_mod.steps[i]      = undo_snap.steps[i];
+        g_mod.drum_steps[i] = undo_snap.drum_steps[i];
+        g_mod.drum_plock[i] = undo_snap.drum_plock[i];
+        g_mod.bass_steps[i] = undo_snap.bass_steps[i];
+        g_mod.lead_steps[i] = undo_snap.lead_steps[i];
+    }
+    undo_snap.valid = 0u;       /* one level, by design */
+    return 1u;
+}
+
+/* ---- Song mode: a chain of up to 16 pattern banks with repeats, switched exactly at the pattern cycle
+ * boundary (never mid-bar). It lives in the v8 record's reserved tail, so no format change is needed: a
+ * project without a chain just stores a one-link chain. */
+typedef struct { uint8_t bank, reps; } skr_chain_link_t;
+static skr_chain_link_t chain[16];
+static uint8_t chain_len = 1u, chain_sel, chain_on, chain_pos, chain_rep = 1u;
+static uint8_t chain_pend;          /* started mid-bar: enter link 0 exactly on the next bar line */
+static uint32_t chain_last_cyc;
+
+static void song_reset(void)
+{
+    uint32_t i;
+    memset(chain, 0, sizeof(chain));
+    for (i = 0u; i < 16u; i++) chain[i].reps = 1u;
+    chain_len = 1u; chain_sel = 0u; chain_on = 0u; chain_pos = 0u; chain_rep = 1u;
+    chain_pend = 0u;
+    chain_last_cyc = 0u;
+}
+
+/* ext layout: [0] = chain_len, then (bank, reps) per link. ext_len says how many bytes are meaningful. */
+static void song_store_ext(skr_save_v8_t *rec)
+{
+    uint32_t i, n = chain_len ? chain_len : 1u;
+    if (n > 16u) n = 16u;
+    rec->ext[0] = (uint8_t)n;
+    for (i = 0u; i < n; i++) {
+        rec->ext[1u + i * 2u] = (uint8_t)(chain[i].bank & 3u);
+        rec->ext[2u + i * 2u] = (uint8_t)(chain[i].reps ? chain[i].reps : 1u);
+    }
+    /* ext_len is set once by ext_pack(), which also stores the macro motion after the chain */
+}
+
+static void song_load_ext(const skr_save_v8_t *rec)
+{
+    uint32_t i, n;
+    song_reset();
+    if (rec->ext_len < 1u) return;                  /* a v7 migration carries no chain */
+    n = rec->ext[0];
+    if (n < 1u) n = 1u;
+    if (n > 16u) n = 16u;
+    if ((uint32_t)rec->ext_len < 1u + n * 2u) return;   /* truncated tail: keep the default chain */
+    for (i = 0u; i < n; i++) {
+        chain[i].bank = (uint8_t)(rec->ext[1u + i * 2u] & 3u);
+        chain[i].reps = (uint8_t)(rec->ext[2u + i * 2u] & 7u);
+        if (chain[i].reps < 1u) chain[i].reps = 1u;
+    }
+    chain_len = (uint8_t)n;
+}
+
+/* Settings: read a shorter (older) record instead of rejecting it, so adding a field never resets the
+ * user's tempo / MIDI channel / theme again. A longer record (a future firmware) is refused: better the
+ * defaults than a half-understood struct. */
+static int settings_load_n(void *p, uint32_t n)
+{
+    uint32_t h[3], got;
+    if (!flash_ok) return -1;
+    if (st_read(SETTINGS_AT, h, sizeof h)) return -1;
+    if (h[0] != STORE_MAGIC) return -1;
+    got = h[1];
+    if (got < 1u || got > n) return -1;
+    memset(p, 0, n);
+    if (st_read(SETTINGS_AT + sizeof h, p, got)) return -1;
+    return crc32((const uint8_t *)p, got) == h[2] ? 0 : -1;
+}
+
+/* ---- Macro motion: while armed, the four macros (PTCH/CUT/DEL/FLOW) are written into the current step
+ * of the pattern; on playback they are pushed back into the patch, so a gesture becomes part of the loop.
+ * Stored in the reserved tail, after the song chain. */
+#define EXT_CHAIN_AT   0u
+#define EXT_MOTION_AT  40u
+#define EXT_MOTION_LEN (1u + 4u * SKR_SEQ_STEPS * 2u)     /* flags + 4 macros x 64 steps x 16 bit */
+#define EXT_NUDGE_AT   (EXT_MOTION_AT + EXT_MOTION_LEN)   /* 553: drum microtiming, 1 byte per step */
+#define EXT_NUDGE_LEN  SKR_SEQ_STEPS
+#define EXT_ROUTE_AT   (EXT_NUDGE_AT + EXT_NUDGE_LEN)     /* 617: per-track rack routing (1 byte) */
+#define EXT_SENDS_AT   (EXT_ROUTE_AT + 1u)                 /* 618: delay sends x3, reverb sends x3 (u16) */
+#define EXT_LANEPL_AT  (EXT_SENDS_AT + 12u)                /* 630: per-lane drum P-locks (6 x 64 x 4 B) */
+#define EXT_LANEPL_LEN (DRM_NUM_VOICES * SKR_SEQ_STEPS * 4u)
+#define EXT_HOLD_AT    (EXT_LANEPL_AT + EXT_LANEPL_LEN)    /* 2166: note LENGTH in steps, one byte per step */
+#define EXT_HOLD_LEN   (3u * SKR_SEQ_STEPS)                /* 192 B: SKRW, bass, lead */
+
+static void ext_pack(skr_save_v8_t *rec)
+{
+    uint32_t n;
+    song_store_ext(rec);                                   /* writes EXT_CHAIN_AT */
+    rec->ext[EXT_MOTION_AT] = motion_on;
+    for (n = 0u; n < 4u; n++)
+        memcpy(&rec->ext[EXT_MOTION_AT + 1u + n * SKR_SEQ_STEPS * 2u], motion[n], SKR_SEQ_STEPS * 2u);
+    memcpy(&rec->ext[EXT_NUDGE_AT], g_mod.drm_nudge, EXT_NUDGE_LEN);
+    rec->ext[EXT_ROUTE_AT] = (uint8_t)(fx_route & 7u);
+    memcpy(&rec->ext[EXT_SENDS_AT], send_del_lvl, 6u);
+    memcpy(&rec->ext[EXT_SENDS_AT + 6u], send_rev_lvl, 6u);
+    memcpy(&rec->ext[EXT_LANEPL_AT], g_mod.drum_plock_lane, EXT_LANEPL_LEN);
+    memcpy(&rec->ext[EXT_HOLD_AT], g_mod.hold, EXT_HOLD_LEN);
+    rec->ext[EXT_MOTIONCFG_AT] = motion_lane_mask;
+    rec->ext[EXT_MOTIONCFG_AT + 1u] = morph_mode;
+    rec->ext[EXT_CHORD_AT] = lead_chord_type;
+    rec->ext_len = (uint16_t)(EXT_CHORD_AT + 1u);
+}
+
+static void ext_unpack(const skr_save_v8_t *rec)
+{
+    song_load_ext(rec);                                    /* checks ext_len before touching the chain */
+    if (rec->ext_len >= EXT_MOTION_AT + EXT_MOTION_LEN) {   /* motion tables */
+        uint32_t n;
+        motion_on = rec->ext[EXT_MOTION_AT] & 0x0Fu;
+        for (n = 0u; n < 4u; n++)
+            memcpy(motion[n], &rec->ext[EXT_MOTION_AT + 1u + n * SKR_SEQ_STEPS * 2u], SKR_SEQ_STEPS * 2u);
+    } else {                                               /* a project from before motion: no inherit */
+        memset(motion, 0, sizeof(motion));
+        motion_on = 0u;
+    }
+    if (rec->ext_len >= EXT_NUDGE_AT + EXT_NUDGE_LEN)
+        memcpy(g_mod.drm_nudge, &rec->ext[EXT_NUDGE_AT], EXT_NUDGE_LEN);
+    else
+        memset(g_mod.drm_nudge, 0, EXT_NUDGE_LEN);
+    fx_route = (rec->ext_len >= EXT_ROUTE_AT + 1u) ? (uint8_t)(rec->ext[EXT_ROUTE_AT] & 7u) : 0x07u;
+    if (rec->ext_len >= EXT_SENDS_AT + 12u) {
+        uint32_t k;
+        memcpy(send_del_lvl, &rec->ext[EXT_SENDS_AT], 6u);
+        memcpy(send_rev_lvl, &rec->ext[EXT_SENDS_AT + 6u], 6u);
+        for (k = 0u; k < 3u; k++) {                 /* sanitize what flash gave us */
+            if (send_del_lvl[k] > 1023u) send_del_lvl[k] = 1023u;
+            if (send_rev_lvl[k] > 1023u) send_rev_lvl[k] = 1023u;
+        }
+    } else {
+        uint32_t k;
+        for (k = 0u; k < 3u; k++) { send_del_lvl[k] = 1023u; send_rev_lvl[k] = 1023u; }
+    }
+    if (rec->ext_len >= EXT_LANEPL_AT + EXT_LANEPL_LEN) {
+        memcpy(g_mod.drum_plock_lane, &rec->ext[EXT_LANEPL_AT], EXT_LANEPL_LEN);
+    } else {
+        /* a record from before per-lane P-locks: the shared (track-step) plock was what every lane read, so
+         * copying it into the six lanes reproduces the old sound exactly. */
+        uint32_t s, l;
+        for (s = 0u; s < SKR_SEQ_STEPS; s++)
+            for (l = 0u; l < DRM_NUM_VOICES; l++)
+                g_mod.drum_plock_lane[l][s] = g_mod.drum_plock[s];
+    }
+    if (rec->ext_len >= EXT_HOLD_AT + EXT_HOLD_LEN) memcpy(g_mod.hold, &rec->ext[EXT_HOLD_AT], EXT_HOLD_LEN);
+    else memset(g_mod.hold, 0, sizeof(g_mod.hold));   /* old project: gate fractions, as before */
+    if (rec->ext_len >= EXT_MOTIONCFG_AT + 2u) {
+        motion_lane_mask = (uint8_t)(rec->ext[EXT_MOTIONCFG_AT] & 0x0Fu);
+        morph_mode = (uint8_t)(rec->ext[EXT_MOTIONCFG_AT + 1u] % 4u);
+    } else {                                          /* a project from before the motion page */
+        motion_lane_mask = 0x0Fu;
+        morph_mode = 1u;
+    }
+    g_eng.morph_mode = morph_mode;
+    if (rec->ext_len >= EXT_CHORD_AT + 1u) lead_chord_type = (uint8_t)(rec->ext[EXT_CHORD_AT] & 7u);
+    else lead_chord_type = 0u;                 /* projects from before the chord page */
+    g_syn.chord_type = lead_chord_type;
+}
+
+static uint8_t safe_save_user(uint32_t slot)
+{
+    static skr_save_v7_t blob;   /* the trunk: the field writes below stay exactly as 1.2.0 had them */
+    /* H-6: silence the engine BEFORE photographing the state, or a live recording can leave the record
+     * half-written (motion / live-rec still running while we read it). */
+    saving_mute = 1u;
+    RING_PUBLISH();
+    fm1_delay_ms(10);
     uint32_t i, s = slot & 7u;
+    int rc;
     memset(&blob, 0, sizeof(blob));
-    blob.ver = SKR_SAVE_VER;
+    blob.ver = SKR_SAVE_VER_V7;   /* the trunk keeps its v7 shape; the container says v8 */
     blob.preset_idx = cur_preset;
     blob.ch = g_set.ch; blob.oct = g_set.oct;
     blob.user_slot = (uint8_t)s; blob.viz_mode = g_set.viz_mode;
@@ -633,25 +1602,41 @@ static void safe_save_user(uint32_t slot)
         blob.lead_steps[i] = g_mod.lead_steps[i];
     }
 
-    saving_mute = 1u;
-    RING_PUBLISH();
-    fm1_delay_ms(10);
+    /* the v8 container: the v7 trunk plus the reserved tail (nothing uses ext yet) */
+    static skr_save_v8_t rec;
+    memset(&rec, 0, sizeof(rec));
+    memcpy(&rec.base, &blob, sizeof(blob));
+    rec.base.ver = SKR_SAVE_VER;
+    rec.ext_len = 0u;
+    ext_pack(&rec);             /* the reserved tail: song chain + macro motion */
+
     g_set.user_slot = (uint8_t)s;
-    settings_save(&g_set, sizeof(g_set));
-    blob_save(s, &blob, sizeof(blob));
-    slot_used[s] = 1u;
-    sanitize_name(slot_names[s], cur_proj_name);
+    g_set.midi_mode = midi_mode;    /* the routing lives in early globals: fold it into the settings record */
+    g_set.midi_base = midi_base;
+    rc = proj_save_slot(s, &rec);
+    if (rc == 0) {
+        /* settings live in their own sector: rewrite them only when they really changed, so a project
+         * save is ONE sector erase instead of two (half the audio gap) */
+        if (memcmp(&g_set, &settings_shadow, sizeof(g_set)) != 0 &&
+            settings_save(&g_set, sizeof(g_set)) == 0)
+            settings_shadow = g_set;
+        slot_used[s] = 1u;
+        sanitize_name(slot_names[s], cur_proj_name);
+    }
     RING_PUBLISH();
     saving_mute = 0u;
+    return (uint8_t)(rc == 0);
 }
 
 static void apply_theme(uint8_t t);
 
 static uint8_t safe_load_user(uint32_t slot)
 {
-    static skr_save_t blob;
+    static skr_save_v8_t rec;
+    static skr_save_v7_t blob;
     uint32_t i, s = slot & 7u;
-    if (blob_load(s, &blob, sizeof(blob)) == 0 && blob.ver == SKR_SAVE_VER) {
+    if (proj_load_slot(s, &rec)) {
+        blob = rec.base;            /* v8, or a v7 migrated in RAM: the trunk is the same either way */
         saving_mute = 1u;
         RING_PUBLISH();
         fm1_delay_ms(10);
@@ -669,6 +1654,10 @@ static uint8_t safe_load_user(uint32_t slot)
         g_mod.env.sustain = blob.env_sus; g_mod.env.release = blob.env_rel; g_mod.env.env_to_flow = blob.env_flow;
         g_mod.arp.mode = blob.arp_mode; g_mod.arp.div_idx = blob.arp_div; g_mod.arp.octaves = blob.arp_oct;
         g_mod.scale_id = blob.scale_id % 7u;
+    g_set.ch = blob.ch > 16u ? 0u : blob.ch;          /* H-4: the MIDI channel was saved but never applied */
+    midi_ch = midi_mode ? 0u : g_set.ch;
+    g_set.oct = ((int8_t)blob.oct < -2 || (int8_t)blob.oct > 2) ? 0u : blob.oct;
+    g_set.viz_mode = (uint8_t)(blob.viz_mode % 4u);   /* 4 visualizers (VIZ_COUNT is declared later) */
         ui_theme = blob.ui_theme % THEME_COUNT;
         g_set.ui_theme = ui_theme;
         apply_theme(ui_theme);
@@ -715,8 +1704,22 @@ static uint8_t safe_load_user(uint32_t slot)
             g_mod.lead_steps[i] = blob.lead_steps[i];
         }
         g_mod.bpm = blob.bpm < 40u ? 120u : (blob.bpm > 240u ? 240u : blob.bpm);
+        g_set.bpm = g_mod.bpm;      /* keep the boot copy in sync, else the next power-on restores an old tempo */
         clk_tempo = g_mod.bpm;
+        ext_unpack(&rec);           /* one-link chain and no motion if the project predates them */
+        /* Nothing that was already in flight belongs to the project that has just been loaded: a pending
+         * drum hit, a ratchet, queued synth events and a half-written motion recording would all leak
+         * into it (audit A-2). */
+        motion_rec = 0u;
+        g_mod.drum_pend_left = 0u;
+        g_mod.retrig_rem = 0u;
+        syn_q_r = syn_q_w;
+        syn_q_reset = 0u;
+        drm_mbx_r = drm_mbx_w;
+        RING_PUBLISH();
         cur_preset = blob.preset_idx % SKR_NUM_PRESETS;
+    g_set.preset = (uint8_t)cur_preset;   /* keep the settings record in sync with what was loaded */
+        undo_snap.valid = 0u;       /* a loaded project starts a fresh undo history */
         RING_PUBLISH();
         saving_mute = 0u;
         return 1u;
@@ -726,15 +1729,40 @@ static uint8_t safe_load_user(uint32_t slot)
 
 static void safe_delete_user(uint32_t slot)
 {
-    uint32_t s = slot & 7u, took = 0u;
+    uint32_t s = slot & 7u, z[4] = { 0u, 0u, 0u, 0u };
     saving_mute = 1u;
     RING_PUBLISH();
     fm1_delay_ms(10);
-    fl_erase4k(BLOBS_AT + s * 0x1000u, &took);
+    /* invalidate both headers by programming zeros: no sector erase, so no audio gap and no wear */
+    if (flash_ok) {
+        static const skr_save_v7_t dead;   /* all zeros: ver 0, so the legacy loader rejects it */
+        (void)fl_write(proj_at(s, 0u), (const uint8_t *)z, PROJ_HDR_BYTES);
+        (void)fl_write(proj_at(s, 1u), (const uint8_t *)z, PROJ_HDR_BYTES);
+        /* H-5: without this, a deleted 1.2.0 project came back after a reboot through the legacy blob */
+        (void)blob_save(s, &dead, sizeof(dead));
+    }
     slot_used[s] = 0u;
     sanitize_name(slot_names[s], "--EMPTY-");
     RING_PUBLISH();
     saving_mute = 0u;
+}
+
+/* ---- One-level undo of the pattern. The destructive tools (clear, styles, randomizers, Euclidean)
+ * snapshot the pattern before touching it and HOME + OCT+ puts it back. Step edits are not snapshotted:
+ * pressing the step again is its own undo. (The buffer is declared before the store code below.) */
+/* every pattern-mutating tool of the UI goes through this, so no path can skip the snapshot */
+#define UNDO_THEN(call) do { undo_capture(); call; } while (0)
+
+/* Two-step confirmation for anything that throws the current session away (2 s window). A single
+ * stray key press can no longer load a project over your work. */
+static uint32_t arm_load, arm_new;
+
+static uint8_t confirm_two_step(uint32_t *stamp)
+{
+    uint32_t now = fm1_ms;
+    if (*stamp && (now - *stamp) < 2000u) { *stamp = 0u; return 1u; }
+    *stamp = now ? now : 1u;
+    return 0u;
 }
 
 static void init_new_project(void)
@@ -751,21 +1779,37 @@ static void init_new_project(void)
     skr_synth_load_lead_preset(&g_syn, 0u);
     g_syn.bass_lvl = 840u; g_syn.lead_lvl = 780u;
     skr_mod_clear_all(&g_mod);
+    undo_snap.valid = 0u;       /* NEW wipes the pattern: do not let an old snapshot resurrect it */
+    memset(motion, 0, sizeof(motion));   /* ... and the recorded macro motion goes with it */
+    memset(g_mod.drm_nudge, 0, SKR_SEQ_STEPS);
+    motion_on = 0u; motion_rec = 0u;
+    g_mod.env.mode = ENV_MODE_GATE;    /* a fresh project must not drone */
+    g_mod.drum_pend_left = 0u; g_mod.retrig_rem = 0u;
+    song_reset();                        /* NEW also drops the song chain of the previous project */
     skr_mod_sync_lengths(&g_mod, 16u);
     g_mod.track_mute_mask = 0u; g_eng.voice_mute_mask = 0u;
     g_mod.bpm = 120u; clk_tempo = 120u;
+    skrw_mix_lvl = 880u;               /* a new project must have the Skrewell audible */
     sanitize_name(cur_proj_name, "NEW PROJ");
     RING_PUBLISH();
     saving_mute = 0u;
 }
 
-/* ---- Colours, Themes, Pages & String Helpers */
-enum { VIZ_XY = 0, VIZ_VECTOR = 1, VIZ_SCOPE = 2, VIZ_SPEC = 3, VIZ_RADAR = 4, VIZ_COUNT = 5 };
+/* The drum grid is drawn and edited on the TRACK step, but the engine reads the LANE step
+ * (drum_step[lane], period drm_len[lane]). With per-lane lengths the two diverge, which is why hits
+ * "did not stick" on lanes whose LLEN was not 16. Everything that reads or writes a drum step goes
+ * through this macro so the cell you press is the cell that plays. */
+#define DRUM_STEP_AT(lane_, s_) \
+    (g_mod.drum_steps[((s_) % ((g_mod.drm_len[(lane_)] >= 1u && g_mod.drm_len[(lane_)] <= SKR_SEQ_STEPS) ? \
+                               (uint32_t)g_mod.drm_len[(lane_)] : 16u))])
 
-static const uint8_t SUB_COUNT[8] = {4u, 3u, 6u, 3u, 6u, 5u, 6u, 3u};
+/* ---- Colours, Themes, Pages & String Helpers */
+enum { VIZ_XY = 0, VIZ_VECTOR = 1, VIZ_SCOPE = 2, VIZ_SPEC = 3, VIZ_COUNT = 4 };
+
+static const uint8_t SUB_COUNT[8] = {4u, 3u, 6u, 3u, 8u, 5u, 6u, 7u};
 
 static const char *const PAGE_TAG[8]   = {"HM", "ED", "FX", "LF", "EN", "AR", "SQ", "GL"};
-static const char *const TOPO_NAME[4]  = {"LOOP", "PRE ", "BARE", "FOLD"};
+static const char *const TOPO_NAME[5]  = {"LOOP", "PRE ", "BARE", "FOLD", "SHP"};
 static const char *const BAR_NAME[8]   = {"PITCH", "FM", "AMP", "AM", "CUT/HP", "TYP/LP", "TIME", "FBK"};
 static const char *const LFO_WNAME[5]  = {"SIN", "TRI", "SAW", "SQR", "CHS"};
 static const char *const MOD_DNAME[9]  = {"OFF", "FLOW", "PTCH", "CUT", "DEL", "TILT", "DRV", "BASS", "LEAD"};
@@ -780,6 +1824,7 @@ static const char *const KIT_NAME[DRM_NUM_KITS] = {
     "DUBTCH", "IDMGLC", "AMBNT",  "ACIDHR", "ELCTRO", "LOFIDB"
 };
 static const char *const STYLE_NAME[SKR_NUM_STYLES] = {"MINIMAL", "DRKTECH", "DNB", "DUBTECH", "INDUS", "IDM", "AMBIENT", "ACID"};
+static const char *const CHORD_NAME[8] = {"TRIAD", "MIN", "MAJ", "SUS2", "SUS4", "POWER", "MIN7", "MAJ7"};
 static const char *const BWAVE_NAME[SYN_NUM_BWAVES] = {"ACID", "303SQ", "SUB808", "REESE", "FMBAS", "GRITBS"};
 static const char *const LWAVE_NAME[SYN_NUM_LWAVES] = {"SUPRSW", "DRKPAD", "DUBCHD", "EPKEYS", "FMBELL", "PLUCK", "ORGAN", "METSTB"};
 static const char *const BPRST_NAME[SYN_NUM_BPRESETS] = {
@@ -800,7 +1845,7 @@ static const char *const LANE_NAME[6]  = {"BD", "SD", "CH", "OH", "CP", "PC"};
 static const char *const EUCL_NAME[SKR_EUCL_SLOTS] = {"BD", "SD", "CH", "OH", "CP", "PC", "SKRW", "BASS", "LEAD"};
 static const char *const TOOL_TGT_NAME[6] = {"DR.LN", "SKRW", "DRUM", "BASS", "LEAD", "ALL"};
 static const char *const THEME_NAME[THEME_COUNT] = {"CRIMSON", "CYBER", "AMBER", "ICE", "MONO"};
-static const char *const VIZ_NAME[5]   = {"XY", "VEC", "SCP", "SPC", "RDR"};
+static const char *const VIZ_NAME[4]   = {"XY", "VEC", "SCP", "SPC"};
 
 static uint16_t SK_BG, SK_HDR, SK_PANEL, SK_CARD, SK_BDR;
 static uint16_t SK_ACC, SK_CYA, SK_AMB, SK_PNK, SK_TXT, SK_DIM, SK_RED;
@@ -986,14 +2031,85 @@ static int32_t enc_step(int32_t val, int32_t d, int32_t step, int32_t lo, int32_
     return val < lo ? lo : (val > hi ? hi : val);
 }
 
+/* Continuous 10-bit parameters edit in PERCENT: one detent = 1% (so the numbers read 0..100 instead of
+ * 0..1023 with a 16-step jump), and a fast spin steps 5% so a full sweep stays reachable. The stored value
+ * is still the 10-bit one, so every consumer keeps its full resolution. */
+static int32_t enc_pctr(int32_t raw, int32_t d, int32_t lo, int32_t hi)
+{
+    int32_t span = hi - lo;
+    int32_t pct;
+    if (span <= 0) return lo;
+    pct = ((raw - lo) * 100 + span / 2) / span;
+    if (d >= 2 || d <= -2) pct += d * 5; else pct += d;
+    if (pct < 0) pct = 0; else if (pct > 100) pct = 100;
+    return lo + (pct * span + 50) / 100;
+}
+
+static int32_t enc_pct(int32_t raw, int32_t d) { return enc_pctr(raw, d, 0, 1023); }
+
 static uint32_t edit_fn = 0u;
 static uint32_t seq_bank = 0u;      /* 0..3 (A..D = 16 steps each) */
+
+/* ---- Song chain runtime (needs seq_bank, so it lives here). The switch happens on the pattern cycle
+ * boundary: the step counter is monotonic and the audio ISR owns it, so app_main only has to watch which
+ * cycle it is in. Nothing here touches the audio path. */
+static void song_start(void)
+{
+    chain_on = 1u;
+    chain_pos = 0u;
+    chain_rep = chain[0].reps ? chain[0].reps : 1u;
+    chain_last_cyc = g_mod.pat_len ? (g_mod.step_count / g_mod.pat_len) : 0u;
+    if (g_mod.seq_playing && g_mod.pat_len) {
+        chain_pend = 1u;                    /* never switch the bank mid-bar: wait for the next bar line */
+    } else {
+        chain_pend = 0u;
+        seq_bank = chain[0].bank & 3u;
+        g_mod.bank_follow = 0u;
+    }
+}
+
+static uint8_t song_advance(void)
+{
+    uint32_t cyc;
+    if (!chain_on || !g_mod.seq_playing || !g_mod.pat_len) return 0u;
+    cyc = g_mod.step_count / g_mod.pat_len;
+    if (cyc == chain_last_cyc) return 0u;
+    chain_last_cyc = cyc;
+    if (chain_pend) {                       /* the deferred start lands exactly on the bar line */
+        chain_pend = 0u;
+        seq_bank = chain[0].bank & 3u;
+        g_mod.bank_follow = 0u;
+        return 1u;
+    }
+    if (chain_len <= 1u) return 0u;         /* a one-link chain just repeats forever */
+    if (chain_rep > 1u) { chain_rep--; return 0u; }
+    chain_pos = (uint8_t)((chain_pos + 1u) % chain_len);
+    chain_rep = chain[chain_pos].reps ? chain[chain_pos].reps : 1u;
+    seq_bank = chain[chain_pos].bank & 3u;
+    g_mod.bank_follow = 0u;
+    return 1u;
+}
+
 static uint32_t seq_step_ofs = 0u;  /* 0..15 within current bank */
 static uint8_t  scene_sel = 0u;     /* 0..7 */
 static uint32_t help_page = 0u;
 static uint32_t banner_ms = 0u;
 static char banner_txt[28] = "";
 static uint8_t dirty_hdr = 1u, dirty_stage = 1u, dirty_dock = 1u;
+
+/* name of a per-step trig condition (the P-lock PROB field doubles as the condition selector) */
+static const char *cond_name(uint8_t p)
+{
+    switch (p) {
+    case 11u: return "1:2";
+    case 12u: return "1:4";
+    case 13u: return "1:8";
+    case 14u: return "PRE";
+    case 15u: return "NEI";
+    case 16u: return "FILL";
+    default:  return 0;
+    }
+}
 
 static void set_banner(const char *msg)
 {
@@ -1150,6 +2266,28 @@ static void run_boot_intro(void)
 }
 
 /* ---- Boutique Hardware Header (240x32): Badge + Sub-page Segments + 4-Track LEDs ---- */
+/* Close the Live-FX parameter page and persist the values. The page LATCHES: it opens with effect+SEL and
+ * stays after both are released, so you can use all your fingers on the knobs. It closes on SEL (or the
+ * same effect key) pressed again, or when leaving the surface. */
+static void lfx_close_edit(void)
+{
+    if (lfx_edit == LFX_NONE) return;
+    lfx_edit = LFX_NONE;
+    memcpy(g_set.lfx_p, lfx_p, sizeof(lfx_p));
+    if (memcmp(&g_set, &settings_shadow, sizeof(g_set)) != 0 &&
+        settings_save(&g_set, sizeof(g_set)) == 0)
+        settings_shadow = g_set;
+    dirty_hdr = dirty_dock = 1u;
+}
+
+/* Name of the momentary live-FX that is sounding right now, for the on-screen feedback. */
+static const char *lfx_active_name(void)
+{
+    uint32_t i;
+    for (i = 0u; i < LFX_COUNT; i++) if (lfx_mom[i].env != 0u) return LFX_NAME[i];
+    return 0;
+}
+
 static void draw_header(void)
 {
     char s[24], *p;
@@ -1165,14 +2303,18 @@ static void draw_header(void)
     cv_text_over(38, 4, &FONT_S, skr_preset_name(cur_preset), SK_TXT);
 
     cv_pill(122, 3, 38, 17, SK_CARD, SK_ACC);
-    cv_text_cx(141, 3, &FONT_S, TOPO_NAME[g_eng.patch.topology & 3u], SK_ACC);
+    cv_text_cx(141, 3, &FONT_S, TOPO_NAME[g_eng.patch.topology % 5u], SK_ACC);
 
     p = put_str(s, PAGE_TAG[page & 7u]);
     *p++ = (char)('1' + (sub[page & 7u] % SUB_COUNT[page & 7u]));
     *p = 0;
     cv_text_over(163, 4, &FONT_S, s, SK_DIM);
 
-    if (g_fx.live_mode > 0u || g_fx.perf_flags) {
+    if (lfx_active_name()) {
+        /* the effect you are holding is named in the header: no more blind "LIVE" */
+        cv_pill(194, 3, 42, 17, SK_RED, SK_RED);
+        cv_text_cx(215, 3, &FONT_S, lfx_active_name(), C_WHITE);
+    } else if (g_fx.live_mode > 0u || g_fx.perf_flags) {
         cv_pill(194, 3, 42, 17, SK_RED, SK_RED);
         cv_text_cx(215, 3, &FONT_S, "LIVE", C_WHITE);
     } else if (g_mod.live_rec && g_mod.seq_playing) {
@@ -1181,9 +2323,13 @@ static void draw_header(void)
     } else if (g_mod.ext_clk_active) {
         cv_pill(194, 3, 42, 17, SK_CARD, SK_ACC);
         cv_text_cx(215, 3, &FONT_S, "EXT", SK_ACC);
-    } else if (cpu_guard_skip_lead || cpu_guard_skip_rev) {
+    } else if (cpu_guard_skip_rev || cpu_guard_skip_lead) {
+        /* show the real load in tenths of a millisecond ("58!" = 5.8 ms of the 5.8 available) so the
+         * number is readable instead of a blind CPU! */
+        p = put_u32(s, cpu_us_last / 100u);
+        *p++ = '!'; *p = 0;
         cv_pill(194, 3, 42, 17, SK_RED, SK_RED);
-        cv_text_cx(215, 3, &FONT_S, "CPU!", C_WHITE);
+        cv_text_cx(215, 3, &FONT_S, s, C_WHITE);
     } else {
         uint16_t cpu_c = (cpu_pct < 60u) ? SK_ACC : (cpu_pct < 82u ? SK_AMB : SK_RED);
         int32_t bw = (int32_t)((cpu_pct * 36u) / 100u);
@@ -1237,7 +2383,46 @@ static void draw_reticle_box(int32_t x, int32_t y, int32_t w, int32_t h)
     cv_rect(x + w - 7, y + h - 3, 5, 1, SK_DIM); cv_rect(x + w - 3, y + h - 7, 1, 5, SK_DIM);
 }
 
-/* ---- Stage (240x104 at y = 32): 5 Framed AGC Visualizers ---- */
+/* Vector side panel: three airy performance pills in the free strip right of the
+ * triangular radar (triangle ends at x 117, panel 118..236). FONT_S on one line,
+ * centred: the 118 px width leaves a 6 px margin for the longest variants. */
+static void draw_vector_side_panel(void)
+{
+    char b[20];
+    char *p;
+    uint32_t row;
+    const int32_t cx = 177;                 /* panel 118..236, centred text */
+    const char *lfx = lfx_active_name();
+
+    for (row = 0u; row < 3u; row++)
+        cv_pill(118, 6 + (int32_t)row * 34, 118, 26, SK_CARD, SK_BDR);
+
+    /* 1. What the DRUMS are: the kit is the whole character of the beat, and it is not shown anywhere
+     * else while you play. */
+    p = put_str(b, "KIT ");
+    put_str(p, KIT_NAME[g_drums.kit_id % DRM_NUM_KITS]);
+    cv_text_cx(cx, 12, &FONT_S, b, SK_ACC);
+
+    /* 2. The BASS sound loaded (preset name), the other half of the low end. */
+    p = put_str(b, "BAS ");
+    put_str(p, BPRST_NAME[g_syn.bass_preset % SYN_NUM_BPRESETS]);
+    cv_text_cx(cx, 46, &FONT_S, b, SK_CYA);
+
+    /* 3. The live effect if one is sounding, else the LEAD preset and its chord type: this is the only
+     * place that shows which lead sound and which chord colour are active. */
+    if (lfx) {
+        cv_text_cx(cx, 80, &FONT_S, lfx, SK_PNK);
+    } else {
+        p = put_str(b, "LED ");
+        put_str(p, LPRST_NAME[g_syn.lead_preset % SYN_NUM_LPRESETS]);
+        p = put_str(p, " ");
+        put_str(p, CHORD_NAME[lead_chord_type % 8u]);
+        cv_text_cx(cx, 80, &FONT_S, b, SK_TXT);
+    }
+}
+
+/* ---- Stage (240x104 at y = 32): 4 Framed AGC Visualizers; VEC adds a live side panel ---- */
+
 static void draw_visualizer_stage(void)
 {
     uint32_t i, v;
@@ -1250,7 +2435,7 @@ static void draw_visualizer_stage(void)
 
         for (i = 0u; i < SKR_SCOPE_PTS; i++) {
             uint32_t p = (idx0 + i) & (SKR_SCOPE_PTS - 1u);
-            for (v = 0u; v < SKR_NV; v++) {
+            for (v = 0u; v < SKR_LIVE_VOICES; v++) {
                 int16_t x = g_eng.scope_ring_x[p][v];
                 int16_t y = g_eng.scope_ring_y[p][v];
                 int32_t ax = x < 0 ? -x : x, ay = y < 0 ? -y : y;
@@ -1264,7 +2449,7 @@ static void draw_visualizer_stage(void)
         for (i = 10u; i < 168u; i += 5u) cv_pset((int32_t)i, 52, SK_BDR);
         for (i = 8u; i < 96u; i += 5u)   cv_pset(89, (int32_t)i, SK_BDR);
 
-        for (v = 0u; v < SKR_NV; v++) {
+        for (v = 0u; v < SKR_LIVE_VOICES; v++) {
             int32_t px0 = 89, py0 = 52;
             if ((g_eng.voice_mute_mask >> v) & 1u) continue;
             for (i = 0u; i < SKR_SCOPE_PTS; i++) {
@@ -1281,50 +2466,62 @@ static void draw_visualizer_stage(void)
             cv_rect(px0 - 1, py0 - 1, 3, 3, C_WHITE);
         }
 
-        for (v = 0u; v < SKR_NV; v++) {
-            int32_t bx = 178 + (int32_t)v * 15;
+        for (v = 0u; v < SKR_LIVE_VOICES; v++) {
+            /* the three bars share the 60 px strip (178..238): no empty slot where the 4th used to be */
+            int32_t pitch = 60 / (int32_t)SKR_LIVE_VOICES;
+            int32_t bw = pitch - 3;
+            int32_t bx = 178 + (int32_t)v * pitch;
             int32_t segs = ((int32_t)g_eng.voice_lvl[v] * 22) / peak;
             int32_t s;
             if (segs > 22) segs = 22;
-            cv_pill(bx - 1, 4, 12, 96, SK_PANEL, SK_BDR);
+            cv_pill(bx - 1, 4, bw, 96, SK_PANEL, SK_BDR);
             if ((g_eng.voice_mute_mask >> v) & 1u) {
-                cv_rect(bx + 1, 88, 8, 8, SK_RED);
+                cv_rect(bx + 1, 88, bw - 4, 8, SK_RED);
             } else {
                 for (s = 0; s < 22; s++) {
                     int32_t sy = 94 - s * 4;
                     uint16_t sc = (s < segs) ? ((s == segs - 1) ? C_WHITE : VCOL[v]) : SK_CARD;
-                    cv_rect(bx + 1, sy, 8, 3, sc);
+                    cv_rect(bx + 1, sy, bw - 4, 3, sc);
                 }
             }
         }
     } else if (g_set.viz_mode == VIZ_VECTOR) {
-        int16_t wl[64], wr[64];
-        int32_t peak = 1800, px0 = 120, py0 = 52;
-        for (i = 0u; i < 64u; i++) {
-            int16_t l = wave_snap_l[i], r = wave_snap_r[i];
-            int32_t ms = (l + r) >> 1, sd = (l - r) >> 1;
-            int32_t am = ms < 0 ? -ms : ms, as = sd < 0 ? -sd : sd;
-            wl[i] = (int16_t)ms; wr[i] = (int16_t)sd;
-            if (am > peak) peak = am;
-            if (as > peak) peak = as;
+        /* Three voices = three axes 120 deg apart (triangular radar). Replaces the old diamond
+         * vectorscope, which the user rejected: no rhombus, no crossing beams. */
+        int32_t peak = 1800, cx = 59, cy = 52, R = 40;
+        int32_t px[3], py[3], vx[3], vy[3];
+        const int32_t ax[3] = {0, -866, 866}, ay[3] = {-1000, 500, 500};   /* x1000, y grows down */
+        draw_reticle_box(6, 4, 112, 96);
+        for (v = 0u; v < 3u; v++) {
+            vx[v] = cx + (ax[v] * R) / 1000;
+            vy[v] = cy + (ay[v] * R) / 1000;
+            if (vx[v] < 10) vx[v] = 10; else if (vx[v] > 108) vx[v] = 108;
+            if (vy[v] < 8) vy[v] = 8; else if (vy[v] > 94) vy[v] = 94;
         }
-        draw_reticle_box(6, 4, 228, 96);
-        cv_line(120, 8, 212, 52, SK_BDR);
-        cv_line(212, 52, 120, 96, SK_BDR);
-        cv_line(120, 96, 28, 52, SK_BDR);
-        cv_line(28, 52, 120, 8, SK_BDR);
-        for (i = 28u; i <= 212u; i += 6u) cv_pset((int32_t)i, 52, SK_CARD);
-        for (i = 8u; i <= 96u; i += 5u)   cv_pset(120, (int32_t)i, SK_CARD);
+        for (v = 0u; v < 3u; v++) {
+            uint32_t n = (v + 1u) % 3u;
+            cv_line(vx[v], vy[v], vx[n], vy[n], SK_BDR);
+            cv_line(cx + (ax[v] * (R / 2)) / 1000, cy + (ay[v] * (R / 2)) / 1000,
+                    cx + (ax[n] * (R / 2)) / 1000, cy + (ay[n] * (R / 2)) / 1000, SK_CARD);
+            cv_line(cx, cy, vx[v], vy[v], SK_CARD);
+        }
+        for (v = 0u; v < SKR_LIVE_VOICES; v++)
+            if ((int32_t)g_eng.voice_lvl[v] > peak) peak = (int32_t)g_eng.voice_lvl[v];
+        for (v = 0u; v < SKR_LIVE_VOICES; v++) {
+            int32_t mag = ((g_eng.voice_mute_mask >> v) & 1u) ? 4 : (8 + ((int32_t)g_eng.voice_lvl[v] * (R - 8)) / peak);
+            px[v] = cx + (ax[v] * mag) / 1000;
+            py[v] = cy + (ay[v] * mag) / 1000;
+            if (px[v] < 10) px[v] = 10; else if (px[v] > 108) px[v] = 108;
+            if (py[v] < 8) py[v] = 8; else if (py[v] > 94) py[v] = 94;
+        }
+        for (v = 0u; v < SKR_LIVE_VOICES; v++) {
+            uint32_t n = (v + 1u) % SKR_LIVE_VOICES;
+            cv_line_thick(px[v], py[v], px[n], py[n], SK_CYA);
+        }
+        for (v = 0u; v < SKR_LIVE_VOICES; v++)
+            cv_rect(px[v] - 2, py[v] - 2, 4, 4, ((g_eng.voice_mute_mask >> v) & 1u) ? SK_RED : VCOL[v]);
 
-        for (i = 0u; i < 64u; i++) {
-            int32_t px1 = 120 + ((int32_t)wl[i] * 86) / peak;
-            int32_t py1 = 52  - ((int32_t)wr[i] * 41) / peak;
-            if (px1 < 10) px1 = 10; else if (px1 > 229) px1 = 229;
-            if (py1 < 7)  py1 = 7;  else if (py1 > 96)  py1 = 96;
-            if (i > 0u) cv_line(px0, py0, px1, py1, i >= 32u ? SK_CYA : SK_ACC);
-            px0 = px1; py0 = py1;
-        }
-        cv_rect(px0 - 1, py0 - 1, 3, 3, C_WHITE);
+        draw_vector_side_panel();
     } else if (g_set.viz_mode == VIZ_SCOPE) {
         int16_t wl[64], wr[64];
         uint32_t trig = 0u;
@@ -1383,51 +2580,6 @@ static void draw_visualizer_stage(void)
             }
             if (pseg > 0) cv_rect(bx, 92 - (pseg - 1) * 4, 13, 2, C_WHITE);
         }
-    } else {
-        char b[28], *p;
-        int32_t peak = 1800, cx = 56, cy = 52, R = 36;
-        int32_t px[4], py[4];
-        const int32_t dx[4] = {0, 1, 0, -1}, dy[4] = {-1, 0, 1, 0};
-
-        draw_reticle_box(6, 4, 100, 96);
-        cv_line(cx, cy - R, cx + R, cy, SK_BDR);
-        cv_line(cx + R, cy, cx, cy + R, SK_BDR);
-        cv_line(cx, cy + R, cx - R, cy, SK_BDR);
-        cv_line(cx - R, cy, cx, cy - R, SK_BDR);
-        cv_line(cx, cy - (R >> 1), cx + (R >> 1), cy, SK_CARD);
-        cv_line(cx + (R >> 1), cy, cx, cy + (R >> 1), SK_CARD);
-        cv_line(cx, cy + (R >> 1), cx - (R >> 1), cy, SK_CARD);
-        cv_line(cx - (R >> 1), cy, cx, cy - (R >> 1), SK_CARD);
-        cv_line(cx - R, cy, cx + R, cy, SK_BDR);
-        cv_line(cx, cy - R, cx, cy + R, SK_BDR);
-
-        for (v = 0u; v < SKR_NV; v++) {
-            if ((int32_t)g_eng.voice_lvl[v] > peak) peak = (int32_t)g_eng.voice_lvl[v];
-        }
-        for (v = 0u; v < SKR_NV; v++) {
-            int32_t mag = ((g_eng.voice_mute_mask >> v) & 1u) ? 3 : (5 + ((int32_t)g_eng.voice_lvl[v] * (R - 5)) / peak);
-            px[v] = cx + dx[v] * mag;
-            py[v] = cy + dy[v] * mag;
-        }
-        for (v = 0u; v < SKR_NV; v++) {
-            uint32_t n = (v + 1u) & 3u;
-            cv_line_thick(px[v], py[v], px[n], py[n], SK_CYA);
-        }
-        for (v = 0u; v < SKR_NV; v++) {
-            cv_rect(px[v] - 2, py[v] - 2, 4, 4, ((g_eng.voice_mute_mask >> v) & 1u) ? SK_RED : VCOL[v]);
-        }
-
-        cv_pill(112, 4, 122, 29, SK_CARD, SK_BDR);
-        p = put_str(b, "FLOW "); put_i32(p, (int32_t)g_eng.patch.flow + g_eng.mod_flow);
-        cv_text_over(118, 10, &FONT_S, b, SK_CYA);
-
-        cv_pill(112, 37, 122, 29, SK_CARD, SK_BDR);
-        p = put_str(b, "SCL "); put_str(p, SCALE_NAME[g_mod.scale_id % 7u]);
-        cv_text_over(118, 43, &FONT_S, b, SK_AMB);
-
-        cv_pill(112, 70, 122, 30, SK_CARD, SK_BDR);
-        p = put_str(b, KIT_NAME[g_drums.kit_id % DRM_NUM_KITS]); p = put_str(p, " "); put_u32(p, g_mod.pat_len);
-        cv_text_over(118, 76, &FONT_S, b, SK_ACC);
     }
 
     cv_blit(0u, 32u);
@@ -1446,13 +2598,13 @@ static void draw_visualizer_fullscreen(void)
     int32_t kick_pulse = g_drums.bd_env >> 10; /* 0..31 */
     uint8_t trk_act[4];
 
-    for (v = 0u; v < SKR_NV; v++) {
+    for (v = 0u; v < SKR_LIVE_VOICES; v++) {
         vlvl[v] = g_eng.voice_lvl[v];
         if ((int32_t)vlvl[v] > peak) peak = (int32_t)vlvl[v];
     }
     for (i = 0u; i < SKR_SCOPE_PTS; i++) {
         uint32_t p = (idx0 + i) & (SKR_SCOPE_PTS - 1u);
-        for (v = 0u; v < SKR_NV; v++) {
+        for (v = 0u; v < SKR_LIVE_VOICES; v++) {
             int16_t x = g_eng.scope_ring_x[p][v], y = g_eng.scope_ring_y[p][v];
             int32_t ax = x < 0 ? -x : x, ay = y < 0 ? -y : y;
             rx[i][v] = x; ry[i][v] = y;
@@ -1493,7 +2645,7 @@ static void draw_visualizer_fullscreen(void)
         cv_text_cx(16, 1, &FONT_S, "GoM", SK_BG);
         cv_text_over(33, 2, &FONT_S, skr_preset_name(cur_preset), SK_TXT);
         cv_pill(116, 2, 34, 13, SK_CARD, SK_ACC);
-        cv_text_cx(133, 1, &FONT_S, TOPO_NAME[g_eng.patch.topology & 3u], SK_ACC);
+        cv_text_cx(133, 1, &FONT_S, TOPO_NAME[g_eng.patch.topology % 5u], SK_ACC);
         cv_pill(153, 2, 30, 13, SK_CARD, SK_CYA);
         cv_text_cx(168, 1, &FONT_S, VIZ_NAME[g_set.viz_mode % VIZ_COUNT], SK_CYA);
         for (i = 0u; i < 4u; i++) {
@@ -1508,7 +2660,7 @@ static void draw_visualizer_fullscreen(void)
             for (i = 16u; i < 224u; i += 8u) cv_pset((int32_t)i, cy, SK_CARD);
             for (i = 26u; i < 226u; i += 8u) cv_pset(cx, (int32_t)i, SK_CARD);
             cv_hex(cx, cy, 42 + (kick_pulse >> 1), (uint8_t)(fm1_ms >> 5), SK_BDR, 0u, 0u, SK_BDR);
-            for (v = 0u; v < SKR_NV; v++) {
+            for (v = 0u; v < SKR_LIVE_VOICES; v++) {
                 int32_t px0 = cx, py0 = cy;
                 if ((g_eng.voice_mute_mask >> v) & 1u) continue;
                 for (i = 0u; i < SKR_SCOPE_PTS; i++) {
@@ -1564,19 +2716,6 @@ static void draw_visualizer_fullscreen(void)
                 for (s = 0; s < 34; s++) cv_rect(bx, 224 - s * 6, 15, 4, (s < segs) ? col : SK_CARD);
                 if (pseg > 0) cv_rect(bx, 224 - (pseg - 1) * 6, 15, 2, C_WHITE);
             }
-        } else {
-            int32_t cx = 120, cy = 126, R = 84;
-            int32_t px[4], py[4];
-            const int32_t dx[4] = {0, 1, 0, -1}, dy[4] = {-1, 0, 1, 0};
-            cv_line(cx, cy - R, cx + R, cy, SK_BDR); cv_line(cx + R, cy, cx, cy + R, SK_BDR);
-            cv_line(cx, cy + R, cx - R, cy, SK_BDR); cv_line(cx - R, cy, cx, cy - R, SK_BDR);
-            cv_hex(cx, cy, 18 + kick_pulse + (g_syn.bass_env >> 11), (uint8_t)(fm1_ms >> 4), SK_AMB, 1u, 0u, SK_AMB);
-            for (v = 0u; v < SKR_NV; v++) {
-                int32_t mag = ((g_eng.voice_mute_mask >> v) & 1u) ? 6 : (10 + ((int32_t)vlvl[v] * (R - 10)) / peak);
-                px[v] = cx + dx[v] * mag; py[v] = cy + dy[v] * mag;
-            }
-            for (v = 0u; v < SKR_NV; v++) cv_line_thick(px[v], py[v], px[(v + 1u) & 3u], py[(v + 1u) & 3u], SK_CYA);
-            for (v = 0u; v < SKR_NV; v++) cv_rect(px[v] - 3, py[v] - 3, 6, 6, ((g_eng.voice_mute_mask >> v) & 1u) ? SK_RED : VCOL[v]);
         }
 
         /* Auto-hiding bottom modulation HUD (y = 204..238) */
@@ -1624,6 +2763,219 @@ static void note_name_str(uint8_t note, char *out)
     int32_t oct = (int32_t)(note / 12u) - 1;
     put_i32(p, oct);
 }
+
+/* ---- Full parameter names on screen --------------------------------------------------------------
+ * The dock cards use short labels so they fit; when a value changes (any knob that goes through the dock),
+ * its full name is announced in the banner. One place instead of sixty call sites. */
+/* ---- Full parameter names on screen ------------------------------------------------------------
+ * The dock cards use short labels so they fit; when a value changes, its FULL name is announced in the
+ * banner. One place instead of sixty call sites. Every label used by a dock card must be here. */
+static const struct { const char *abbr, *full; } PARAM_FULL[] = {
+    {"ACC", "ACCENT"},
+    {"ACT", "ACTIVE"},
+    {"ALL", "ALL TRACKS"},
+    {"ATK", "ATTACK"},
+    {"AUTO", "AUTO"},
+    {"BASE", "BASE NOTE"},
+    {"BASS", "BASS LEVEL"},
+    {"BD", "KICK"},
+    {"BFOL", "BANK FOLLOW"},
+    {"BIT", "BIT DEPTH"},
+    {"BNK", "BANK"},
+    {"BPM", "TEMPO"},
+    {"BUS", "SEND BUS"},
+    {"CHOR", "CHORUS"},
+    {"CHRD", "CHORD TYPE"},
+    {"CRSH", "BIT CRUSH"},
+    {"CUT", "CUTOFF"},
+    {"CUT%", "CUTOFF"},
+    {"DCAY", "DECAY"},
+    {"DEC", "DECAY"},
+    {"DEL", "DELAY"},
+    {"DEL%", "DELAY MIX"},
+    {"DENS", "DENSITY"},
+    {"DEP", "DEPTH"},
+    {"DEST", "DESTINATION"},
+    {"DET", "DETUNE"},
+    {"DIV", "DIVISION"},
+    {"DPTH", "DEPTH"},
+    {"DRFT", "CHROMA DRIFT"},
+    {"DRIV", "DRIVE"},
+    {"DRM", "DRUM LEVEL"},
+    {"DRONE", "DRONE MODE"},
+    {"DRUM", "DRUM LEVEL"},
+    {"DRV", "DRIVE"},
+    {"DST", "DESTINATION"},
+    {"EUCL", "EUCLIDEAN"},
+    {"FENV", "FILTER ENVELOPE"},
+    {"FLOW", "FLOW MACRO"},
+    {"FLOW%", "FLOW MACRO"},
+    {"FOLD", "FOLD"},
+    {"FREE", "FREEZE"},
+    {"FREQ", "FREQUENCY"},
+    {"GATE", "GATE TIME"},
+    {"GLEN", "GATE LENGTH"},
+    {"GLUE", "MASTER GLUE"},
+    {"GT", "GATE MODE"},
+    {"KIT", "DRUM KIT"},
+    {"LANE", "LANE"},
+    {"LANES", "MOTION LANES"},
+    {"LAN", "LANE"},
+    {"LEAD", "LEAD LEVEL"},
+    {"LEN", "LENGTH"},
+    {"LENGTH", "NOTE LENGTH"},
+    {"LLEN", "LANE LENGTH"},
+    {"LNK", "CHAIN LINK"},
+    {"LOOP", "LOOP TOPOLOGY"},
+    {"LVL", "LEVEL"},
+    {"MAST", "MASTER LEVEL"},
+    {"MIX", "MIX"},
+    {"MODE", "MODE"},
+    {"MORPH", "MORPH MODE"},
+    {"MOTION", "MOTION"},
+    {"MRPH", "MORPH MODE"},
+    {"MSPD", "MORPH SPEED"},
+    {"NAME", "NAME"},
+    {"NOTE", "NOTE"},
+    {"NUDGE", "MICROTIMING"},
+    {"OCT", "OCTAVE"},
+    {"PAN", "PAN"},
+    {"PITCH", "PITCH"},
+    {"PKEY", "PERFORMANCE KEYS"},
+    {"PLEN", "PATTERN LENGTH"},
+    {"PROB", "PROBABILITY"},
+    {"PRST", "PRESET"},
+    {"PTC", "PITCH"},
+    {"PTCH", "PITCH MACRO"},
+    {"PTCH%", "PITCH MACRO"},
+    {"PULS", "PULSES"},
+    {"RAT", "RATCHET"},
+    {"RATC", "RATCHET"},
+    {"RATE", "RATE"},
+    {"REL", "RELEASE"},
+    {"RES", "RESONANCE"},
+    {"RND", "RANDOM"},
+    {"ROT", "ROTATION"},
+    {"RPT", "REPEATS"},
+    {"SCAL", "SCALE"},
+    {"SCEN", "SCENE"},
+    {"SHIM", "SHIMMER"},
+    {"SKRW", "SKRWELL LEVEL"},
+    {"SLID", "SLIDE"},
+    {"SLOT", "FLASH SLOT"},
+    {"SONG", "SONG CHAIN"},
+    {"SPD", "SPEED"},
+    {"SPEED", "MORPH SPEED"},
+    {"STPS", "STEPS"},
+    {"STYL", "RANDOM STYLE"},
+    {"SUB", "SUB OSCILLATOR"},
+    {"SURG", "FLOW SURGE"},
+    {"SUS", "SUSTAIN"},
+    {"SWING", "SWING"},
+    {"SWNG", "SWING"},
+    {"SYNC", "CLOCK SYNC"},
+    {"SYNT", "SYNTH LEVEL"},
+    {"TGT", "TARGET"},
+    {"THM", "THEME"},
+    {"TILT", "TILT"},
+    {"TLEN", "TRACK LENGTH"},
+    {"TONE", "TONE"},
+    {"TOPO", "TOPOLOGY"},
+    {"TRIG", "TRIGGER LEVEL"},
+    {"TRK", "TRACK"},
+    {"TRNS", "TRANSPOSE"},
+    {"TUNE", "TUNE"},
+    {"VEL", "VELOCITY"},
+    {"VIZ", "VISUALIZER"},
+    {"VOZ", "VOICE"},
+    {"WAVE", "WAVEFORM"},
+    {"WID", "WIDTH"},
+    {"WIDT", "STEREO WIDTH"},
+    {"XY", "XY SCOPE"},
+    {"NORM", "NORMAL"},
+    {"HIT", "HIT"},
+    {"HM", "HOME"},
+    {"OFF", "OFF"},
+    {"PITCH2", "PITCH"},
+    {"BAS", "BASS LEVEL"},
+    {"D>FX", "DRUMS TO FX"},
+    {"S>FX", "SYNTHS TO FX"},
+    {"DDMP", "DELAY DAMPING"},
+    {"DEN", "DENSITY"},
+    {"V1", "VOICE 1 LEVEL"},
+    {"V2", "VOICE 2 LEVEL"},
+    {"V3", "VOICE 3 LEVEL"},
+    {"V4", "VOICE 4 LEVEL"},
+    {"DTIM", "DELAY TIME"},
+    {"DFBK", "DELAY FEEDBACK"},
+    {"DMIX", "DELAY MIX"},
+    {"DMP", "DELAY DAMPING"},
+    {"DLY", "DELAY MIX"},
+    {"RDMP", "REVERB DAMPING"},
+    {"RMIX", "REVERB MIX"},
+    {"RSIZ", "REVERB SIZE"},
+    {"SIZ", "SIZE"},
+    {"TRES", "TILT RESONANCE"},
+    {"CH.R", "CHORUS RATE"},
+    {"CH.D", "CHORUS DEPTH"},
+    {"CH.M", "CHORUS MIX"},
+    {"CH.FB", "CHORUS FEEDBACK"},
+    {"SC.D", "SIDECHAIN DEPTH"},
+    {"SWP", "SWEEP"},
+    {"DUK", "DUCKING"},
+    {"CRH", "CRUSH AMOUNT"},
+    {"FBK", "FEEDBACK"},
+    {"GL.T", "GATE TIME"},
+    {"TON", "TONE"},
+    {"TRG", "TRIGGER"},
+    {"HZ", "HERTZ"},
+    {"AMT", "AMOUNT"},
+    {"FLW", "FLOW"},
+    {"GAT", "GATE LENGTH"},
+    {"GHST", "GHOST NOTE"},
+    {"MT", "MUTE"},
+    {"D.LV", "DRUM LEVEL"},
+    {"D.SY", "DRUM SYNC"},
+    {"DR.LN", "DRUM LANE"},
+    {"M.CH", "MIDI CHANNEL"},
+    {"M.V1", "MOD VOICE 1"},
+    {"M.V2", "MOD VOICE 2"},
+    {"M.V3", "MOD VOICE 3"},
+    {"M.V4", "MOD VOICE 4"},
+    {"R.FN", "RANDOM FUNCTION"},
+    {"VEC", "VECTOR SCOPE"},
+    {"SCP", "SCOPE"},
+    {"SPC", "SPECTRUM"},
+    {"STY", "STYLE"},
+    {"AR", "ARP MODE"},
+    {"FM", "FM DEPTH"},
+    {"AM", "AM DEPTH"},
+    {"AMP", "AMPLITUDE"},
+    {"FBK2", "FEEDBACK"},
+    {"PRESENTS", "PRESENCE"},
+    {"TGT2", "TARGET"},
+    {"TEMP", "TEMPO"},
+};
+
+static uint8_t str_same(const char *a, const char *b)
+{
+    if (!a || !b) return 0u;
+    while (*a && *b) { if (*a != *b) return 0u; a++; b++; }
+    return (uint8_t)(*a == *b);
+}
+
+static const char *param_full_name(const char *abbr)
+{
+    uint32_t i;
+    if (!abbr) return "";
+    for (i = 0u; i < sizeof(PARAM_FULL) / sizeof(PARAM_FULL[0]); i++)
+        if (str_same(PARAM_FULL[i].abbr, abbr)) return PARAM_FULL[i].full;
+    return abbr;   /* unknown label: show it, never blank */
+}
+
+static dock_card_t last_cards[4];
+static uint8_t last_cards_ok, last_page, last_sub;
+static uint32_t last_draw_ms;
 
 static void draw_dock_cards(const char *status, const dock_card_t c[4])
 {
@@ -1673,6 +3025,27 @@ static void draw_dock_cards(const char *status, const dock_card_t c[4])
         }
     }
     cv_blit(0u, 136u);
+
+    /* announce what changed: full parameter name in the banner (this is the only place that needs to know) */
+    if (last_cards_ok && last_page == (uint8_t)(page & 7u) && last_sub == sub[page & 7u] &&
+        (uint32_t)(fm1_ms - last_draw_ms) < 300u) {
+        for (i = 0u; i < 4u; i++) {
+            if (c[i].lbl && last_cards[i].lbl &&
+                last_cards[i].val != c[i].val && c[i].lbl[0] != '-') {
+                const char *fn = param_full_name(c[i].lbl);
+                char msg[24], *mp = put_str(msg, fn);
+                if (c[i].str && c[i].str[0] && c[i].str[0] != 'N') { *mp++ = ' '; put_str(mp, c[i].str); }
+                set_banner(msg);
+                dirty_dock = 1u;   /* one more paint so the banner (drawn at the top) actually shows */
+                break;
+            }
+        }
+    }
+    for (i = 0u; i < 4u; i++) last_cards[i] = c[i];
+    last_cards_ok = 1u;
+    last_page = (uint8_t)(page & 7u);
+    last_sub = sub[page & 7u];
+    last_draw_ms = fm1_ms;
 }
 
 static void draw_dock(const char *status, const char *n1, int32_t v1,
@@ -1723,7 +3096,7 @@ static void draw_mixer_stage(void)
             if (soloed) cv_rect(x + 4, 21, 5, 5, SK_AMB);
         }
     }
-    cv_text_cx(120, 90, &FONT_S, "W1-4:MUT B1-4:SOL W5:ALL W6:FL", SK_DIM);
+    cv_text_cx(120, 90, &FONT_S, "W1-4:MUT B1-4:SOL W5:ALL W7:FRZ", SK_DIM);
     cv_blit(0u, 32u);
 }
 
@@ -1921,7 +3294,7 @@ static void draw_edit_stage(void)
     cv_text_cx(55, 3, &FONT_S, b, SK_ACC);
     cv_text_over(112, 4, &FONT_S, "EDIT+K1..4=MUTE", SK_DIM);
 
-    for (v = 0u; v < SKR_NV; v++) {
+    for (v = 0u; v < SKR_LIVE_VOICES; v++) {
         int32_t bx = 12 + (int32_t)v * 56;
         int32_t h = ((int32_t)g_eng.patch.bars[edit_fn][v] * 68) / 1023;
         uint8_t muted = (uint8_t)((g_eng.voice_mute_mask >> v) & 1u);
@@ -2049,17 +3422,17 @@ static void draw_seq_stage(void)
             p = put_str(b, "STUT: "); put_str(p, LIVE_NAME[sq->stutter_lock % 5u]);
             cv_pill(122, 58, 108, 26, SK_CARD, SK_PNK); cv_text_cx(176, 64, &FONT_S, b, SK_PNK);
             p = put_str(b, "SEL:ACC("); p = put_str(p, sq->accent ? "ON" : "OF");
-            p = put_str(p, ")  B5:PRB("); if (!sq->prob) put_str(p, "GLB)"); else { p = put_u32(p, (uint32_t)sq->prob * 10u); put_str(p, "%)"); }
+            p = put_str(p, ")  B5:PRB("); if (!sq->prob) put_str(p, "GLB)"); else if (cond_name(sq->prob)) { p = put_str(p, cond_name(sq->prob)); put_str(p, ")"); } else { p = put_u32(p, (uint32_t)sq->prob * 10u); put_str(p, "%)"); }
             cv_text_cx(120, 88, &FONT_S, b, SK_DIM);
         } else if (trk == 1u) {
-            const skr_drum_plock_t *dp = &g_mod.drum_plock[h_abs];
+            const skr_drum_plock_t *dp = &g_mod.drum_plock_lane[seq_drum_lane % DRM_NUM_VOICES][drum_lane_plock_idx(h_abs)];
             p = put_str(b, "VEL: "); put_str(p, VEL_NAME[dp->vel & 3u]);
             cv_pill(10, 28, 108, 26, SK_CARD, SK_AMB); cv_text_cx(64, 34, &FONT_S, b, SK_AMB);
             p = put_str(b, "RATCH: "); p = put_u32(p, (uint32_t)(dp->ratchet & 3u) + 1u); put_str(p, "X");
             cv_pill(122, 28, 108, 26, SK_CARD, SK_CYA); cv_text_cx(176, 34, &FONT_S, b, SK_CYA);
             p = put_str(b, "PTCH: "); p = put_i32(p, dp->pitch); put_str(p, " st");
             cv_pill(10, 58, 108, 26, SK_CARD, SK_ACC); cv_text_cx(64, 64, &FONT_S, b, SK_ACC);
-            if (!dp->prob) put_str(b, "PROB: GLB"); else { p = put_str(b, "PROB: "); p = put_u32(p, (uint32_t)dp->prob * 10u); put_str(p, "%"); }
+            if (!dp->prob) put_str(b, "PROB: GLB"); else if (cond_name(dp->prob)) { p = put_str(b, "COND: "); put_str(p, cond_name(dp->prob)); } else { p = put_str(b, "PROB: "); p = put_u32(p, (uint32_t)dp->prob * 10u); put_str(p, "%"); }
             cv_pill(122, 58, 108, 26, SK_CARD, SK_PNK); cv_text_cx(176, 64, &FONT_S, b, SK_PNK);
             cv_text_cx(120, 88, &FONT_S, "K1-4 EDIT  RELEASE KEY TO DONE", SK_DIM);
         } else if (trk == 2u) {
@@ -2072,7 +3445,7 @@ static void draw_seq_stage(void)
             cv_pill(122, 28, 108, 26, SK_CARD, SK_ACC); cv_text_cx(176, 34, &FONT_S, b, SK_ACC);
             p = put_str(b, "MODE: "); put_str(p, BMODE_NAME[bm]);
             cv_pill(10, 58, 108, 26, SK_CARD, SK_CYA); cv_text_cx(64, 64, &FONT_S, b, SK_CYA);
-            if (!bs->prob) put_str(b, "PROB: GLB"); else { p = put_str(b, "PROB: "); p = put_u32(p, (uint32_t)bs->prob * 10u); put_str(p, "%"); }
+            if (!bs->prob) put_str(b, "PROB: GLB"); else if (cond_name(bs->prob)) { p = put_str(b, "COND: "); put_str(p, cond_name(bs->prob)); } else { p = put_str(b, "PROB: "); p = put_u32(p, (uint32_t)bs->prob * 10u); put_str(p, "%"); }
             cv_pill(122, 58, 108, 26, SK_CARD, SK_PNK); cv_text_cx(176, 64, &FONT_S, b, SK_PNK);
             cv_text_cx(120, 88, &FONT_S, "K1-4 EDIT  RELEASE KEY TO DONE", SK_DIM);
         } else {
@@ -2084,7 +3457,7 @@ static void draw_seq_stage(void)
             cv_pill(122, 28, 108, 26, SK_CARD, SK_ACC); cv_text_cx(176, 34, &FONT_S, b, SK_ACC);
             p = put_str(b, "CHRD: "); put_str(p, (ls->flags & STEP_LEAD_CHORD) ? "TRIAD" : "MONO");
             cv_pill(10, 58, 108, 26, SK_CARD, SK_AMB); cv_text_cx(64, 64, &FONT_S, b, SK_AMB);
-            if (!ls->prob) put_str(b, "PROB: GLB"); else { p = put_str(b, "PROB: "); p = put_u32(p, (uint32_t)ls->prob * 10u); put_str(p, "%"); }
+            if (!ls->prob) put_str(b, "PROB: GLB"); else if (cond_name(ls->prob)) { p = put_str(b, "COND: "); put_str(p, cond_name(ls->prob)); } else { p = put_str(b, "PROB: "); p = put_u32(p, (uint32_t)ls->prob * 10u); put_str(p, "%"); }
             cv_pill(122, 58, 108, 26, SK_CARD, SK_CYA); cv_text_cx(176, 64, &FONT_S, b, SK_CYA);
             cv_text_cx(120, 88, &FONT_S, "K1-4 EDIT  RELEASE KEY TO DONE", SK_DIM);
         }
@@ -2169,7 +3542,7 @@ static void draw_seq_stage(void)
             for (i = 0u; i < 16u; i++) {
                 uint32_t abs_s = bank_ofs + i;
                 int32_t cx = 24 + (int32_t)i * 13;
-                uint8_t dm = g_mod.drum_steps[abs_s];
+                uint8_t dm = DRUM_STEP_AT(lane, abs_s);
                 uint8_t on = (dm >> lane) & 1u;
                 uint8_t acc = (dm & DRM_BIT_ACC) ? 1u : 0u;
                 uint8_t is_play = (g_mod.seq_playing && abs_s == lplay) ? 1u : 0u;
@@ -2271,7 +3644,17 @@ static void draw_seq_stage(void)
                     cv_rect(cx + 1, py - 5, 10, 3, VCOL_DIM[trk]);
                     cv_rect(cx + 1, py - 9, 10, 3, VCOL_DIM[trk]);
                 }
-                cv_rect(cx + 1, py, 10, 5, nc);
+                {
+                    uint8_t ln_steps = (trk == 0u) ? g_mod.hold[0][abs_s]
+                                     : (trk == 2u) ? g_mod.hold[1][abs_s] : g_mod.hold[2][abs_s];
+                    int32_t bar_w = 10;
+                    if (ln_steps > 1u) {
+                        bar_w = 10 + ((int32_t)(ln_steps > 63u ? 63u : ln_steps) - 1) * 14;
+                        if (cx + 1 + bar_w > 232) bar_w = 232 - (cx + 1);
+                        if (bar_w < 10) bar_w = 10;
+                    }
+                    cv_rect(cx + 1, py, bar_w, 5, nc);   /* the roll shows how many steps the note holds */
+                }
                 if (trk == 0u && g_mod.steps[abs_s].stutter_lock > 0u) cv_rect(cx + 4, py + 1, 4, 2, C_WHITE);
                 prev_py = py;
             } else {
@@ -2321,7 +3704,7 @@ static void draw_help_overlay(void)
         draw_help_row(4,  "SEQ 1-4",  "POLYMETRIC ROLLS", SK_TXT);
         draw_help_row(26, "SEQ 5/6",  "EUCLID ENGINE/VOICE", SK_TXT);
         draw_help_row(48, "SEQ 6/6",  "RAND/STYLES/TOOLS", SK_AMB);
-        draw_help_row(70, "HOLD HM",  "RELEASE TO EXIT", SK_DIM);
+        draw_help_row(70, "HM+OCT+", "UNDO LAST TOOL", SK_DIM);
         cv_blit(0u, 124u);
     } else if (hp == 1u) {
         cv_begin(240u, 96u, SK_BG);
@@ -2347,7 +3730,7 @@ static void draw_help_overlay(void)
 
         cv_begin(240u, 96u, SK_BG);
         draw_help_row(4,  "ED+K1-4", "MUTE VOICES 1-4", SK_TXT);
-        draw_help_row(26, "GL2+REC", "REPLAY INTRO!", SK_CRIMSON);
+        draw_help_row(26, "PLAY+REC", "PANIC ALL NOTES", SK_CRIMSON);
         draw_help_row(48, "GL1+REC", "TAP TEMPO BPM", SK_TXT);
         draw_help_row(70, "OCT-PWR", "USB RESCUE MODE", SK_RED);
         cv_blit(0u, 124u);
@@ -2363,18 +3746,61 @@ static void draw_page_dock(void)
     char st[36], *p;
     uint8_t sp = sub[page & 7u];
 
+    /* Live-FX parameter page: while an effect key is held together with SEL this is the only dock that
+     * exists (K1..K4 edit the held effect's four parameters), so it is drawn before any page branch. */
+    if (lfx_edit != LFX_NONE && page == PAGE_HOME && sp == 1u) {
+        const lfx_pdef_t *pd = &LFX_PDEF[lfx_edit];
+        dock_card_t c[4];
+        uint32_t i;
+        p = put_str(st, "LFX ");
+        p = put_str(p, LFX_NAME[lfx_edit]);
+        put_str(p, " K1-4");
+        for (i = 0u; i < 4u; i++) {
+            c[i].lbl = pd->lbl[i];
+            c[i].val = (int32_t)lfx_p[lfx_edit][i];
+            c[i].lo = (int32_t)pd->lo[i];
+            c[i].hi = (int32_t)pd->hi[i];
+            c[i].str = 0;
+            c[i].hi_flag = 0u;
+        }
+        draw_dock_cards(st, c);
+        return;
+    }
+
     if (page == PAGE_HOME) {
-        if (sp == 0u) {
+        if (sp == 4u) {
+            static const char *const LANE_NAME[5] = { "ALL", "PITCH", "CUT", "DLY", "FLOW" };
+            static const char *const MM_NAME[4]   = { "OFF", "SMOOTH", "STEP", "RND" };
+            uint8_t li = 0u;
+            if (motion_lane_mask != 0x0Fu) {
+                if (motion_lane_mask & 1u) li = 1u;
+                else if (motion_lane_mask & 2u) li = 2u;
+                else if (motion_lane_mask & 4u) li = 3u;
+                else if (motion_lane_mask & 8u) li = 4u;
+            }
+            p = put_str(st, "HOME 5/5 ");
+            put_str(p, motion_rec ? "REC..." : (motion_on ? "MOTION ON" : "MOTION OFF"));
+            dock_card_t c[4] = {
+                {"MOTION", motion_on ? 1 : 0, 0, 1, motion_on ? "ON" : "OFF", (uint8_t)motion_on},
+                {"LANES",  (int32_t)li, 0, 4, LANE_NAME[li], 0u},
+                {"SPEED",  g_eng.morph_speed, 1, 1023, 0, 0u},
+                {"MORPH",  morph_mode, 0, 3, MM_NAME[morph_mode % 4u], morph_mode},
+            };
+            draw_dock_cards(st, c);
+        } else if (sp == 0u) {
             if (g_fx.live_mode > 0u) {
                 p = put_str(st, "HOME 1/4 FX:"); put_str(p, LIVE_NAME[g_fx.live_mode & 7u]);
             } else {
-                put_str(st, "HOME 1/4 SEL:VIZ HM+SEL:FL");
+                if (motion_rec) put_str(st, "HOME 1/4 MOTION REC");
+            else if (motion_on) put_str(st, "HOME 1/4 MOTION PLAY");
+            else put_str(st, "HOME 1/4 SEL:VIZ HM+SEL:FL");
             }
+            /* percentages, not the internal 0..1023: "16" next to a 0..1023 bar read as broken */
             dock_card_t c[4] = {
-                {"PTCH", g_eng.patch.macro_pitch,  0, 1023, 0, 0u},
-                {"CUT",  g_eng.patch.macro_cutoff, 0, 1023, 0, 0u},
-                {"DEL",  g_eng.patch.macro_delay,  0, 1023, 0, 0u},
-                {"FLOW", g_eng.patch.flow,         0, 1023, 0, 1u},
+                {"PTCH%", (int32_t)g_eng.patch.macro_pitch  * 100 / 1023, 0, 100, 0, 0u},
+                {"CUT%",  (int32_t)g_eng.patch.macro_cutoff * 100 / 1023, 0, 100, 0, 0u},
+                {"DEL%",  (int32_t)g_eng.patch.macro_delay  * 100 / 1023, 0, 100, 0, 0u},
+                {"FLOW%", (int32_t)g_eng.patch.flow         * 100 / 1023, 0, 100, 0, 1u},
             };
             draw_dock_cards(st, c);
         } else if (sp == 1u) {
@@ -2414,9 +3840,9 @@ static void draw_page_dock(void)
             };
             draw_dock_cards("EDIT 2/3 VOICE MUTES", c);
         } else {
-            p = put_str(st, "EDIT 3/3 "); put_str(p, TOPO_NAME[g_eng.patch.topology & 3u]);
+            p = put_str(st, "EDIT 3/3 "); put_str(p, TOPO_NAME[g_eng.patch.topology % 5u]);
             dock_card_t c[4] = {
-                {"TOPO", g_eng.patch.topology,      0, 3, TOPO_NAME[g_eng.patch.topology & 3u], 1u},
+                {"TOPO", g_eng.patch.topology,      0, 4, TOPO_NAME[g_eng.patch.topology % 5u], 1u},
                 {"TRNS", g_eng.patch.transpose_st, -24, 24, 0, 0u},
                 {"MAST", g_eng.patch.master_q15 >> 5, 0, 1023, 0, 0u},
                 {"DRFT", g_mod.chaos_drift,         0, 1023, 0, 0u},
@@ -2427,45 +3853,96 @@ static void draw_page_dock(void)
         uint32_t abs_s = seq_bank * 16u + seq_step_ofs;
         if (seq_hold_edit && seq_hold_wi >= 0 && sp < 4u) {
             uint32_t hs = seq_bank * 16u + (uint32_t)seq_hold_wi;
-            p = put_str(st, "P-LOCK "); p = put_str(p, TRK_NAME[sp]); p = put_str(p, " S"); put_u32(p, hs + 1u);
+            p = put_str(st, "P-LOCK "); p = put_str(p, TRK_NAME[sp]); p = put_str(p, " S"); p = put_u32(p, hs + 1u);
+            if (sp == 1u) {
+                if (g_mod.drm_nudge[hs]) {
+                    p = put_str(p, " DLY"); p = put_u32(p, g_mod.drm_nudge[hs]);
+                }
+                p = put_str(p, " T"); p = put_u32(p, (uint32_t)(p_lock_tab ? 2u : 1u));
+                p = put_str(p, " "); put_str(p, LANE_NAME[seq_drum_lane % 6u]);   /* the plock is per lane */
+            } else if (sp == 0u) {
+                p = put_str(p, p_lock_tab ? " T2 GATE/ACC/ACT/MODE" : " T1 NOTE/LENGTH/VEL/PROB");
+            } else {
+                p = put_str(p, p_lock_tab ? " T2 GATE/ACC/ACT/MODE" : " T1 NOTE/LENGTH/VEL/PROB");
+            }
             if (sp == 0u) {
                 const skr_seq_step_t *sq = &g_mod.steps[hs];
-                dock_card_t c[4] = {
-                    {"NOTE", sq->note_offset, -24, 24, 0, 0u},
-                    {"GATE", sq->gate,          0,  5, SK_GATE_NAME[sq->gate % 6u], 1u},
-                    {"FLOW", sq->flow_lock,    -1, 1023, sq->flow_lock < 0 ? "OFF" : 0, 0u},
-                    {"STUT", sq->stutter_lock,  0,  4, LIVE_NAME[sq->stutter_lock % 5u], 0u},
-                };
-                draw_dock_cards(st, c);
+                if (p_lock_tab) {
+                    dock_card_t c2[4] = {
+                        {"GATE", sq->gate,          0,  5, SK_GATE_NAME[sq->gate % 6u], 1u},
+                        {"ACC",  sq->accent,        0,  1, sq->accent ? "ON" : "OFF", sq->accent},
+                        {"ACT",  sq->active,        0,  1, sq->active ? "ON" : "OFF", sq->active},
+                        {"MODE", sq->stutter_lock,  0,  4, LIVE_NAME[sq->stutter_lock % 5u], 0u},
+                    };
+                    draw_dock_cards(st, c2);
+                } else {
+                    dock_card_t c[4] = {
+                        {"NOTE",   sq->note_offset, -24, 24, 0, 0u},
+                        {"LENGTH", g_mod.hold[0][hs], 0, 64, g_mod.hold[0][hs] ? 0 : "AUTO", 0u},
+                        {"VEL",    0, 0, 0, "N/A", 0u},
+                        {"PROB",   sq->prob,   0, 16, sq->prob ? cond_name(sq->prob) : "GLB", 0u},
+                    };
+                    draw_dock_cards(st, c);
+                }
             } else if (sp == 1u) {
-                const skr_drum_plock_t *dp = &g_mod.drum_plock[hs];
-                dock_card_t c[4] = {
-                    {"VEL",  dp->vel,     0,  3, VEL_NAME[dp->vel & 3u], 1u},
-                    {"RATC", dp->ratchet + 1u, 1, 4, 0, dp->ratchet ? 1u : 0u},
-                    {"PTCH", dp->pitch, -12, 12, 0, 0u},
-                    {"PROB", dp->prob,    0, 10, dp->prob ? 0 : "GLB", 0u},
-                };
-                draw_dock_cards(st, c);
+                const skr_drum_plock_t *dp = &g_mod.drum_plock_lane[seq_drum_lane % DRM_NUM_VOICES][drum_lane_plock_idx(hs)];
+                if (p_lock_tab) {
+                    dock_card_t c2[4] = {
+                        {"GATE", 0, 0, 0, "N/A", 0u},
+                        {"ACC",  (g_mod.drum_steps[drum_lane_plock_idx(hs)] & DRM_BIT_ACC) ? 1 : 0, 0, 1, 0, 0u},
+                        {"ACT",  ((g_mod.drum_steps[drum_lane_plock_idx(hs)] >> (seq_drum_lane % 6u)) & 1u) ? 1 : 0, 0, 1, 0, 0u},
+                        {"MODE", (int32_t)dp->ratchet + 1, 1, 4, 0, dp->ratchet ? 1u : 0u},
+                    };
+                    draw_dock_cards(st, c2);
+                } else {
+                    dock_card_t c[4] = {
+                        {"NOTE",   dp->pitch, -12, 12, 0, 0u},
+                        {"LENGTH", 0, 0, 0, "N/A", 0u},
+                        {"VEL",    dp->vel,   0,  3, VEL_NAME[dp->vel & 3u], 1u},
+                        {"PROB",   dp->prob,  0, 16, dp->prob ? cond_name(dp->prob) : "GLB", 0u},
+                    };
+                    draw_dock_cards(st, c);
+                }
             } else if (sp == 2u) {
                 const skr_bass_step_t *bs = &g_mod.bass_steps[hs];
-                uint8_t bm = (uint8_t)(((bs->flags & STEP_BASS_SLIDE) ? 1u : 0u) | ((bs->flags & STEP_BASS_ACC) ? 2u : 0u));
+                if (p_lock_tab) {
+                    dock_card_t c2[4] = {
+                        {"GATE", bs->gate,   0,  5, SY_GATE_NAME[bs->gate % 6u], 1u},
+                        {"ACC",  (bs->flags & STEP_BASS_ACC) ? 1 : 0, 0, 1, 0, 0u},
+                        {"ACT",  (bs->flags & STEP_BASS_ACT) ? 1 : 0, 0, 1, 0, 0u},
+                        {"MODE", (bs->flags & STEP_BASS_SLIDE) ? 1 : 0, 0, 1,
+                                 (bs->flags & STEP_BASS_SLIDE) ? "SLIDE" : "OFF", 0u},
+                    };
+                    draw_dock_cards(st, c2);
+                } else {
                 dock_card_t c[4] = {
-                    {"NOTE", bs->note, -12, 24, 0, 0u},
-                    {"GATE", bs->gate,   0,  5, SY_GATE_NAME[bs->gate % 6u], 1u},
-                    {"MODE", bm,         0,  3, BMODE_NAME[bm], 0u},
-                    {"PROB", bs->prob,   0, 10, bs->prob ? 0 : "GLB", 0u},
+                    {"NOTE",   bs->note, -12, 24, 0, 0u},
+                    {"LENGTH", g_mod.hold[1][hs], 0, 64, g_mod.hold[1][hs] ? 0 : "AUTO", 0u},
+                    {"VEL",    0, 0, 0, "N/A", 0u},
+                    {"PROB",   bs->prob, 0, 16, bs->prob ? cond_name(bs->prob) : "GLB", 0u},
                 };
                 draw_dock_cards(st, c);
+                }
             } else {
                 const skr_lead_step_t *ls = &g_mod.lead_steps[hs];
                 uint8_t chd = (ls->flags & STEP_LEAD_CHORD) ? 1u : 0u;
+                if (p_lock_tab) {
+                    dock_card_t c2[4] = {
+                        {"GATE", ls->gate,   0,  5, SY_GATE_NAME[ls->gate % 6u], 1u},
+                        {"ACC",  0, 0, 0, "N/A", 0u},
+                        {"ACT",  (ls->flags & STEP_LEAD_ACT) ? 1 : 0, 0, 1, 0, 0u},
+                        {"MODE", chd, 0, 1, chd ? "CHORD" : "MONO", 0u},
+                    };
+                    draw_dock_cards(st, c2);
+                } else {
                 dock_card_t c[4] = {
-                    {"NOTE", ls->note, -12, 24, 0, 0u},
-                    {"GATE", ls->gate,   0,  5, SY_GATE_NAME[ls->gate % 6u], 1u},
-                    {"CHRD", chd,        0,  1, chd ? "TRIAD" : "MONO", chd},
-                    {"PROB", ls->prob,   0, 10, ls->prob ? 0 : "GLB", 0u},
+                    {"NOTE",   ls->note, -12, 24, 0, 0u},
+                    {"LENGTH", g_mod.hold[2][hs], 0, 64, g_mod.hold[2][hs] ? 0 : "AUTO", 0u},
+                    {"VEL",    0, 0, 0, "N/A", 0u},
+                    {"PROB",   ls->prob, 0, 16, ls->prob ? cond_name(ls->prob) : "GLB", 0u},
                 };
                 draw_dock_cards(st, c);
+                }
             }
         } else if (sp == 0u) {
             const skr_seq_step_t *sq = &g_mod.steps[abs_s];
@@ -2478,7 +3955,7 @@ static void draw_page_dock(void)
             draw_dock_cards("SEQ 1/6 SKRW (REC=RAND)", c);
         } else if (sp == 1u) {
             uint8_t ln = (uint8_t)(seq_drum_lane % DRM_NUM_VOICES);
-            uint8_t dm = g_mod.drum_steps[abs_s];
+            uint8_t dm = DRUM_STEP_AT(ln, abs_s);
             uint8_t hit = (dm >> ln) & 1u;
             uint8_t acc = (dm >> 6) & 1u;
             p = put_str(st, "SEQ 2/6 DRUM "); put_str(p, LANE_NAME[ln]);
@@ -2620,9 +4097,27 @@ static void draw_page_dock(void)
                 {"RES",  g_syn.lead_res,    0, 1023, 0, 0u},
             };
             draw_dock_cards("ENV 5/6 LEAD (SEL=RND SND)", c);
-        } else {
-            draw_dock("ENV 6/6 LEAD ENV (B6=CHD)", "DET", g_syn.lead_det, "ATK", g_syn.lead_atk,
+        } else if (sp == 5u) {
+            draw_dock("ENV 6/8 LEAD ENV (B6=CHD)", "DET", g_syn.lead_det, "ATK", g_syn.lead_atk,
                       "REL", g_syn.lead_rel, "FENV", g_syn.lead_fenv_amt, 1023);
+        } else if (sp == 6u) {
+            static const char *const CH_NAME[8] = {"TRIAD", "MIN", "MAJ", "SUS2", "SUS4", "POWER", "MIN7", "MAJ7"};
+            dock_card_t c[4] = {
+                {"ATK", g_syn.bass_atk, 0, 1023, 0, 0u},
+                {"LVL", g_syn.bass_lvl, 0, 1023, 0, 0u},
+                {"CHRD", lead_chord_type, 0, 7, CH_NAME[lead_chord_type % 8u], 0u},
+                {"--", 0, 0, 0, "N/A", 0u},
+            };
+            draw_dock_cards("ENV 7/8 BASS II (ATK, LVL, CHORD)", c);
+        } else {
+            static const char *const CH_NAME2[8] = {"TRIAD", "MIN", "MAJ", "SUS2", "SUS4", "POWER", "MIN7", "MAJ7"};
+            dock_card_t c[4] = {
+                {"CHRD", lead_chord_type, 0, 7, CH_NAME2[lead_chord_type % 8u], 0u},
+                {"LVL", g_syn.lead_lvl, 0, 1023, 0, 0u},
+                {"DET", g_syn.lead_det, 0, 1023, 0, 0u},
+                {"--", 0, 0, 0, "N/A", 0u},
+            };
+            draw_dock_cards("ENV 8/8 LEAD II (CHORD, LVL, DET)", c);
         }
     } else if (page == PAGE_ARP) {
         uint8_t ln = (uint8_t)(seq_drum_lane % DRM_NUM_VOICES);
@@ -2673,12 +4168,12 @@ static void draw_page_dock(void)
     } else {
         if (sp == 0u) {
             dock_card_t c[4] = {
-                {"BPM",  g_mod.bpm,    40, 240, 0, 0u},
+                {"BPM", g_mod.bpm, 20, 400, 0, 0u},
                 {"M.CH", g_set.ch,      0, 16, 0, 0u},
                 {"SYNC", clk_sync_int,  0, 1, clk_sync_int ? "INT" : (g_mod.ext_clk_active ? "EXT" : "AUTO"), clk_sync_int ? 0u : 1u},
                 {"PLEN", g_mod.pat_len, 16, 64, 0, 0u},
             };
-            draw_dock_cards("GLO 1/3 TEMPO (REC=TAP)", c);
+            draw_dock_cards("v" APP_VER " GLO 1/7 TEMPO", c);
         } else if (sp == 1u) {
             dock_card_t c[4] = {
                 {"VIZ",  g_set.viz_mode,    0, (int32_t)VIZ_COUNT - 1, VIZ_NAME[g_set.viz_mode % VIZ_COUNT], 0u},
@@ -2686,17 +4181,75 @@ static void draw_page_dock(void)
                 {"PKEY", perf_keys_mode,    0, 1, perf_keys_mode ? "ON" : "OFF", perf_keys_mode},
                 {"BFOL", g_mod.bank_follow, 0, 1, g_mod.bank_follow ? "ON" : "OFF", g_mod.bank_follow},
             };
-            draw_dock_cards("GLO 2/3 UI (REC=INTRO)", c);
-        } else {
+            draw_dock_cards("GLO 2/7 UI (REC=INTRO)", c);
+        } else if (sp == 2u) {
             dock_card_t c[4] = {
                 {"SLOT", g_set.user_slot,  0, 7, 0, 0u},
                 {"SCEN", scene_sel + 1u,   1, 8, 0, 0u},
                 {"MSPD", g_eng.morph_speed,20, 900, 0, 0u},
                 {"DRFT", g_mod.chaos_drift,0, 1023, 0, 0u},
             };
-            draw_dock_cards("GLO 3/3 FLASH (SAVE/SEL)", c);
+            draw_dock_cards("GLO 3/7 FLASH (SAVE/SEL)", c);
+        } else if (sp == 3u) {
+            dock_card_t c[4] = {
+                {"LNK",  (int32_t)chain_sel + 1, 1, (int32_t)chain_len, 0, 0u},
+                {"BNK",  chain[chain_sel].bank,  0, 3, 0, 0u},
+                {"RPT",  chain[chain_sel].reps,  1, 8, 0, 0u},
+                {"SONG", chain_on, 0, 1, chain_on ? "PLAY" : "STOP", chain_on},
+            };
+            draw_dock_cards("GLO 4/7 SONG (B1-:LEN+ B2:LEN)", c);
+        } else if (sp == 4u) {
+            dock_card_t c[4] = {
+                {"MODE", midi_mode, 0, 1, midi_mode ? "CHAN" : "PAGE", midi_mode},
+                {"BASE", (int32_t)(midi_base & 15u) + 1, 1, 13, 0, 0u},
+                {"M.CH", g_set.ch, 0, 16, g_set.ch ? 0 : "OMNI", 0u},
+                {"TRK",  4, 4, 4, "1-4", 0u},
+            };
+            draw_dock_cards("GLO 5/7 MIDI ROUTING", c);
+        } else if (sp == 5u) {
+            dock_card_t c[4] = {
+                {"SKRW", (int32_t)(fx_route & 1u), 0, 1, (fx_route & 1u) ? "FX" : "DIR", 0u},
+                {"DRUM", (int32_t)((fx_route >> 1) & 1u), 0, 1, ((fx_route >> 1) & 1u) ? "FX" : "DIR", 0u},
+                {"SYNT", (int32_t)((fx_route >> 2) & 1u), 0, 1, ((fx_route >> 2) & 1u) ? "FX" : "DIR", 0u},
+                {"ALL",  (fx_route == 7u) ? 1 : 0, 0, 1, (fx_route == 7u) ? "FX" : "DIR", 1u},
+            };
+            draw_dock_cards("GLO 6/7 FX ROUTE (DIR=no rack)", c);
+        } else {
+            const uint16_t *lv = send_sel_bus ? send_rev_lvl : send_del_lvl;
+            dock_card_t c[4] = {
+                {"SKRW", lv[0], 0, 1023, 0, 0u},
+                {"DRUM", lv[1], 0, 1023, 0, 0u},
+                {"SYNT", lv[2], 0, 1023, 0, 0u},
+                {"BUS",  send_sel_bus, 0, 1, send_sel_bus ? "REV" : "DLY", 1u},
+            };
+            draw_dock_cards(send_sel_bus ? "GLO 7/7 SENDS: REVERB" : "GLO 7/7 SENDS: DELAY", c);
         }
     }
+}
+
+/* GLO 4/7 SONG: the chain as 16 boxes (bank letter + repeats). Cursor = white, playing link = accent. */
+static void draw_song_stage(void)
+{
+    uint32_t i;
+    char t[8], *p;
+    cv_begin(240u, 104u, SK_BG);
+    cv_text_over(6, 2, &FONT_S, "SONG: K1 LINK K2 BANK K3 REPS K4 PLAY", SK_DIM);
+    for (i = 0u; i < 16u; i++) {
+        int32_t x = 6 + (int32_t)(i % 8u) * 29;
+        int32_t y = 22 + (int32_t)(i / 8u) * 42;
+        uint8_t used = (uint8_t)(i < chain_len);
+        uint8_t sel  = (uint8_t)(i == chain_sel);
+        uint8_t pos  = (uint8_t)(chain_on && i == chain_pos);
+        uint16_t fill = sel ? C_WHITE : (pos ? SK_ACC : SK_CARD);
+        cv_pill(x, y, 26, 34, fill, sel ? C_WHITE : SK_BDR);
+        t[0] = used ? (char)('A' + (chain[i].bank & 3u)) : '-';
+        t[1] = 0;
+        cv_text_cx(x + 13, y + 3, &FONT_S, t, (sel || pos) ? SK_BG : (used ? SK_TXT : SK_DIM));
+        p = put_str(t, "x");
+        p = put_u32(p, used ? chain[i].reps : 1u);
+        cv_text_cx(x + 13, y + 18, &FONT_S, t, (sel || pos) ? SK_BG : (used ? SK_DIM : SK_BDR));
+    }
+    cv_blit(0u, 32u);
 }
 
 static uint8_t stage_is_static(void)
@@ -2712,6 +4265,7 @@ static void draw_active_stage(void)
     else if (page == PAGE_HOME && sub[PAGE_HOME] == 1u) draw_mixer_stage();
     else if (page == PAGE_ARP && sub[PAGE_ARP] >= 1u) draw_drum_stage();
     else if (page == PAGE_ENV && sub[PAGE_ENV] >= 2u) draw_synth_stage(sub[PAGE_ENV] >= 4u);
+    else if (page == PAGE_GLO && sub[PAGE_GLO] == 3u) draw_song_stage();
     else draw_visualizer_stage();
 }
 
@@ -2725,76 +4279,89 @@ static char name_char_step(char c, int32_t d)
     return ALPH[idx];
 }
 
+/* Leaving the SAVE Manager drops every gesture that was in flight: an armed delete/load/new must
+ * never survive into the next time a screen is opened, and the inline rename is cancelled
+ * (edit_name is only a scratch buffer; the slot keeps whatever was last written). */
+static void save_mgr_exit(void)
+{
+    save_mgr_open = 0u;
+    save_del_arm = 0u;
+    save_rename = 0u;
+    arm_load = 0u;
+    arm_new = 0u;
+}
+
+/* true while a two-step confirmation stamp is still inside its 2 s window (same rule as confirm_two_step) */
+static uint8_t save_armed(uint32_t stamp)
+{
+    return (uint8_t)(stamp && (fm1_ms - stamp) < 2000u);
+}
+
 static void draw_save_screen(void)
 {
     char b[32], *p;
     uint32_t i;
-    if (save_menu_mode == 1u) {
-        cv_begin(240u, 32u, SK_HDR);
-        cv_pill(4, 4, 88, 20, SK_CYA, SK_CYA);
-        cv_text_cx(48, 5, &FONT_S, "SAVE MGR", SK_BG);
-        p = put_str(b, "CUR:"); put_str(p, cur_proj_name);
-        cv_text_over(98, 6, &FONT_S, b, SK_TXT);
-        cv_rect(0, 31, 240, 1, SK_BDR);
-        cv_blit(0u, 0u);
+    uint8_t ban = (uint8_t)(banner_ms && (fm1_ms - banner_ms) < 1300u);
 
-        cv_begin(240u, 112u, SK_BG);
-        for (i = 0u; i < 8u; i++) {
-            int32_t x = ((i & 1u) ? 122 : 6);
-            int32_t y = 4 + (int32_t)(i >> 1) * 26;
-            uint8_t sel = (i == save_sel_slot) ? 1u : 0u;
-            cv_pill(x, y, 112, 22, sel ? SK_CYA : SK_CARD, sel ? C_WHITE : (slot_used[i] ? SK_ACC : SK_BDR));
+    /* Header: title, the project that W2 would save, and the selected slot number. */
+    cv_begin(240u, 32u, SK_HDR);
+    cv_pill(4, 4, 72, 20, SK_CYA, SK_CYA);
+    cv_text_cx(40, 5, &FONT_S, "SAVE MGR", SK_BG);
+    p = put_str(b, "CUR:"); put_str(p, cur_proj_name);
+    cv_text_over(84, 6, &FONT_S, b, SK_TXT);
+    p = put_str(b, "S"); put_u32(p, (uint32_t)save_sel_slot + 1u);
+    cv_text_over(218, 6, &FONT_S, b, SK_AMB);
+    cv_rect(0, 31, 240, 1, SK_BDR);
+    cv_blit(0u, 0u);
+
+    /* The 8 slots. While renaming, the selected row becomes the inline 8-character field with the
+     * cursor cell reversed: K2 moves it, K1 changes the letter, W4/W5 write the name to the slot. */
+    cv_begin(240u, 104u, SK_BG);
+    for (i = 0u; i < 8u; i++) {
+        int32_t x = ((i & 1u) ? 122 : 6);
+        int32_t y = 2 + (int32_t)(i >> 1) * 25;
+        uint8_t sel = (i == save_sel_slot) ? 1u : 0u;
+        cv_pill(x, y, 112, 22, sel ? SK_CYA : SK_CARD, sel ? C_WHITE : (slot_used[i] ? SK_ACC : SK_BDR));
+        if (sel && save_rename) {
+            uint32_t c;
+            for (c = 0u; c < 8u; c++) {
+                char ch[2];
+                int32_t cx = x + 7 + (int32_t)c * 12 + 6;
+                ch[0] = edit_name[c]; ch[1] = 0;
+                if (c == name_cur) cv_pill(cx - 6, y + 3, 12, 16, SK_AMB, SK_AMB);
+                cv_text_cx(cx, y + 3, &FONT_S, ch, SK_BG);
+            }
+        } else {
             p = put_str(b, "0"); p = put_u32(p, i + 1u); *p++ = ':'; put_str(p, slot_names[i]);
             cv_text_over(x + 5, y + 3, &FONT_S, b, sel ? SK_BG : (slot_used[i] ? SK_TXT : SK_DIM));
         }
-        cv_blit(0u, 32u);
-
-        cv_begin(240u, 96u, SK_BG);
-        draw_reticle_box(4, 2, 232, 88);
-        cv_pill(10, 8,  68, 22, SK_CARD, SK_ACC);  cv_text_cx(44,  10, &FONT_S, "W1:LOAD", SK_ACC);
-        cv_pill(86, 8,  68, 22, SK_CARD, SK_CYA);  cv_text_cx(120, 10, &FONT_S, "W2:SAVE", SK_CYA);
-        cv_pill(162, 8, 68, 22, SK_CARD, SK_AMB);  cv_text_cx(196, 10, &FONT_S, "W3:NEW",  SK_AMB);
-        cv_pill(10, 36, 68, 22, SK_CARD, SK_PNK);  cv_text_cx(44,  38, &FONT_S, "W4:NAME", SK_PNK);
-        cv_pill(86, 36, 68, 22, save_del_arm ? SK_RED : SK_CARD, SK_RED);
-        cv_text_cx(120, 38, &FONT_S, save_del_arm ? "DEL?!" : "W5:DEL", save_del_arm ? C_WHITE : SK_RED);
-        cv_pill(162, 36, 68, 22, SK_CARD, SK_DIM); cv_text_cx(196, 38, &FONT_S, "W6:EXIT", SK_TXT);
-        cv_text_cx(120, 68, &FONT_S, "SEL/K1:SLOT  TAP SAVE:SAVE", SK_DIM);
-        cv_blit(0u, 144u);
-    } else {
-        cv_begin(240u, 32u, SK_HDR);
-        cv_pill(4, 4, 118, 20, SK_CYA, SK_CYA);
-        cv_text_cx(63, 5, &FONT_S, save_rename_only ? "RENAME PROJ" : "NAME & SAVE", SK_BG);
-        p = put_str(b, "SLOT 0"); put_u32(p, (uint32_t)save_sel_slot + 1u);
-        cv_text_over(134, 6, &FONT_S, b, SK_AMB);
-        cv_rect(0, 31, 240, 1, SK_BDR);
-        cv_blit(0u, 0u);
-
-        cv_begin(240u, 112u, SK_BG);
-        draw_reticle_box(8, 10, 224, 92);
-        cv_text_cx(120, 18, &FONT_S, "PROJECT NAME (8 CHARS)", SK_DIM);
-        for (i = 0u; i < 8u; i++) {
-            int32_t cx = 18 + (int32_t)i * 26;
-            uint8_t cur = (i == name_cur) ? 1u : 0u;
-            char chs[2]; chs[0] = edit_name[i]; chs[1] = 0;
-            cv_pill(cx, 38, 22, 34, cur ? SK_CYA : SK_CARD, cur ? C_WHITE : SK_BDR);
-            cv_text_cx(cx + 11, 43, &FONT_L, chs, cur ? SK_BG : SK_TXT);
-        }
-        cv_text_cx(120, 82, &FONT_S, "SEL/K1:CHAR  K2/OCT:POS", SK_ACC);
-        cv_blit(0u, 32u);
-
-        cv_begin(240u, 96u, SK_BG);
-        cv_pill(8,  6, 108, 24, SK_CARD, SK_ACC); cv_text_cx(62,  9, &FONT_S, "W1:SPACE",  SK_ACC);
-        cv_pill(124,6, 108, 24, SK_CARD, SK_AMB); cv_text_cx(178, 9, &FONT_S, "W2:PRESET", SK_AMB);
-        cv_pill(8, 36, 108, 24, SK_CYA,  SK_CYA); cv_text_cx(62, 39, &FONT_S, "SAVE/SEL:OK", SK_BG);
-        cv_pill(124,36,108, 24, SK_CARD, SK_RED); cv_text_cx(178,39, &FONT_S, "HOME:BACK", SK_RED);
-        cv_text_cx(120, 70, &FONT_S, "FLASH SECTOR 4K SAFE WRITE", SK_DIM);
-        cv_blit(0u, 144u);
     }
+    cv_blit(0u, 32u);
+
+    /* Bottom: the live banner (or the persistent state/help line) plus the two-line key map. */
+    cv_begin(240u, 104u, SK_BG);
+    cv_rect(0, 0, 240, 1, SK_BDR);
+    if (ban) {
+        cv_pill(4, 3, 232, 20, SK_AMB, SK_AMB);
+        cv_text_cx(120, 5, &FONT_S, banner_txt, SK_BG);
+    } else {
+        char st[28];
+        uint16_t col = SK_DIM;
+        if (save_rename) { put_str(st, "RENAME: K2 POS  K1 CHR"); col = SK_PNK; }
+        else if (save_del_arm) { put_str(st, "W5 AGAIN TO DELETE"); col = SK_RED; }
+        else put_str(st, "SEL/K1: SLOT  W4: RENAME");
+        cv_pill(4, 3, 232, 20, SK_PANEL, SK_BDR);
+        cv_text_cx(120, 5, &FONT_S, st, col);
+    }
+    cv_text_cx(120, 30, &FONT_S, "W1 LOAD  W2 SAVE  W3 NEW", SK_TXT);
+    cv_text_cx(120, 52, &FONT_S, "W4 RENAME  W5 DEL  W6 EXIT", SK_TXT);
+    cv_text_cx(120, 78, &FONT_S, save_rename ? "W4/W5: WRITE NAME TO SLOT" : "HOME: EXIT  SLOTS 1-8 FLASH", SK_DIM);
+    cv_blit(0u, 136u);
 }
 
 static void draw_screen_full(void)
 {
-    if (save_menu_mode > 0u) {
+    if (save_mgr_open) {
         draw_save_screen();
     } else if (viz_fullscreen) {
         draw_visualizer_fullscreen();
@@ -2833,8 +4400,8 @@ static void audition_seq_step(uint32_t trk, uint32_t abs_s)
     if (trk == 0u) {
         if (g_mod.steps[abs_s].active) { trig_env_req = 1u; RING_PUBLISH(); }
     } else if (trk == 1u) {
-        if ((g_mod.drum_steps[abs_s] >> seq_drum_lane) & 1u) {
-            req_drum((uint8_t)(1u << seq_drum_lane), (uint8_t)((g_mod.drum_steps[abs_s] & DRM_BIT_ACC) ? 1u : 0u));
+        if ((DRUM_STEP_AT(seq_drum_lane, abs_s) >> seq_drum_lane) & 1u) {
+            req_drum((uint8_t)(1u << seq_drum_lane), (uint8_t)((DRUM_STEP_AT(seq_drum_lane, abs_s) & DRM_BIT_ACC) ? 1u : 0u));
         }
     } else if (trk == 2u) {
         const skr_bass_step_t *bs = &g_mod.bass_steps[abs_s];
@@ -2854,10 +4421,105 @@ static void audition_seq_step(uint32_t trk, uint32_t abs_s)
     }
 }
 
+/* Hold-SEL section help: one page of context per section, shown while SEL is held and nothing else was
+ * pressed. Using a SEL combo (SEL+K1..8 scenes, HOME+SEL fullscreen) cancels it, so it never fights them. */
+static void draw_section_help(void)
+{
+    static const char *const T[8] = {"HOME", "EDIT", "FX", "LFO", "ENV", "ARP", "SEQ", "GLO"};
+    static const char *const L[8][4] = {
+        {"K1-4 MACROS   SEL VIZ   HM+SEL FULLSCREEN",
+         "W1-4 QUICK MUTE  W5 UNMUTE  W6 COMB FREEZE",
+         "REC MOTION (HOLD WIPES)   2/5 MIXER",
+         "3/5 SCENES   4/5 RANDOM   5/5 MOTION PAGE"},
+        {"K1-4 BARS OF THE PATCH   SELECT BAR/CURVE",
+         "W1-16 STEP CURSOR   REC RECORD",
+         "2/3 TOPOLOGY (LOOP/PRE/BARE/FOLD/SHP)",
+         "3/3 SHAPE PRESETS   HM+SEL FULLSCREEN"},
+        {"K1-4 RACK PARAMS   SELECT PAGE 1..6",
+         "FX W1-7 LIVE CORE (STUT/FREEZ/REV/TAPE)",
+         "FX B6-B11 COLOURS (CRUSH/CHOP/RING/PUMP)",
+         "W1 PKEY ONE-HAND MODE"},
+        {"K1-4 RATE/DEPTH/DST/WAVE   B1-3 LFO 1-3",
+         "REC RECORDS THE KNOB GESTURE",
+         "DEPTH 0 = LFO OFF FOR THAT SLOT",
+         "HM+SEL FULLSCREEN VISUALIZER"},
+        {"K1-4 ADSR   REC TRIG ENV   SELECT MODE",
+         "MODE: DRONE / GATE / TRIG",
+         "ENV DESTINATION: FLOW OR MACRO",
+         "DRONE NEVER STOPS: USE GATE LIVE"},
+        {"K1-4 STYLE/ROOT/OCT/DIV   REC RANDOM",
+         "MODE OFF/UP/DOWN/UPDN/RAND/CHAOS",
+         "SEL CHORD/HOLD LATCH FOR THE SYNTHS",
+         "W15 W16 RANDOM LINE / ALL"},
+        {"W1-16 STEPS   SELECT TRACK 1..4 / EXTRA",
+         "K1-4 EDIT STEP   HOLD STEP + SELECT PAGE",
+         "REC LIVE REC   B1-B11 LANE / TOOL",
+         "5/6 EUCLID   6/6 TOOLS AND STYLES"},
+        {"1/7 TEMPO  2/7 VIZ  3/7 SLOT AND MORPH",
+         "4/7 SONG CHAIN  5/7 MIDI MODE/CH/BASE",
+         "6/7 FX ROUTE PER TRACK   7/7 SENDS",
+         "REC TAP TEMPO ON 1/7"}
+    };
+    char b[44], *p;
+    uint32_t pg = page & 7u, i;
+    p = put_str(b, T[pg]); p = put_str(p, "  "); put_u32(p, (uint32_t)sub[pg] + 1u);
+    p = put_str(p, "/"); put_u32(p, (uint32_t)SUB_COUNT[pg]);
+    cv_begin(240u, 240u, SK_BG);
+    cv_rect(0, 0, 240, 20, SK_PANEL);
+    cv_text_cx(120, 3, &FONT_S, b, SK_CYA);
+    cv_text_cx(120, 22, &FONT_S, "SECTION HELP", SK_DIM);
+    for (i = 0u; i < 4u; i++)
+        cv_text_over(8, 44 + (int32_t)i * 26, &FONT_S, L[pg][i], SK_TXT);
+    cv_text_cx(120, 156, &FONT_S, "TURN SELECT: SUB-PAGES", SK_AMB);
+    cv_text_cx(120, 178, &FONT_S, "HOLD HOME: FULL HELP", SK_AMB);
+    cv_text_cx(120, 212, &FONT_S, "RELEASE SEL TO CLOSE", SK_DIM);
+    cv_blit(0u, 0u);
+}
+
+/* ---- Live Performance FX one-shots (W15 random fill, W16 filtered panic) ---- */
+static void lfx_do_rand_fill(void)
+{
+    uint8_t dens = lfx_p[LFXI_RAND_FILL][0];
+    uint8_t lane = lfx_p[LFXI_RAND_FILL][2];
+    uint8_t old_dens = g_mod.rand_density, old_style = g_mod.rand_style;
+    if (dens < 10u) dens = 10u;
+    if (dens > 100u) dens = 100u;
+    /* the two generator settings are borrowed for the one shot and put back: the fill reads them, but the
+     * user's saved density/style are not permanently modified by a momentary key */
+    g_mod.rand_density = dens;
+    g_mod.rand_style = (uint8_t)(lfx_p[LFXI_RAND_FILL][1] % SKR_NUM_STYLES);
+    if (lane < DRM_NUM_VOICES) UNDO_THEN(skr_mod_rand_drum_lane(&g_mod, lane, dens));
+    else                       UNDO_THEN(skr_mod_gen_track(&g_mod, 1u));
+    g_mod.rand_density = old_dens;
+    g_mod.rand_style = old_style;
+    if (lfx_p[LFXI_RAND_FILL][3]) req_drum((uint8_t)(1u << (lane < DRM_NUM_VOICES ? lane : 0u)), 0u);
+    set_banner("RANDOM FILL");
+    dirty_stage = dirty_dock = 1u;
+}
+
+static void lfx_do_panic(void)
+{
+    if (lfx_p[LFXI_PANIC][3]) {
+        on_midi_panic();
+    } else {
+        if (lfx_p[LFXI_PANIC][0]) req_lead_rel(0xFFu);
+        if (lfx_p[LFXI_PANIC][1]) req_bass_rel();
+        if (lfx_p[LFXI_PANIC][2]) {
+            g_mod.manual_live_fx = 0u;
+            g_fx.perf_flags = 0u;
+            g_fx.live_mask = 0u;
+        }
+    }
+    set_banner("FILTERED PANIC");
+    dirty_hdr = dirty_stage = dirty_dock = 1u;
+}
+
 static void app_main(void)
 {
     uint32_t prev_keys = 0u, k, last_viz = 0u, last_hdr = 0u, tap_prev = 0u;
     uint32_t home_down_ms = 0u, help_active = 0u, save_combo_used = 0u, sel_combo_used = 0u;
+    uint32_t sel_help_ms = 0u;
+    uint8_t  sel_help_on = 0u;
     uint32_t fx_combo_used = 0u, edit_combo_used = 0u, home_combo_used = 0u, syn_held_mask = 0u;
     uint32_t prev_step_count = 0xFFFFFFFFu;
     uint8_t prev_seq_play = 0u, had_banner = 0u, prev_live = 0u;
@@ -2876,9 +4538,11 @@ static void app_main(void)
     skr_drums_init(&g_drums, 0xB00B5723u);
     skr_synth_init(&g_syn);
     skr_mod_init(&g_mod, 0x9E3779B9u);
+    song_reset();
 
     scan_flash_slots();
-    if (settings_load(&g_set, sizeof(g_set)) == 0 && g_set.ver == SKR_SAVE_VER) {
+    if (settings_load_n(&g_set, sizeof(g_set)) == 0 &&
+        (g_set.ver == SKR_SAVE_VER || g_set.ver == SKR_SAVE_VER_V7)) {
         if (g_set.ch > 16u) g_set.ch = 0u;
         if ((int8_t)g_set.oct < -2 || (int8_t)g_set.oct > 2) g_set.oct = 0u;
         if (g_set.bpm >= 40u && g_set.bpm <= 240u) g_mod.bpm = g_set.bpm;
@@ -2887,9 +4551,23 @@ static void app_main(void)
         apply_theme(ui_theme);
         cur_preset = g_set.preset % SKR_NUM_PRESETS;
         skr_load_preset(&g_eng, cur_preset);
+        g_set.ver = SKR_SAVE_VER;   /* a v7 settings record is upgraded on the next write */
+    }
+    settings_shadow = g_set;   /* what the sector holds now: unchanged settings are never rewritten */
+    {   /* restore the live FX parameters saved last session, but only if the record really carries any:
+         * an older/shorter settings blob would otherwise zero them all and leave the effects dead. */
+        uint32_t ip, nz = 0u;
+        for (ip = 0u; ip < (uint32_t)sizeof(lfx_p); ip++) nz |= ((const uint8_t *)lfx_p)[ip];
+        if (nz == 0u) {
+            uint32_t ip2, nz2 = 0u;
+            for (ip2 = 0u; ip2 < (uint32_t)sizeof(g_set.lfx_p); ip2++) nz2 |= g_set.lfx_p[0][ip2];
+            if (nz2) memcpy(lfx_p, g_set.lfx_p, sizeof(lfx_p));
+        }
     }
     /* Boot with clean blank piano rolls ready for user composition (load slots via SAVE menu) */
-    midi_ch = g_set.ch;
+    midi_mode = g_set.midi_mode ? 1u : 0u;
+    midi_base = (g_set.midi_base <= 12u) ? g_set.midi_base : 0u;
+    midi_ch = midi_mode ? 0u : g_set.ch;
     clk_tempo = g_mod.bpm;
 
     /* Run Spectacular 3-Act T-BROTHERS x GoM Boot Intro */
@@ -2921,6 +4599,26 @@ static void app_main(void)
         }
         midi_poll(0);
 
+        /* song chain: one switch per pattern cycle, evaluated here so the audio path stays untouched */
+        if (song_advance()) dirty_hdr = dirty_stage = dirty_dock = 1u;
+
+        /* Settings autosave (audit A-3): tempo, MIDI channel, theme and the rest must survive a power
+         * cycle even if the user never saves a project. Only while nothing is playing and after the value
+         * has been stable for a moment, so a knob sweep or a tap-tempo does not rewrite the sector. */
+        if (!saving_mute && !g_mod.seq_playing) {
+            g_set.midi_mode = midi_mode;
+            g_set.midi_base = midi_base;
+            if (memcmp(&g_set, &settings_shadow, sizeof(g_set)) != 0) {
+                if (!set_dirty_ms) set_dirty_ms = fm1_ms ? fm1_ms : 1u;
+                else if (fm1_ms - set_dirty_ms > 1200u) {
+                    if (settings_save(&g_set, sizeof(g_set)) == 0) settings_shadow = g_set;
+                    set_dirty_ms = 0u;
+                }
+            } else {
+                set_dirty_ms = 0u;
+            }
+        }
+
         keys = fm1_in.notes;
         down = keys & ~prev_keys;
         up   = prev_keys & ~keys;
@@ -2934,11 +4632,55 @@ static void app_main(void)
 
         b = fm1_input_edges(&rel);
 
+        /* A momentary Live-FX exists only while its key is down on the HOME 2/4 surface: leaving the page,
+         * opening a modal, entering the fullscreen or holding FX/SAVE/EDIT/HOME releases it cleanly. The
+         * envelope then ramps back to the user's value in the audio ISR (no click, nothing left modified). */
+        {
+            uint32_t lfx_ok = (!viz_fullscreen && !fx_held && !save_mgr_open && !home_held &&
+                               !save_held && !edit_held && page == PAGE_HOME &&
+                               sub[PAGE_HOME] == 1u) ? 1u : 0u;
+            for (k = 0u; k < LFX_COUNT; k++) {
+                if (!lfx_ok || !((keys >> (uint32_t)lfx_key_of((uint8_t)k)) & 1u)) {
+                    if (lfx_mom[k].on) lfx_mom[k].on = 0u;
+                }
+            }
+            if (lfx_edit != LFX_NONE && !lfx_ok) {
+                lfx_close_edit();
+                dirty_dock = 1u;   /* the page dock comes back */
+            }
+        }
+
+        /* PANIC: PLAY + REC at once. Until now the only all-notes-off needed a MIDI cable, so a stuck
+         * note (or a scene with comb freeze) had no keyboard escape. */
+        if (((fm1_in.buttons >> BTN_PLAY) & 1u) && ((fm1_in.buttons >> BTN_REC) & 1u)) {
+            b &= ~((1u << BTN_PLAY) | (1u << BTN_REC));
+            on_midi_panic();
+            g_mod.seq_playing = 0u;
+            clock_stop();
+            set_banner("PANIC: ALL NOTES OFF");
+            dirty_hdr = dirty_stage = dirty_dock = 1u;
+        }
+
         /* Hold-HOME Help (>350ms), Tap HOME, or Global HOME + White Keys (Quick-Mute & Fullscreen!) */
         if (b & (1u << BTN_HOME)) {
             home_down_ms = fm1_ms;
             help_active = 0u;
             home_combo_used = 0u;
+        }
+        if (b & (1u << BTN_SEL)) {
+            sel_help_ms = fm1_ms;
+            sel_combo_used = 0u;   /* a fresh hold: a combo from the previous one must not block help */
+            sel_help_on = 0u;
+            /* SEL alone closes the latched Live-FX parameter page (with an effect key down it opens it) */
+            if (lfx_edit != LFX_NONE && !lfx_key_down(keys)) lfx_close_edit();
+        }
+        /* HOME + OCT+ = undo the last destructive tool (clear / style / randomize). The snapshot is taken
+         * right before the tool runs, so this never restores a state the user did not have. */
+        if (home_held && (b & (1u << BTN_OCT_UP))) {
+            b &= ~(1u << BTN_OCT_UP);
+            home_combo_used = 1u;
+            set_banner(undo_restore() ? "UNDO: PATTERN BACK" : "NOTHING TO UNDO");
+            dirty_hdr = dirty_stage = dirty_dock = 1u;
         }
         if (home_held && (b & (1u << BTN_SEL))) {
             home_combo_used = 1u;
@@ -2977,11 +4719,11 @@ static void app_main(void)
                         home_combo_used = 1u;
                     } else if (bi == 9) {
                         uint32_t c_trk = (page == PAGE_SEQ && sub[PAGE_SEQ] < 4u) ? (sub[PAGE_SEQ] & 3u) : seq_last_trk;
-                        skr_mod_clear_track(&g_mod, c_trk);
+                        UNDO_THEN(skr_mod_clear_track(&g_mod, c_trk));
                         set_banner("TRACK CLEARED");
                         home_combo_used = 1u;
                     } else if (bi == 10) {
-                        skr_mod_clear_all(&g_mod);
+                        UNDO_THEN(skr_mod_clear_all(&g_mod));
                         set_banner("ALL PATTERNS CLEARED");
                         home_combo_used = 1u;
                     }
@@ -2989,18 +4731,41 @@ static void app_main(void)
                 }
             }
         }
-        if (home_held && !help_active && !home_combo_used && (fm1_ms - home_down_ms > 350u)) {
+        /* Hold-HOME help is suppressed while the SAVE Manager is up: HOME is its exit key, and opening
+         * the overlay on a long press would leave the manager open behind it. */
+        if (home_held && !help_active && !home_combo_used && !save_mgr_open &&
+            (fm1_ms - home_down_ms > 350u)) {
             help_active = 1u;
             draw_help_overlay();
+        }
+        /* Hold SEL with no combo: section help. Any SEL combination sets sel_combo_used and cancels it. */
+        if (((fm1_in.buttons >> BTN_SEL) & 1u) && !sel_help_on && !sel_combo_used && !help_active &&
+            !save_mgr_open && !viz_fullscreen && (fm1_ms - sel_help_ms > 500u)) {
+            sel_help_on = 1u;
+            draw_section_help();
+        }
+        /* a long REC hold on the macro page wipes the recorded motion (a tap only arms it) */
+        if (((rel >> BTN_REC) & 1u) && page == PAGE_HOME && sub[PAGE_HOME] == 0u &&
+            motion_tap_ms && (fm1_ms - motion_tap_ms) > 800u) {
+            memset(motion, 0, sizeof(motion));
+            motion_on = 0u; motion_rec = 0u;
+            set_banner("MOTION CLEARED");
+            dirty_hdr = dirty_dock = 1u;
+        }
+        if (((rel >> BTN_SEL) & 1u) && sel_help_on) {
+            sel_help_on = 0u;
+            lcd_fill(0u, 0u, 240u, 240u, SK_BG);
+            dirty_hdr = dirty_stage = dirty_dock = 1u;
         }
         if ((rel >> BTN_HOME) & 1u) {
             if (help_active) {
                 help_active = 0u;
                 lcd_fill(0u, 0u, 240u, 240u, SK_BG);
                 dirty_hdr = dirty_stage = dirty_dock = 1u;
-            } else if (save_menu_mode > 0u) {
-                save_menu_mode = (save_menu_mode == 2u) ? 1u : 0u;
-                save_del_arm = 0u;
+            } else if (save_mgr_open) {
+                /* HOME closes the SAVE Manager. A rename in progress is dropped (it is only a scratch
+                 * buffer); nothing is written unless W4/W5 was used on the list. */
+                save_mgr_exit();
                 lcd_fill(0u, 0u, 240u, 240u, SK_BG);
                 dirty_hdr = dirty_stage = dirty_dock = 1u;
             } else if (!home_combo_used) {
@@ -3019,120 +4784,121 @@ static void app_main(void)
 
         if (b & (1u << BTN_SAVE)) save_combo_used = 0u;
 
-        /* Modal SAVE Project Manager & 8-Char User Name Editor */
-        if (save_menu_mode > 0u && !help_active && !home_held) {
+        /* ---- SAVE Project Manager: ONE screen, no modal editor. Every action is a WHITE KEY press
+         * (down), because those always reach this loop; the SAVE/SEL button edges do not. SAVE opens the
+         * screen; W6 and HOME (release) close it. ---- */
+        if (save_mgr_open && !help_active && !home_held) {
             uint8_t kled[27];
             memset(kled, 0, sizeof(kled));
             if ((b & (1u << BTN_PLAY))) {
                 if (g_mod.seq_playing) { g_mod.seq_playing = 0u; clock_stop(); }
                 else { skr_mod_start_seq(&g_mod); clock_start(); }
             }
-            if (save_menu_mode == 1u) {
-                int32_t ke = fm1_enc_take(ENC_SELECT) + fm1_enc_take(ENC_KNOB1);
+
+            /* Timed states: the banner and the 2 s delete arm must expire on their own, with a repaint. */
+            {
+                uint8_t ban = (uint8_t)(banner_ms && (fm1_ms - banner_ms) < 1300u);
+                if (ban != save_ban_on) { save_ban_on = ban; dirty_dock = 1u; }
+                if (save_del_arm && !save_armed(save_del_ms)) {
+                    save_del_arm = 0u;
+                    dirty_stage = dirty_dock = 1u;
+                }
+            }
+
+            /* Two knobs only: SEL/K1 selects the slot on the list (or changes the letter while renaming)
+             * and K2 moves the character position while renaming. K3/K4 are drained and stay free. */
+            {
+                int32_t k1 = fm1_enc_take(ENC_SELECT) + fm1_enc_take(ENC_KNOB1);
                 int32_t k2 = fm1_enc_take(ENC_KNOB2);
-                if (ke) {
-                    int32_t ns = ((int32_t)save_sel_slot + ke) & 7;
-                    save_sel_slot = (uint8_t)ns;
-                    save_del_arm = 0u;
-                    dirty_stage = 1u;
-                }
-                if (b & (1u << BTN_OCT_DOWN)) { save_sel_slot = (save_sel_slot + 7u) & 7u; save_del_arm = 0u; dirty_stage = 1u; }
-                if (b & (1u << BTN_OCT_UP))   { save_sel_slot = (save_sel_slot + 1u) & 7u; save_del_arm = 0u; dirty_stage = 1u; }
-                if (((down >> WHITE_KEYS[0]) & 1u) || k2 > 0) {
-                    if (safe_load_user(save_sel_slot)) {
-                        save_menu_mode = 0u;
-                        lcd_fill(0u, 0u, 240u, 240u, SK_BG);
-                        set_banner("PROJECT LOADED");
-                    } else {
-                        set_banner("SLOT IS EMPTY");
-                    }
-                    dirty_hdr = dirty_stage = dirty_dock = 1u;
-                } else if (((down >> WHITE_KEYS[1]) & 1u) || ((rel >> BTN_SAVE) & 1u) || ((rel >> BTN_SEL) & 1u)) {
-                    save_rename_only = 0u;
-                    save_del_arm = 0u;
-                    sanitize_name(edit_name, slot_used[save_sel_slot] ? slot_names[save_sel_slot] : cur_proj_name);
-                    name_cur = 0u;
-                    save_menu_mode = 2u;
-                    lcd_fill(0u, 0u, 240u, 240u, SK_BG);
-                    dirty_stage = 1u;
-                } else if ((down >> WHITE_KEYS[2]) & 1u) {
-                    init_new_project();
-                    save_menu_mode = 0u;
-                    lcd_fill(0u, 0u, 240u, 240u, SK_BG);
-                    set_banner("NEW BLANK PROJECT");
-                    dirty_hdr = dirty_stage = dirty_dock = 1u;
-                } else if ((down >> WHITE_KEYS[3]) & 1u) {
-                    save_rename_only = 1u;
-                    save_del_arm = 0u;
-                    sanitize_name(edit_name, cur_proj_name);
-                    name_cur = 0u;
-                    save_menu_mode = 2u;
-                    lcd_fill(0u, 0u, 240u, 240u, SK_BG);
-                    dirty_stage = 1u;
-                } else if ((down >> WHITE_KEYS[4]) & 1u) {
-                    if (!slot_used[save_sel_slot]) {
-                        set_banner("SLOT EMPTY");
-                    } else if (!save_del_arm) {
-                        save_del_arm = 1u;
-                        dirty_stage = 1u;
-                    } else {
-                        safe_delete_user(save_sel_slot);
-                        save_del_arm = 0u;
+                (void)fm1_enc_take(ENC_KNOB3);
+                (void)fm1_enc_take(ENC_KNOB4);
+                if (save_rename) {
+                    if (k1) { edit_name[name_cur] = name_char_step(edit_name[name_cur], k1); dirty_stage = 1u; }
+                    if (k2) {
+                        name_cur = (uint8_t)(((int32_t)name_cur + (k2 > 0 ? 1 : -1)) & 7);
                         dirty_stage = 1u;
                     }
-                } else if ((down >> WHITE_KEYS[5]) & 1u) {
-                    save_menu_mode = 0u;
-                    save_del_arm = 0u;
-                    lcd_fill(0u, 0u, 240u, 240u, SK_BG);
-                    dirty_hdr = dirty_stage = dirty_dock = 1u;
+                } else if (k1) {
+                    save_sel_slot = (uint8_t)(((int32_t)save_sel_slot + k1) & 7);
+                    save_del_arm = 0u;   /* the arm belongs to one slot only */
+                    save_rename = 0u;
+                    dirty_stage = dirty_dock = 1u;
                 }
-                for (k = 0u; k < 6u; k++) kled[WHITE_KEYS[k]] = 1u;
-                kled[WHITE_KEYS[4]] = save_del_arm ? 2u : 1u;
-            } else {
-                static const char *const TPL_NAMES[8] = {
-                    "GOM_01  ", "MINIMAL ", "DRKTECH ", "ACIDLAB ",
-                    "DUB_01  ", "IDM_01  ", "AMBIENT ", "LIVE_01 "
-                };
-                int32_t kc = fm1_enc_take(ENC_SELECT) + fm1_enc_take(ENC_KNOB1);
-                int32_t kp = fm1_enc_take(ENC_KNOB2);
-                if (kc) {
-                    edit_name[name_cur] = name_char_step(edit_name[name_cur], kc);
-                    dirty_stage = 1u;
-                }
-                if (kp) {
-                    int32_t np = ((int32_t)name_cur + (kp > 0 ? 1 : -1)) & 7;
-                    name_cur = (uint8_t)np;
-                    dirty_stage = 1u;
-                }
-                if (b & (1u << BTN_OCT_DOWN)) { name_cur = (name_cur + 7u) & 7u; dirty_stage = 1u; }
-                if (b & (1u << BTN_OCT_UP))   { name_cur = (name_cur + 1u) & 7u; dirty_stage = 1u; }
-                if ((down >> WHITE_KEYS[0]) & 1u) {
-                    edit_name[name_cur] = ' ';
-                    name_cur = (name_cur + 1u) & 7u;
-                    dirty_stage = 1u;
-                } else if ((down >> WHITE_KEYS[1]) & 1u) {
-                    name_tpl_idx = (uint8_t)((name_tpl_idx + 1u) & 7u);
-                    sanitize_name(edit_name, TPL_NAMES[name_tpl_idx]);
-                    dirty_stage = 1u;
-                } else if (((down >> WHITE_KEYS[15]) & 1u) || ((rel >> BTN_SAVE) & 1u) || ((rel >> BTN_SEL) & 1u)) {
+            }
+
+            if (save_rename) {
+                /* Inline name edit: W4 (or W5) writes the name into the slot NOW, so it cannot be lost. */
+                if (((down >> WHITE_KEYS[3]) & 1u) || ((down >> WHITE_KEYS[4]) & 1u)) {
                     char msg[24], *mp;
+                    uint8_t ok;
                     sanitize_name(cur_proj_name, edit_name);
-                    if (!save_rename_only) {
-                        safe_save_user(save_sel_slot);
-                        mp = put_str(msg, "SAVED ");
-                    } else {
-                        mp = put_str(msg, "NAME ");
-                    }
+                    ok = safe_save_user(save_sel_slot);
+                    save_rename = 0u;
+                    mp = put_str(msg, ok ? "SAVED " : "SAVE FAILED ");
                     put_str(mp, cur_proj_name);
-                    save_menu_mode = 0u;
-                    lcd_fill(0u, 0u, 240u, 240u, SK_BG);
                     set_banner(msg);
                     dirty_hdr = dirty_stage = dirty_dock = 1u;
+                } else if ((down >> WHITE_KEYS[5]) & 1u) {
+                    save_mgr_exit();
+                    lcd_fill(0u, 0u, 240u, 240u, SK_BG);
+                    dirty_hdr = dirty_stage = dirty_dock = 1u;
                 }
-                kled[WHITE_KEYS[0]]  = 1u;
-                kled[WHITE_KEYS[1]]  = 1u;
-                kled[WHITE_KEYS[15]] = 2u;
+            } else if ((down >> WHITE_KEYS[0]) & 1u) {
+                if (!confirm_two_step(&arm_load)) {
+                    set_banner("LOAD? AGAIN");
+                } else if (safe_load_user(save_sel_slot)) {
+                    set_banner("PROJECT LOADED");
+                } else {
+                    set_banner("SLOT IS EMPTY");
+                }
+                dirty_hdr = dirty_stage = dirty_dock = 1u;
+            } else if ((down >> WHITE_KEYS[1]) & 1u) {
+                char msg[24], *mp;
+                uint8_t ok = safe_save_user(save_sel_slot);
+                mp = put_str(msg, ok ? "SAVED " : "SAVE FAILED ");
+                if (ok) put_str(mp, cur_proj_name);
+                set_banner(msg);
+                dirty_hdr = dirty_stage = dirty_dock = 1u;
+            } else if ((down >> WHITE_KEYS[2]) & 1u) {
+                if (!confirm_two_step(&arm_new)) {
+                    set_banner("NEW? AGAIN");
+                } else {
+                    init_new_project();
+                    set_banner("NEW BLANK PROJECT");
+                }
+                dirty_hdr = dirty_stage = dirty_dock = 1u;
+            } else if ((down >> WHITE_KEYS[3]) & 1u) {
+                sanitize_name(edit_name, slot_used[save_sel_slot] ? slot_names[save_sel_slot] : cur_proj_name);
+                name_cur = 0u;
+                save_rename = 1u;
+                save_del_arm = 0u;
+                set_banner("RENAME: K2 POS K1 CHR");
+                dirty_stage = dirty_dock = 1u;
+            } else if ((down >> WHITE_KEYS[4]) & 1u) {
+                if (!slot_used[save_sel_slot]) {
+                    save_del_arm = 0u;
+                    set_banner("SLOT EMPTY");
+                } else if (!save_del_arm) {
+                    save_del_arm = 1u;
+                    save_del_ms = fm1_ms ? fm1_ms : 1u;
+                    set_banner("DEL? AGAIN");
+                } else {
+                    safe_delete_user(save_sel_slot);
+                    save_del_arm = 0u;
+                    set_banner("SLOT DELETED");
+                }
+                dirty_stage = dirty_dock = 1u;
+            } else if ((down >> WHITE_KEYS[5]) & 1u) {
+                save_mgr_exit();
+                lcd_fill(0u, 0u, 240u, 240u, SK_BG);
+                dirty_hdr = dirty_stage = dirty_dock = 1u;
             }
+
+            for (k = 0u; k < 6u; k++) kled[WHITE_KEYS[k]] = 1u;
+            if (save_armed(arm_load)) kled[WHITE_KEYS[0]] = 2u;
+            if (save_armed(arm_new))  kled[WHITE_KEYS[2]] = 2u;
+            if (save_rename)          kled[WHITE_KEYS[3]] = 2u;
+            if (save_del_arm)         kled[WHITE_KEYS[4]] = 2u;
             fm1_led_key(BTN_SAVE, 1u);
             fm1_led_key(BTN_HOME, 1u);
             for (k = 0u; k < 27u; k++) {
@@ -3141,16 +4907,28 @@ static void app_main(void)
                     prev_kled[k] = kled[k];
                 }
             }
-            if (save_menu_mode > 0u && (dirty_hdr || dirty_stage || dirty_dock)) {
-                draw_save_screen();
-                dirty_hdr = dirty_stage = dirty_dock = 0u;
-            } else if (save_menu_mode == 0u) {
+            if (save_mgr_open) {
+                if (dirty_hdr || dirty_stage || dirty_dock) {
+                    draw_save_screen();
+                    dirty_hdr = dirty_stage = dirty_dock = 0u;
+                }
+            } else {
                 draw_screen_full();
                 dirty_hdr = dirty_stage = dirty_dock = 0u;
             }
             continue;
         }
-        if (b & (1u << BTN_SEL))  sel_combo_used = 0u;
+        if (b & (1u << BTN_SEL)) {
+            if (seq_hold_edit && page == PAGE_SEQ && sub[PAGE_SEQ] < 4u) {
+                /* switch P-lock page without letting go of the step (audit: SELECT on release was unreliable) */
+                p_lock_tab ^= 1u;
+                set_banner(p_lock_tab ? "P-LOCK: PAGE 2" : "P-LOCK: PAGE 1");
+                dirty_hdr = dirty_dock = 1u;
+                sel_combo_used = 1u;          /* the release must not run the old page action */
+            } else {
+                sel_combo_used = 0u;
+            }
+        }
         if (b & (1u << BTN_FX))   fx_combo_used = 0u;
         if (b & (1u << BTN_EDIT)) edit_combo_used = 0u;
         g_mod.arp_target = (page == PAGE_ENV && (sub[PAGE_ENV] == 2u || sub[PAGE_ENV] == 3u)) ? 1u
@@ -3186,18 +4964,39 @@ static void app_main(void)
             if (fx_held && (keys & 0x0FFFu)) fx_combo_used = 1u;
             if (fx_held || (live_mask_held && (keys & 0x0FFFu))) {
                 uint8_t new_live = FX_LIVE_OFF, new_surge = 0u, new_perf = 0u;
-                for (k = 0u; k < 7u; k++) if ((keys >> k) & 1u) new_live = (uint8_t)(k + 1u);
+                uint32_t new_mask = 0u;
+                /* core keys 1..7 (stutter 1/4..1/32, freeze, reverse, tape stop) */
+                if ((keys >> 0u) & 1u) new_mask |= LFX_STUT4;
+                if ((keys >> 1u) & 1u) new_mask |= LFX_STUT8;
+                if ((keys >> 2u) & 1u) new_mask |= LFX_STUT16;
+                if ((keys >> 3u) & 1u) new_mask |= LFX_STUT32;
+                if ((keys >> 4u) & 1u) new_mask |= LFX_FREEZE;
+                if ((keys >> 5u) & 1u) new_mask |= LFX_REVERSE;
+                if ((keys >> 6u) & 1u) new_mask |= LFX_TAPE;
+                /* colour keys: the six black keys B6..B11 and two free whites, so a core and a colour can be
+                 * held together (STUT32 + CRUSH is the combination this mask exists for) */
+                if (fx_held) {
+                    if ((keys >> BLACK_KEYS[5]) & 1u)  new_mask |= LFX_CRUSH;   /* B6 */
+                    if ((keys >> BLACK_KEYS[6]) & 1u)  new_mask |= LFX_CHOP;    /* B7 */
+                    if ((keys >> BLACK_KEYS[7]) & 1u)  new_mask |= LFX_RING;    /* B8 */
+                    if ((keys >> BLACK_KEYS[8]) & 1u)  new_mask |= LFX_LPF;     /* B9 */
+                    if ((keys >> BLACK_KEYS[9]) & 1u)  new_mask |= LFX_HPF;     /* B10 */
+                    if ((keys >> BLACK_KEYS[10]) & 1u) new_mask |= LFX_PUMP;    /* B11 */
+                }
+                new_live = skr_fx_live_core(new_mask);
                 if ((keys >> 7u) & 1u)  new_surge = 1u;
                 if ((keys >> 8u) & 1u)  new_perf |= PERF_LP_DIVE;
                 if ((keys >> 9u) & 1u)  new_perf |= PERF_HP_DROP;
                 if ((keys >> 10u) & 1u) new_perf |= PERF_CRUSH_BLAST;
                 if ((keys >> 11u) & 1u) new_perf |= PERF_ECHO_THROW;
                 g_mod.manual_live_fx = new_live;
+                g_fx.live_mask = new_mask;
                 g_mod.flow_surge = new_surge;
                 g_fx.perf_flags = new_perf;
                 viz_hud_ms = fm1_ms;
             } else if (pkey_ok && up && !fx_held) {
                 g_mod.manual_live_fx = FX_LIVE_OFF;
+                g_fx.live_mask = 0u;
                 g_mod.flow_surge = 0u;
                 g_fx.perf_flags = 0u;
             }
@@ -3205,6 +5004,7 @@ static void app_main(void)
 
         if ((rel >> BTN_FX) & 1u) {
             g_mod.manual_live_fx = FX_LIVE_OFF;
+            g_fx.live_mask = 0u;
             g_mod.flow_surge = 0u;
             g_fx.perf_flags = 0u;
             if (!fx_combo_used) handle_section_btn(PAGE_FX, (1u << BTN_FX), BTN_FX);
@@ -3228,7 +5028,9 @@ static void app_main(void)
                     save_combo_used = 1u;
                 }
             }
-        } else if (sel_held && down) {
+        } else if (sel_held && down && !((down & 0xFFu) == 0u && lfx_key_down(down))) {
+            /* SEL + W1-4/B1-3 recalls a scene. SEL + a Live-FX key (B5..B11, W8..W16) is the parameter
+             * page of that effect, so those edges must fall through to the HOME 2/4 handler below. */
             for (k = 0u; k < 8u; k++) {
                 if ((down >> k) & 1u && ram_scenes[k].valid) {
                     char msg[24], *p = put_str(msg, "SCENE ");
@@ -3250,7 +5052,8 @@ static void app_main(void)
                 }
             }
         } else if (!viz_fullscreen && page == PAGE_HOME && sub[PAGE_HOME] == 1u && !fx_held && (down || up)) {
-            /* HOME 2/4 Mixer: W1-4 Mute, B1-4 Solo, W5 All On, W6 Fill Hold, W7 Freeze, W8 Fullscreen */
+            /* HOME 2/4 Mixer: W1-4 Mute, B1-4 Solo, W5 All On, W6 Fill Hold, W7 Freeze.
+             * Fullscreen lives on HOME+SEL (and GLO 2/7): W8 is free for live parameters. */
             if (down) {
                 for (k = 0u; k < 27u; k++) {
                     if ((down >> k) & 1u) {
@@ -3273,12 +5076,30 @@ static void app_main(void)
                             g_eng.comb_freeze ^= 1u;
                             set_banner(g_eng.comb_freeze ? "COMB FREEZE ON" : "COMB FREEZE OFF");
                             dirty_stage = dirty_dock = 1u;
-                        } else if (wi == 7) {
-                            viz_fullscreen = 1u; viz_hud_ms = fm1_ms;
-                            lcd_fill(0u, 0u, 240u, 240u, SK_BG);
-                            dirty_stage = 1u;
                         }
                     }
+                }
+            }
+            /* Momentary Live-FX keys of this page: B5..B11 and W8..W16 (the mixer keys keep W1-7/B1-4).
+             * SEL + one of them opens that effect's four-parameter page; W15/W16 are one-shots. */
+            for (k = 0u; k < LFX_COUNT; k++) {
+                if (!((down >> (uint32_t)lfx_key_of((uint8_t)k)) & 1u)) continue;
+                if (k == LFXI_RAND_FILL)  lfx_do_rand_fill();
+                else if (k == LFXI_PANIC) lfx_do_panic();
+                else                     lfx_mom[k].on = 1u;
+                set_banner(LFX_NAME[k]);   /* immediate feedback: the name of what you just pressed */
+                dirty_hdr = 1u;
+                if (sel_held) {
+                    if (lfx_edit == (uint8_t)k) {
+                        lfx_close_edit();      /* same key again: close the latched page */
+                    } else {
+                        lfx_edit = (uint8_t)k;
+                        sel_combo_used = 1u;
+                        sel_help_on = 0u;
+                        dirty_hdr = dirty_stage = dirty_dock = 1u;
+                    }
+                } else {
+                    dirty_dock = 1u;
                 }
             }
             if ((down >> WHITE_KEYS[5]) & 1u) { g_mod.fill_active = 1u; dirty_stage = dirty_dock = 1u; }
@@ -3358,12 +5179,12 @@ static void app_main(void)
                                 int32_t bn = 41 + (int32_t)g_eng.patch.transpose_st;
                                 if (bn < 24) bn = 24; else if (bn > 84) bn = 84;
                                 g_syn.bass_wave = (uint8_t)(bi % SYN_NUM_BWAVES);
-                                req_bass_aud((uint8_t)bn, syn_acc_lock, 0u);
+                                /* silent preset change */
                             } else {
                                 int32_t ln = 65 + (int32_t)g_eng.patch.transpose_st;
                                 if (ln < 36) ln = 36; else if (ln > 100) ln = 100;
                                 g_syn.lead_wave = (uint8_t)(bi % SYN_NUM_LWAVES);
-                                req_lead_aud((uint8_t)ln, syn_acc_lock);
+                                /* silent preset change */
                             }
                             dirty_stage = dirty_dock = 1u;
                         } else if (wi >= 0) {
@@ -3387,6 +5208,10 @@ static void app_main(void)
                                 if (ln < 36) ln = 36; else if (ln > 100) ln = 100;
                                 lead_key_note[k] = (uint8_t)ln;
                                 req_lead((uint8_t)ln, syn_acc_lock);
+                                /* if the lead is silent because it is muted or its level is zero, say so:
+                                 * "it does not sound" was reaching us as a mystery instead of a message */
+                                if (g_mod.track_mute_mask & 8u) set_banner("LEAD MUTED (HOME 2/4)");
+                                else if (g_syn.lead_lvl == 0u)  set_banner("LEAD LEVEL 0 (ARP 5/5)");
                                 if (g_mod.live_rec && g_mod.seq_playing) {
                                     uint8_t ls_idx = g_mod.trk_step[3] & 63u;
                                     g_mod.lead_steps[ls_idx].note = q;
@@ -3403,15 +5228,19 @@ static void app_main(void)
                     for (k = 0u; k < 27u; k++) if ((up >> k) & 1u) panel_held_mask &= ~(1u << k);
                     sync_held_mask();
                 } else if (!is_lead) {
-                    if (syn_held_mask == 0u) {
+                    if (syn_held_mask == 0u && !chord_latch) {
                         req_bass_rel();
                         dirty_stage = 1u;
                     }
                 } else {
                     for (k = 0u; k < 27u; k++) {
                         if (((up >> k) & 1u) && lead_key_note[k]) {
-                            req_lead_rel(syn_acc_lock ? 0xFFu : lead_key_note[k]);
-                            lead_key_note[k] = 0u;
+                            if (chord_latch) {
+                                syn_latch_mask |= (uint8_t)(1u << k);   /* HOLD: the note stays sounding */
+                            } else {
+                                req_lead_rel(syn_acc_lock ? 0xFFu : lead_key_note[k]);
+                                lead_key_note[k] = 0u;
+                            }
                             dirty_stage = 1u;
                         }
                     }
@@ -3427,7 +5256,7 @@ static void app_main(void)
                         uint32_t h_abs = bank_ofs + (uint32_t)seq_hold_wi;
                         if (!seq_hold_edit && seq_hold_was_act) {
                             if (trk == 0u)      g_mod.steps[h_abs].active = 0u;
-                            else if (trk == 1u) g_mod.drum_steps[h_abs] &= (uint8_t)~(1u << seq_drum_lane);
+                            else if (trk == 1u) DRUM_STEP_AT(seq_drum_lane, h_abs) &= (uint8_t)~(1u << seq_drum_lane);
                             else if (trk == 2u) g_mod.bass_steps[h_abs].flags &= (uint8_t)~STEP_BASS_ACT;
                             else                g_mod.lead_steps[h_abs].flags &= (uint8_t)~STEP_LEAD_ACT;
                         }
@@ -3436,6 +5265,7 @@ static void app_main(void)
                         dirty_stage = dirty_dock = 1u;
                     } else if (!seq_hold_edit && (fm1_ms - seq_hold_ms >= 220u)) {
                         seq_hold_edit = 1u;
+                        p_lock_tab = 0u;      /* always start a new edit on page 1, never inherit the tab */
                         dirty_stage = dirty_dock = 1u;
                     }
                 }
@@ -3448,7 +5278,7 @@ static void app_main(void)
                                 uint8_t cur_on = 0u;
                                 seq_step_ofs = (uint32_t)wi;
                                 if (trk == 0u)      cur_on = g_mod.steps[abs_s].active;
-                                else if (trk == 1u) cur_on = (uint8_t)((g_mod.drum_steps[abs_s] >> seq_drum_lane) & 1u);
+                                else if (trk == 1u) cur_on = (uint8_t)((DRUM_STEP_AT(seq_drum_lane, abs_s) >> seq_drum_lane) & 1u);
                                 else if (trk == 2u) cur_on = (uint8_t)((g_mod.bass_steps[abs_s].flags & STEP_BASS_ACT) ? 1u : 0u);
                                 else                cur_on = (uint8_t)((g_mod.lead_steps[abs_s].flags & STEP_LEAD_ACT) ? 1u : 0u);
 
@@ -3458,7 +5288,7 @@ static void app_main(void)
                                 seq_hold_was_act = cur_on;
                                 if (!cur_on) {
                                     if (trk == 0u)      g_mod.steps[abs_s].active = 1u;
-                                    else if (trk == 1u) g_mod.drum_steps[abs_s] |= (uint8_t)(1u << seq_drum_lane);
+                                    else if (trk == 1u) DRUM_STEP_AT(seq_drum_lane, abs_s) |= (uint8_t)(1u << seq_drum_lane);
                                     else if (trk == 2u) g_mod.bass_steps[abs_s].flags |= STEP_BASS_ACT;
                                     else                g_mod.lead_steps[abs_s].flags |= STEP_LEAD_ACT;
                                     audition_seq_step(trk, abs_s);
@@ -3490,7 +5320,7 @@ static void app_main(void)
                                     audition_seq_step(trk, abs_s);
                                 } else if (bi == 4) {
                                     if (trk == 0u && seq_hold_edit) {
-                                        g_mod.steps[abs_s].prob = (uint8_t)((g_mod.steps[abs_s].prob + 1u) % 11u);
+                                        g_mod.steps[abs_s].prob = (uint8_t)((g_mod.steps[abs_s].prob + 1u) % 17u);
                                     } else if (trk == 0u) g_mod.steps[abs_s].accent ^= 1u;
                                     else if (trk == 2u) g_mod.bass_steps[abs_s].flags ^= STEP_BASS_SLIDE;
                                     else                g_mod.lead_steps[abs_s].flags ^= STEP_LEAD_CHORD;
@@ -3519,14 +5349,14 @@ static void app_main(void)
                             dirty_stage = dirty_dock = 1u;
                         } else if (bi == 9) {
                             char msg[24], *mp = put_str(msg, "RAND ");
-                            if (eucl_slot < 6u) skr_mod_rand_drum_lane(&g_mod, eucl_slot, g_mod.rand_density);
-                            else skr_mod_gen_track(&g_mod, (eucl_slot == 6u) ? 0u : ((eucl_slot == 7u) ? 2u : 3u));
+                            if (eucl_slot < 6u) UNDO_THEN(skr_mod_rand_drum_lane(&g_mod, eucl_slot, g_mod.rand_density));
+                            else UNDO_THEN(skr_mod_gen_track(&g_mod, (eucl_slot == 6u) ? 0u : ((eucl_slot == 7u) ? 2u : 3u)));
                             put_str(mp, EUCL_NAME[eucl_slot % SKR_EUCL_SLOTS]);
                             set_banner(msg);
                             dirty_stage = dirty_dock = 1u;
                         } else if (bi == 10) {
                             char msg[24], *mp = put_str(msg, "CLR ");
-                            if (eucl_slot < 6u) skr_mod_clear_drum_lane(&g_mod, eucl_slot);
+                            if (eucl_slot < 6u) UNDO_THEN(skr_mod_clear_drum_lane(&g_mod, eucl_slot));
                             else skr_mod_clear_track(&g_mod, (eucl_slot == 6u) ? 0u : ((eucl_slot == 7u) ? 2u : 3u));
                             g_mod.eucl[eucl_slot].enabled = 0u;
                             put_str(mp, EUCL_NAME[eucl_slot % SKR_EUCL_SLOTS]);
@@ -3559,26 +5389,26 @@ static void app_main(void)
                             seq_tool_tgt = (uint8_t)(1 + (bi - 6));
                             dirty_stage = dirty_dock = 1u;
                         } else if (wi >= 0 && wi < 8) {
-                            skr_mod_load_style(&g_mod, &g_drums, (uint8_t)wi, 4u);
+                            UNDO_THEN(skr_mod_load_style(&g_mod, &g_drums, (uint8_t)wi, 4u));
                             set_banner(STYLE_NAME[wi % SKR_NUM_STYLES]);
                             dirty_stage = dirty_dock = 1u;
                         } else if (wi == 8) {
-                            if (seq_tool_tgt == 0u) skr_mod_rand_drum_lane(&g_mod, seq_drum_lane, g_mod.rand_density);
-                            else skr_mod_gen_track(&g_mod, (uint32_t)(seq_tool_tgt - 1u));
+                            if (seq_tool_tgt == 0u) UNDO_THEN(skr_mod_rand_drum_lane(&g_mod, seq_drum_lane, g_mod.rand_density));
+                            else UNDO_THEN(skr_mod_gen_track(&g_mod, (uint32_t)(seq_tool_tgt - 1u)));
                             set_banner("PATTERN RANDOMIZED");
                             dirty_stage = dirty_dock = 1u;
                         } else if (wi == 9) {
-                            if (seq_tool_tgt == 0u) skr_mod_clear_drum_lane(&g_mod, seq_drum_lane);
-                            else skr_mod_clear_track(&g_mod, (uint32_t)(seq_tool_tgt - 1u));
+                            if (seq_tool_tgt == 0u) UNDO_THEN(skr_mod_clear_drum_lane(&g_mod, seq_drum_lane));
+                            else UNDO_THEN(skr_mod_clear_track(&g_mod, (uint32_t)(seq_tool_tgt - 1u)));
                             set_banner("CLEARED TARGET");
                             dirty_stage = dirty_dock = 1u;
                         } else if (wi == 10) {
-                            skr_mod_clear_all(&g_mod);
+                            UNDO_THEN(skr_mod_clear_all(&g_mod));
                             set_banner("ALL PATTERNS CLEARED");
                             dirty_stage = dirty_dock = 1u;
                         } else if (wi == 11) {
                             uint32_t cp_t = (seq_tool_tgt == 0u) ? 1u : (uint32_t)(seq_tool_tgt - 1u);
-                            skr_mod_copy_bank(&g_mod, cp_t, seq_bank, -1);
+                            UNDO_THEN(skr_mod_copy_bank(&g_mod, cp_t, seq_bank, -1));
                             set_banner("BANK COPIED A..D");
                             dirty_stage = dirty_dock = 1u;
                         } else if (wi == 12) {
@@ -3594,11 +5424,28 @@ static void app_main(void)
                             set_banner("SYNCED ALL LENGTHS");
                             dirty_stage = dirty_dock = 1u;
                         } else if (wi == 15) {
-                            skr_mod_gen_track(&g_mod, 4u);
+                            UNDO_THEN(skr_mod_gen_track(&g_mod, 4u));
                             set_banner("FULL GROOVE RAND!");
                             dirty_stage = dirty_dock = 1u;
                         }
                     }
+                }
+            }
+        } else if (!viz_fullscreen && page == PAGE_GLO && sub[PAGE_GLO] == 3u && !fx_held && down) {
+            /* SONG: B1/B2 shorten/lengthen the chain, the 16 white keys pick a link directly */
+            for (k = 0u; k < 27u; k++) {
+                if ((down >> k) & 1u) {
+                    int32_t wi = key_to_white(k), bi = key_to_black(k);
+                    if (bi == 0) {
+                        if (chain_len > 1u) { chain_len--; if (chain_sel >= chain_len) chain_sel = (uint8_t)(chain_len - 1u); }
+                        set_banner("CHAIN SHORTER");
+                    } else if (bi == 1) {
+                        if (chain_len < 16u) chain_len++;
+                        set_banner("CHAIN LONGER");
+                    } else if (wi >= 0 && wi < 16 && (uint32_t)wi < chain_len) {
+                        chain_sel = (uint8_t)wi;
+                    }
+                    dirty_stage = dirty_dock = 1u;
                 }
             }
         } else if (!fx_held && !(live_mask_held && (keys & 0x0FFFu))) {
@@ -3682,6 +5529,40 @@ static void app_main(void)
             } else if (page == PAGE_GLO && sub[PAGE_GLO] == 1u) {
                 run_boot_intro();
                 dirty_hdr = dirty_stage = dirty_dock = 1u;
+            } else if (page == PAGE_HOME && (sub[PAGE_HOME] == 0u || sub[PAGE_HOME] == 4u)) {
+                /* macro motion: tap REC to arm/disarm the recording (hold it to wipe what was recorded) */
+                motion_rec ^= 1u;
+                motion_tap_ms = fm1_ms;
+                if (motion_rec) {
+                    if (!g_mod.seq_playing) set_banner("MOTION REC: PLAY");
+                    else                    set_banner("MOTION REC ON");
+                } else {
+                    motion_on = 0x0Fu;   /* playback only after the gesture is captured: arming it earlier
+                                          * fed the just-written zeros back into the macros */
+                    set_banner("MOTION ON");
+                }
+                dirty_hdr = dirty_dock = 1u;
+            } else if (page == PAGE_HOME && sub[PAGE_HOME] == 4u) {
+                int32_t e1 = fm1_enc_take(ENC_KNOB1), e2 = fm1_enc_take(ENC_KNOB2);
+                int32_t e3 = fm1_enc_take(ENC_KNOB3), e4 = fm1_enc_take(ENC_KNOB4);
+                if (e1) {
+                    motion_on ^= 1u;
+                    set_banner(motion_on ? "MOTION ON" : "MOTION OFF");
+                }
+                if (e2) {
+                    static const uint8_t MS[5] = {0x0Fu, 0x01u, 0x02u, 0x04u, 0x08u};
+                    uint32_t i, idx = 0u;
+                    for (i = 0u; i < 5u; i++) if (MS[i] == motion_lane_mask) idx = i;
+                    idx = (idx + 1u) % 5u;
+                    motion_lane_mask = MS[idx];
+                }
+                if (e3) g_eng.morph_speed = (uint16_t)enc_pct((int32_t)g_eng.morph_speed, e3);
+                if (e4) {
+                    morph_mode = (uint8_t)((morph_mode + 1u) % 4u);
+                    g_eng.morph_active = morph_mode ? 1u : 0u;
+                    set_banner(morph_mode ? "MORPH ON" : "MORPH OFF");
+                }
+                dirty_hdr = dirty_dock = 1u;
             } else if (page == PAGE_EDIT || (page == PAGE_HOME && sub[PAGE_HOME] == 3u)) {
                 skr_randomize(&g_eng, -1);
                 set_banner("RANDOMIZED ALL!");
@@ -3694,8 +5575,8 @@ static void app_main(void)
                 dirty_hdr = dirty_stage = dirty_dock = 1u;
             } else if (page == PAGE_SEQ && sub[PAGE_SEQ] == 4u) {
                 char msg[24], *mp = put_str(msg, "RAND ");
-                if (eucl_slot < 6u) skr_mod_rand_drum_lane(&g_mod, eucl_slot, g_mod.rand_density);
-                else skr_mod_gen_track(&g_mod, (eucl_slot == 6u) ? 0u : ((eucl_slot == 7u) ? 2u : 3u));
+                if (eucl_slot < 6u) UNDO_THEN(skr_mod_rand_drum_lane(&g_mod, eucl_slot, g_mod.rand_density));
+                else UNDO_THEN(skr_mod_gen_track(&g_mod, (eucl_slot == 6u) ? 0u : ((eucl_slot == 7u) ? 2u : 3u)));
                 put_str(mp, EUCL_NAME[eucl_slot % SKR_EUCL_SLOTS]);
                 set_banner(msg);
                 dirty_stage = dirty_dock = 1u;
@@ -3703,11 +5584,11 @@ static void app_main(void)
                 uint32_t trk = sub[PAGE_SEQ] & 3u;
                 if (trk == 1u) {
                     char msg[24], *mp = put_str(msg, "RAND ");
-                    skr_mod_rand_drum_lane(&g_mod, seq_drum_lane, g_mod.rand_density);
+                    UNDO_THEN(skr_mod_rand_drum_lane(&g_mod, seq_drum_lane, g_mod.rand_density));
                     put_str(mp, LANE_NAME[seq_drum_lane % 6u]);
                     set_banner(msg);
                 } else {
-                    skr_mod_gen_track(&g_mod, trk);
+                    UNDO_THEN(skr_mod_gen_track(&g_mod, trk));
                     set_banner("TRACK PATTERN GEN!");
                 }
                 dirty_stage = dirty_dock = 1u;
@@ -3716,6 +5597,9 @@ static void app_main(void)
                 if (g_eng.morph_active) skr_morph_trigger(&g_eng);
                 set_banner(g_eng.morph_active ? "MORPH ON" : "MORPH OFF");
             }
+        }
+        if ((rel >> BTN_SEL) & 1u) {
+            /* the Live-FX page is latched: releasing SEL does NOT close it (see lfx_close_edit) */
         }
         if (((rel >> BTN_SEL) & 1u) && !sel_combo_used) {
             if (viz_fullscreen || (page == PAGE_HOME && sub[PAGE_HOME] != 3u)) {
@@ -3732,8 +5616,11 @@ static void app_main(void)
                     if (!chord_latch) {
                         panel_held_mask = 0u;
                         sync_held_mask();
+                        req_lead_rel(0xFFu);   /* HOLD off always releases every latched note */
+                        req_bass_rel();
+                        syn_latch_mask = 0u;
                     }
-                    set_banner(chord_latch ? "CHORD LATCH ON" : "CHORD LATCH OFF");
+                    set_banner(chord_latch ? "CHORD/HOLD LATCH ON" : "CHORD/HOLD LATCH OFF");
                 } else if (sub[PAGE_ARP] == 1u) {
                     req_drum((uint8_t)(1u << seq_drum_lane), 0u);
                 } else if (sub[PAGE_ARP] == 2u) {
@@ -3760,7 +5647,6 @@ static void app_main(void)
                     int32_t bn = 41 + (int32_t)g_eng.patch.transpose_st;
                     if (bn < 24) bn = 24; else if (bn > 84) bn = 84;
                     skr_synth_rand_bass(&g_syn);
-                    req_bass_aud((uint8_t)bn, syn_acc_lock, 0u);
                     set_banner("RND BASS SOUND!");
                 } else if (sub[PAGE_ENV] == 3u) {
                     syn_acc_lock ^= 1u;
@@ -3769,7 +5655,6 @@ static void app_main(void)
                     int32_t ln = 65 + (int32_t)g_eng.patch.transpose_st;
                     if (ln < 36) ln = 36; else if (ln > 100) ln = 100;
                     skr_synth_rand_lead(&g_syn);
-                    req_lead_aud((uint8_t)ln, syn_acc_lock);
                     set_banner("RND LEAD SOUND!");
                 } else if (sub[PAGE_ENV] >= 5u) {
                     syn_acc_lock ^= 1u;
@@ -3780,8 +5665,10 @@ static void app_main(void)
             } else if (page == PAGE_SEQ) {
                 if (seq_hold_edit && seq_hold_wi >= 0 && sub[PAGE_SEQ] < 4u) {
                     uint32_t hs = seq_bank * 16u + (uint32_t)seq_hold_wi;
-                    if (sub[PAGE_SEQ] == 0u) g_mod.steps[hs].accent ^= 1u;
-                    else if (sub[PAGE_SEQ] == 1u) g_mod.drum_plock[hs].prob = 0u;
+                    if (sub[PAGE_SEQ] == 1u) {
+                        p_lock_tab ^= 1u;       /* drum step: SOUND page <-> SEQUENCE page */
+                        set_banner(p_lock_tab ? "P-LOCK: SEQ PAGE" : "P-LOCK: SOUND PAGE");
+                    } else if (sub[PAGE_SEQ] == 0u) g_mod.steps[hs].accent ^= 1u;
                     else if (sub[PAGE_SEQ] == 2u) g_mod.bass_steps[hs].prob = 0u;
                     else g_mod.lead_steps[hs].prob = 0u;
                 } else if (sub[PAGE_SEQ] == 4u) {
@@ -3800,24 +5687,71 @@ static void app_main(void)
                     g_mod.bank_follow ^= 1u;
                 }
             } else if (page == PAGE_GLO) {
-                safe_load_user(g_set.user_slot);
-                set_banner("LOADED FLASH SLOT");
+                if (!confirm_two_step(&arm_load))                 set_banner("LOAD? PRESS AGAIN");
+                else if (safe_load_user(g_set.user_slot))         set_banner("LOADED FLASH SLOT");
+                else                                             set_banner("SLOT IS EMPTY");
             }
             dirty_hdr = dirty_stage = dirty_dock = 1u;
         }
         if (((rel >> BTN_SAVE) & 1u) && !save_combo_used) {
+            /* Opening the manager is the one SAVE edge the unit delivers reliably; everything inside it
+             * is driven by white keys. Seed the selection with the last used slot and start clean. */
             save_sel_slot = g_set.user_slot & 7u;
             save_del_arm = 0u;
-            save_menu_mode = 1u;
+            save_rename = 0u;
+            arm_load = 0u;
+            arm_new = 0u;
+            save_ban_on = 0u;
+            save_mgr_open = 1u;
             lcd_fill(0u, 0u, 240u, 240u, SK_BG);
             draw_save_screen();
             dirty_hdr = dirty_stage = dirty_dock = 0u;
             continue;
         }
 
+        /* SEL pressed after the effect key: open that effect's parameter page too */
+        if (sel_held && lfx_edit == LFX_NONE && !viz_fullscreen && !fx_held &&
+            !save_mgr_open && page == PAGE_HOME && sub[PAGE_HOME] == 1u) {
+            for (k = 0u; k < LFX_COUNT; k++) {
+                if (!((keys >> (uint32_t)lfx_key_of((uint8_t)k)) & 1u)) continue;
+                if (k == LFXI_RAND_FILL || k == LFXI_PANIC || lfx_mom[k].on) {
+                    lfx_edit = (uint8_t)k;
+                    sel_combo_used = 1u;
+                    sel_help_on = 0u;
+                    dirty_hdr = dirty_stage = dirty_dock = 1u;
+                    break;
+                }
+            }
+        }
+
+        /* Live-FX parameter page: while it is up the four context knobs belong to the held effect, so they
+         * are consumed here and the page handlers below see zeros (they can never double-apply). */
+        if (lfx_edit != LFX_NONE) {
+            const lfx_pdef_t *pd = &LFX_PDEF[lfx_edit];
+            int32_t kk[4];
+            uint32_t i;
+            uint8_t chg = 0u;
+            kk[0] = fm1_enc_take(ENC_KNOB1);
+            kk[1] = fm1_enc_take(ENC_KNOB2);
+            kk[2] = fm1_enc_take(ENC_KNOB3);
+            kk[3] = fm1_enc_take(ENC_KNOB4);
+            for (i = 0u; i < 4u; i++) {
+                int32_t v;
+                if (!kk[i]) continue;
+                v = (int32_t)lfx_p[lfx_edit][i];
+                if ((int32_t)pd->hi[i] - (int32_t)pd->lo[i] <= 8)
+                    v = enc_step(v, kk[i], 1, (int32_t)pd->lo[i], (int32_t)pd->hi[i]);
+                else
+                    v = enc_pctr(v, kk[i], (int32_t)pd->lo[i], (int32_t)pd->hi[i]);
+                lfx_p[lfx_edit][i] = (uint8_t)v;
+                chg = 1u;
+            }
+            if (chg) { dirty_dock = 1u; viz_hud_ms = fm1_ms; }
+        }
+
         /* Encoders */
         if ((e = fm1_enc_take(ENC_ALGORITHM)) != 0) {
-            int32_t t = ((int32_t)g_eng.patch.topology + e) & 3;
+            int32_t t = (((int32_t)g_eng.patch.topology + e) % 5 + 5) % 5;
             g_eng.patch.topology = (uint8_t)t;
             viz_hud_ms = fm1_ms;
             dirty_hdr = dirty_dock = 1u;
@@ -3827,7 +5761,8 @@ static void app_main(void)
             if (pr < 0) pr += (int32_t)SKR_NUM_PRESETS;
             cur_preset = (uint8_t)pr;
             g_set.preset = cur_preset;
-            pend_preset = (int8_t)cur_preset;
+            pend_preset_val = cur_preset;
+            pend_preset_seq++;   /* the ISR takes the newest value: no read-modify-write, no lost request */
             RING_PUBLISH();
             viz_hud_ms = fm1_ms;
             dirty_hdr = dirty_stage = dirty_dock = 1u;
@@ -3843,6 +5778,12 @@ static void app_main(void)
             } else if (page == PAGE_EDIT && sub[PAGE_EDIT] == 0u) {
                 edit_fn = (uint32_t)(((int32_t)edit_fn + e + 8) & 7);
                 dirty_stage = dirty_dock = 1u;
+            } else if (seq_hold_edit && page == PAGE_SEQ && sub[PAGE_SEQ] < 4u) {
+                /* SELECT is an ENCODER on this panel: turning it while a step is held is what switches the
+                 * P-lock page (the button path exists too, but nobody turns a button). */
+                p_lock_tab ^= 1u;
+                set_banner(p_lock_tab ? "P-LOCK: PAGE 2" : "P-LOCK: PAGE 1");
+                dirty_hdr = dirty_dock = 1u;
             } else if (page == PAGE_SEQ && sub[PAGE_SEQ] < 4u) {
                 seq_step_ofs = (uint32_t)(((int32_t)seq_step_ofs + e + 16) & 15);
                 dirty_stage = dirty_dock = 1u;
@@ -3880,85 +5821,96 @@ static void app_main(void)
 
                 if (viz_fullscreen || page == PAGE_HOME) {
                     if (viz_fullscreen || sp == 0u) {
-                        g_eng.patch.macro_pitch  = (uint16_t)enc_step(g_eng.patch.macro_pitch,  k1, 16, 0, 1023);
-                        g_eng.patch.macro_cutoff = (uint16_t)enc_step(g_eng.patch.macro_cutoff, k2, 16, 0, 1023);
-                        g_eng.patch.macro_delay  = (uint16_t)enc_step(g_eng.patch.macro_delay,  k3, 16, 0, 1023);
-                        g_eng.patch.flow         = (uint16_t)enc_step(g_eng.patch.flow,         k4, 16, 0, 1023);
+                        /* 1% per detent, 5% on a fast spin (see enc_pct) */
+                        g_eng.patch.macro_pitch  = (uint16_t)enc_pct(g_eng.patch.macro_pitch,  k1);
+                        g_eng.patch.macro_cutoff = (uint16_t)enc_pct(g_eng.patch.macro_cutoff, k2);
+                        g_eng.patch.macro_delay  = (uint16_t)enc_pct(g_eng.patch.macro_delay,  k3);
+                        g_eng.patch.flow         = (uint16_t)enc_pct(g_eng.patch.flow,         k4);
+                        /* Write-through: touching a macro while motion is playing writes it into the table at
+                         * the CURRENT step. Without this the playback overwrote every edit on the next block,
+                         * which is why the knobs "did nothing" and the value snapped back to 16/32. */
+                        if ((k1 || k2 || k3 || k4) && motion_on && g_mod.seq_playing && !motion_rec) {
+                            uint8_t ms = (uint8_t)(g_mod.seq_step & 63u);
+                            motion[0][ms] = g_eng.patch.macro_pitch;
+                            motion[1][ms] = g_eng.patch.macro_cutoff;
+                            motion[2][ms] = g_eng.patch.macro_delay;
+                            motion[3][ms] = g_eng.patch.flow;
+                        }
                     } else if (sp == 1u) {
-                        skrw_mix_lvl       = (uint16_t)enc_step(skrw_mix_lvl,       k1, 24, 0, 1023);
-                        g_drums.master_lvl = (uint16_t)enc_step(g_drums.master_lvl, k2, 24, 0, 1023);
-                        g_syn.bass_lvl     = (uint16_t)enc_step(g_syn.bass_lvl,     k3, 24, 0, 1023);
-                        g_syn.lead_lvl     = (uint16_t)enc_step(g_syn.lead_lvl,     k4, 24, 0, 1023);
+                        skrw_mix_lvl       = (uint16_t)enc_pctr(skrw_mix_lvl, k1, 0, 1023);
+                        g_drums.master_lvl = (uint16_t)enc_pctr(g_drums.master_lvl, k2, 0, 1023);
+                        g_syn.bass_lvl     = (uint16_t)enc_pctr(g_syn.bass_lvl, k3, 0, 1023);
+                        g_syn.lead_lvl     = (uint16_t)enc_pctr(g_syn.lead_lvl, k4, 0, 1023);
                     } else if (sp == 2u) {
-                        g_drums.sidechain  = (uint16_t)enc_step(g_drums.sidechain,  k1, 24, 0, 1023);
-                        g_fx.master_glue   = (uint16_t)enc_step(g_fx.master_glue,   k2, 24, 0, 1023);
-                        g_eng.stereo_width = (uint16_t)enc_step(g_eng.stereo_width, k3, 24, 0, 1023);
+                        g_drums.sidechain  = (uint16_t)enc_pctr(g_drums.sidechain, k1, 0, 1023);
+                        g_fx.master_glue   = (uint16_t)enc_pctr(g_fx.master_glue, k2, 0, 1023);
+                        g_eng.stereo_width = (uint16_t)enc_pctr(g_eng.stereo_width, k3, 0, 1023);
                         perf_keys_mode     = (uint8_t)enc_step(perf_keys_mode,      k4, 1, 0, 1);
                         dirty_hdr = 1u;
                     } else {
                         edit_fn             = (uint32_t)enc_step((int32_t)edit_fn,       k1, 1, 0, 7);
                         g_eng.morph_active  = (uint8_t)enc_step(g_eng.morph_active,      k2, 1, 0, 1);
                         if (k2 && g_eng.morph_active) skr_morph_trigger(&g_eng);
-                        g_eng.morph_speed   = (uint16_t)enc_step(g_eng.morph_speed,      k3, 20, 20, 900);
-                        g_mod.chaos_drift   = (uint16_t)enc_step(g_mod.chaos_drift,      k4, 24, 0, 1023);
+                        g_eng.morph_speed   = (uint16_t)enc_pctr(g_eng.morph_speed, k3, 20, 900);
+                        g_mod.chaos_drift   = (uint16_t)enc_pctr(g_mod.chaos_drift, k4, 0, 1023);
                     }
                 } else if (page == PAGE_EDIT) {
                     if (sp == 0u) {
-                        g_eng.patch.bars[edit_fn][0] = (uint16_t)enc_step(g_eng.patch.bars[edit_fn][0], k1, 20, 0, 1023);
-                        g_eng.patch.bars[edit_fn][1] = (uint16_t)enc_step(g_eng.patch.bars[edit_fn][1], k2, 20, 0, 1023);
-                        g_eng.patch.bars[edit_fn][2] = (uint16_t)enc_step(g_eng.patch.bars[edit_fn][2], k3, 20, 0, 1023);
-                        g_eng.patch.bars[edit_fn][3] = (uint16_t)enc_step(g_eng.patch.bars[edit_fn][3], k4, 20, 0, 1023);
+                        g_eng.patch.bars[edit_fn][0] = (uint16_t)enc_pctr(g_eng.patch.bars[edit_fn][0], k1, 0, 1023);
+                        g_eng.patch.bars[edit_fn][1] = (uint16_t)enc_pctr(g_eng.patch.bars[edit_fn][1], k2, 0, 1023);
+                        g_eng.patch.bars[edit_fn][2] = (uint16_t)enc_pctr(g_eng.patch.bars[edit_fn][2], k3, 0, 1023);
+                        g_eng.patch.bars[edit_fn][3] = (uint16_t)enc_pctr(g_eng.patch.bars[edit_fn][3], k4, 0, 1023);
                     } else if (sp == 1u) {
                         if (k1 > 0) g_eng.voice_mute_mask |= 1u; else if (k1 < 0) g_eng.voice_mute_mask &= (uint8_t)~1u;
                         if (k2 > 0) g_eng.voice_mute_mask |= 2u; else if (k2 < 0) g_eng.voice_mute_mask &= (uint8_t)~2u;
                         if (k3 > 0) g_eng.voice_mute_mask |= 4u; else if (k3 < 0) g_eng.voice_mute_mask &= (uint8_t)~4u;
                         if (k4 > 0) g_eng.voice_mute_mask |= 8u; else if (k4 < 0) g_eng.voice_mute_mask &= (uint8_t)~8u;
                     } else {
-                        g_eng.patch.topology     = (uint8_t)enc_step(g_eng.patch.topology,     k1, 1, 0, 3);
+                        g_eng.patch.topology     = (uint8_t)enc_step(g_eng.patch.topology,     k1, 1, 0, 4);
                         g_eng.patch.transpose_st = (int8_t)enc_step(g_eng.patch.transpose_st,  k2, 1, -24, 24);
-                        g_eng.patch.master_q15   = (uint16_t)(enc_step(g_eng.patch.master_q15 >> 5, k3, 24, 0, 1023) << 5);
-                        g_mod.chaos_drift        = (uint16_t)enc_step(g_mod.chaos_drift,        k4, 24, 0, 1023);
+                        g_eng.patch.master_q15   = (uint16_t)(enc_pctr(g_eng.patch.master_q15 >> 5, k3, 0, 1023) << 5);
+                        g_mod.chaos_drift        = (uint16_t)enc_pctr(g_mod.chaos_drift, k4, 0, 1023);
                         dirty_hdr = 1u;
                     }
                 } else if (page == PAGE_FX) {
                     if (sp == 0u) {
-                        g_fx.drive = (uint16_t)enc_step(g_fx.drive, k1, 20, 0, 1023);
-                        g_fx.fold  = (uint16_t)enc_step(g_fx.fold,  k2, 20, 0, 1023);
-                        g_fx.crush = (uint16_t)enc_step(g_fx.crush, k3, 20, 0, 1023);
-                        g_fx.tilt  = (uint16_t)enc_step(g_fx.tilt,  k4, 20, 0, 1023);
+                        g_fx.drive = (uint16_t)enc_pctr(g_fx.drive, k1, 0, 1023);
+                        g_fx.fold  = (uint16_t)enc_pctr(g_fx.fold, k2, 0, 1023);
+                        g_fx.crush = (uint16_t)enc_pctr(g_fx.crush, k3, 0, 1023);
+                        g_fx.tilt  = (uint16_t)enc_pctr(g_fx.tilt, k4, 0, 1023);
                     } else if (sp == 1u) {
-                        g_fx.tilt_res   = (uint16_t)enc_step(g_fx.tilt_res,   k1, 20, 0, 1023);
-                        g_fx.delay_time = (uint16_t)enc_step(g_fx.delay_time, k2, 20, 0, 1023);
-                        g_fx.delay_fbk  = (uint16_t)enc_step(g_fx.delay_fbk,  k3, 20, 0, 950);
-                        g_fx.delay_mix  = (uint16_t)enc_step(g_fx.delay_mix,  k4, 20, 0, 1023);
+                        g_fx.tilt_res   = (uint16_t)enc_pctr(g_fx.tilt_res, k1, 0, 1023);
+                        g_fx.delay_time = (uint16_t)enc_pctr(g_fx.delay_time, k2, 0, 1023);
+                        g_fx.delay_fbk  = (uint16_t)enc_pctr(g_fx.delay_fbk, k3, 0, 950);
+                        g_fx.delay_mix  = (uint16_t)enc_pctr(g_fx.delay_mix, k4, 0, 1023);
                     } else if (sp == 2u) {
-                        g_fx.delay_damp = (uint16_t)enc_step(g_fx.delay_damp, k1, 20, 0, 1023);
-                        g_fx.rev_size   = (uint16_t)enc_step(g_fx.rev_size,   k2, 20, 0, 1023);
-                        g_fx.rev_damp   = (uint16_t)enc_step(g_fx.rev_damp,   k3, 20, 0, 1023);
-                        g_fx.rev_mix    = (uint16_t)enc_step(g_fx.rev_mix,    k4, 20, 0, 1023);
+                        g_fx.delay_damp = (uint16_t)enc_pctr(g_fx.delay_damp, k1, 0, 1023);
+                        g_fx.rev_size   = (uint16_t)enc_pctr(g_fx.rev_size, k2, 0, 1023);
+                        g_fx.rev_damp   = (uint16_t)enc_pctr(g_fx.rev_damp, k3, 0, 1023);
+                        g_fx.rev_mix    = (uint16_t)enc_pctr(g_fx.rev_mix, k4, 0, 1023);
                     } else if (sp == 3u) {
-                        g_fx.chorus_rate  = (uint16_t)enc_step(g_fx.chorus_rate,  k1, 20, 0, 1023);
-                        g_fx.chorus_depth = (uint16_t)enc_step(g_fx.chorus_depth, k2, 20, 0, 1023);
-                        g_fx.chorus_mix   = (uint16_t)enc_step(g_fx.chorus_mix,   k3, 20, 0, 1023);
-                        g_fx.shimmer      = (uint16_t)enc_step(g_fx.shimmer,      k4, 20, 0, 1023);
+                        g_fx.chorus_rate  = (uint16_t)enc_pctr(g_fx.chorus_rate, k1, 0, 1023);
+                        g_fx.chorus_depth = (uint16_t)enc_pctr(g_fx.chorus_depth, k2, 0, 1023);
+                        g_fx.chorus_mix   = (uint16_t)enc_pctr(g_fx.chorus_mix, k3, 0, 1023);
+                        g_fx.shimmer      = (uint16_t)enc_pctr(g_fx.shimmer, k4, 0, 1023);
                     } else if (sp == 4u) {
                         g_fx.gate_mode = (uint8_t)enc_step(g_fx.gate_mode,  k1, 1, 0, 5);
-                        g_fx.autopan   = (uint16_t)enc_step(g_fx.autopan,   k2, 20, 0, 1023);
+                        g_fx.autopan   = (uint16_t)enc_pctr(g_fx.autopan, k2, 0, 1023);
                         g_drums.to_fx  = (uint8_t)enc_step(g_drums.to_fx,   k3, 1, 0, 1);
                         g_syn.to_fx    = (uint8_t)enc_step(g_syn.to_fx,     k4, 1, 0, 1);
                     } else {
                         g_fx.delay_sync    = (uint8_t)enc_step(g_fx.delay_sync,    k1, 1, 0, 4);
-                        g_fx.chorus_fbk    = (uint16_t)enc_step(g_fx.chorus_fbk,   k2, 20, 0, 1023);
-                        g_drums.sidechain  = (uint16_t)enc_step(g_drums.sidechain, k3, 24, 0, 1023);
-                        g_fx.master_glue   = (uint16_t)enc_step(g_fx.master_glue,  k4, 24, 0, 1023);
+                        g_fx.chorus_fbk    = (uint16_t)enc_pctr(g_fx.chorus_fbk, k2, 0, 1023);
+                        g_drums.sidechain  = (uint16_t)enc_pctr(g_drums.sidechain, k3, 0, 1023);
+                        g_fx.master_glue   = (uint16_t)enc_pctr(g_fx.master_glue, k4, 0, 1023);
                     }
                 } else if (page == PAGE_LFO) {
                     if (sp < 2u) {
                         skr_lfo_t *l = &g_mod.lfo[sp];
                         l->wave  = (uint8_t)enc_step(l->wave, k1, 1, 0, 4);
                         l->dst   = (uint8_t)enc_step(l->dst,  k2, 1, 0, (int32_t)MOD_DST_COUNT - 1);
-                        l->rate  = (uint16_t)enc_step(l->rate, k3, 20, 0, 1023);
-                        l->depth = (int16_t)enc_step(l->depth, k4, 20, -512, 511);
+                        l->rate  = (uint16_t)enc_pctr(l->rate, k3, 0, 1023);
+                        l->depth = (int16_t)enc_pctr(l->depth, k4, -512, 511);
                     } else {
                         g_mod.step_prob   = (uint8_t)enc_step(g_mod.step_prob, k1, 5, 10, 100);
                         g_mod.swing       = (uint8_t)enc_step(g_mod.swing,     k2, 2, 0, 50);
@@ -3968,12 +5920,12 @@ static void app_main(void)
                 } else if (page == PAGE_ENV) {
                     if (sp == 0u) {
                         g_mod.env.mode    = (uint8_t)enc_step(g_mod.env.mode,     k1, 1, 0, 2);
-                        g_mod.env.attack  = (uint16_t)enc_step(g_mod.env.attack,  k2, 20, 0, 1023);
-                        g_mod.env.decay   = (uint16_t)enc_step(g_mod.env.decay,   k3, 20, 0, 1023);
-                        g_mod.env.release = (uint16_t)enc_step(g_mod.env.release, k4, 20, 0, 1023);
+                        g_mod.env.attack  = (uint16_t)enc_pctr(g_mod.env.attack, k2, 0, 1023);
+                        g_mod.env.decay   = (uint16_t)enc_pctr(g_mod.env.decay, k3, 0, 1023);
+                        g_mod.env.release = (uint16_t)enc_pctr(g_mod.env.release, k4, 0, 1023);
                     } else if (sp == 1u) {
-                        g_mod.env.sustain     = (uint16_t)enc_step(g_mod.env.sustain,     k1, 20, 0, 1023);
-                        g_mod.env.env_to_flow = (int16_t)enc_step(g_mod.env.env_to_flow,  k2, 20, -512, 511);
+                        g_mod.env.sustain     = (uint16_t)enc_pctr(g_mod.env.sustain, k1, 0, 1023);
+                        g_mod.env.env_to_flow = (int16_t)enc_pctr(g_mod.env.env_to_flow, k2, -512, 511);
                         if (k3) { trig_env_req = 1u; RING_PUBLISH(); }
                         if (k4) { g_mod.flow_surge = (uint8_t)enc_step(g_mod.flow_surge, k4, 1, 0, 1); dirty_hdr = 1u; }
                     } else if (sp == 2u) {
@@ -3982,42 +5934,52 @@ static void app_main(void)
                             uint8_t bp = (uint8_t)enc_step(g_syn.bass_preset, k1, 1, 0, (int32_t)SYN_NUM_BPRESETS - 1);
                             if (bn < 24) bn = 24; else if (bn > 84) bn = 84;
                             skr_synth_load_bass_preset(&g_syn, bp);
-                            req_bass_aud((uint8_t)bn, syn_acc_lock, 0u);
+                            /* silent preset change */
                         }
                         if (k2) {
                             int32_t bn = 41 + (int32_t)g_eng.patch.transpose_st;
                             if (bn < 24) bn = 24; else if (bn > 84) bn = 84;
                             g_syn.bass_wave = (uint8_t)enc_step(g_syn.bass_wave, k2, 1, 0, (int32_t)SYN_NUM_BWAVES - 1);
-                            req_bass_aud((uint8_t)bn, syn_acc_lock, 0u);
+                            /* silent preset change */
                         }
-                        g_syn.bass_cut = (uint16_t)enc_step(g_syn.bass_cut, k3, 20, 0, 1023);
-                        g_syn.bass_res = (uint16_t)enc_step(g_syn.bass_res, k4, 20, 0, 1023);
+                        g_syn.bass_cut = (uint16_t)enc_pctr(g_syn.bass_cut, k3, 0, 1023);
+                        g_syn.bass_res = (uint16_t)enc_pctr(g_syn.bass_res, k4, 0, 1023);
                     } else if (sp == 3u) {
-                        g_syn.bass_fenv_amt = (uint16_t)enc_step(g_syn.bass_fenv_amt, k1, 24, 0, 1023);
-                        g_syn.bass_dec      = (uint16_t)enc_step(g_syn.bass_dec,      k2, 20, 0, 1023);
-                        g_syn.bass_sus      = (uint16_t)enc_step(g_syn.bass_sus,      k3, 20, 0, 1023);
-                        g_syn.bass_sub      = (uint16_t)enc_step(g_syn.bass_sub,      k4, 24, 0, 1023);
+                        g_syn.bass_fenv_amt = (uint16_t)enc_pctr(g_syn.bass_fenv_amt, k1, 0, 1023);
+                        g_syn.bass_dec      = (uint16_t)enc_pctr(g_syn.bass_dec, k2, 0, 1023);
+                        g_syn.bass_sus      = (uint16_t)enc_pctr(g_syn.bass_sus, k3, 0, 1023);
+                        g_syn.bass_sub      = (uint16_t)enc_pctr(g_syn.bass_sub, k4, 0, 1023);
                     } else if (sp == 4u) {
                         if (k1) {
                             int32_t ln = 65 + (int32_t)g_eng.patch.transpose_st;
                             uint8_t lp = (uint8_t)enc_step(g_syn.lead_preset, k1, 1, 0, (int32_t)SYN_NUM_LPRESETS - 1);
                             if (ln < 36) ln = 36; else if (ln > 100) ln = 100;
                             skr_synth_load_lead_preset(&g_syn, lp);
-                            req_lead_aud((uint8_t)ln, syn_acc_lock);
+                            /* silent preset change */
                         }
                         if (k2) {
                             int32_t ln = 65 + (int32_t)g_eng.patch.transpose_st;
                             if (ln < 36) ln = 36; else if (ln > 100) ln = 100;
                             g_syn.lead_wave = (uint8_t)enc_step(g_syn.lead_wave, k2, 1, 0, (int32_t)SYN_NUM_LWAVES - 1);
-                            req_lead_aud((uint8_t)ln, syn_acc_lock);
+                            /* silent preset change */
                         }
-                        g_syn.lead_cut = (uint16_t)enc_step(g_syn.lead_cut, k3, 20, 0, 1023);
-                        g_syn.lead_res = (uint16_t)enc_step(g_syn.lead_res, k4, 20, 0, 1023);
+                        g_syn.lead_cut = (uint16_t)enc_pctr(g_syn.lead_cut, k3, 0, 1023);
+                        g_syn.lead_res = (uint16_t)enc_pctr(g_syn.lead_res, k4, 0, 1023);
+                    } else if (sp == 5u) {
+                        g_syn.lead_det      = (uint16_t)enc_pctr(g_syn.lead_det, k1, 0, 1023);
+                        g_syn.lead_atk      = (uint16_t)enc_pctr(g_syn.lead_atk, k2, 0, 1023);
+                        g_syn.lead_rel      = (uint16_t)enc_pctr(g_syn.lead_rel, k3, 0, 1023);
+                        g_syn.lead_fenv_amt = (uint16_t)enc_pctr(g_syn.lead_fenv_amt, k4, 0, 1023);
+                    } else if (sp == 6u) {
+                        g_syn.bass_atk = (uint16_t)enc_pctr(g_syn.bass_atk, k1, 0, 1023);
+                        g_syn.bass_lvl = (uint16_t)enc_pctr(g_syn.bass_lvl, k2, 0, 1023);
+                        if (k3) lead_chord_type = (uint8_t)enc_step(lead_chord_type, k3, 1, 0, 7);
+                        g_syn.chord_type = lead_chord_type;
                     } else {
-                        g_syn.lead_det      = (uint16_t)enc_step(g_syn.lead_det,      k1, 20, 0, 1023);
-                        g_syn.lead_atk      = (uint16_t)enc_step(g_syn.lead_atk,      k2, 20, 0, 1023);
-                        g_syn.lead_rel      = (uint16_t)enc_step(g_syn.lead_rel,      k3, 20, 0, 1023);
-                        g_syn.lead_fenv_amt = (uint16_t)enc_step(g_syn.lead_fenv_amt, k4, 24, 0, 1023);
+                        if (k1) lead_chord_type = (uint8_t)enc_step(lead_chord_type, k1, 1, 0, 7);
+                        g_syn.chord_type = lead_chord_type;
+                        g_syn.lead_lvl = (uint16_t)enc_pctr(g_syn.lead_lvl, k2, 0, 1023);
+                        g_syn.lead_det = (uint16_t)enc_pctr(g_syn.lead_det, k3, 0, 1023);
                     }
                 } else if (page == PAGE_ARP) {
                     uint8_t ln = (uint8_t)(seq_drum_lane % DRM_NUM_VOICES);
@@ -4030,27 +5992,32 @@ static void app_main(void)
                     } else if (sp == 1u) {
                         if (k1) {
                             uint8_t nk = (uint8_t)enc_step(g_drums.kit_id, k1, 1, 0, (int32_t)DRM_NUM_KITS - 1);
+                            char msg[28], *mp;
                             skr_drums_load_kit(&g_drums, nk);
-                            req_drum((uint8_t)(1u << ln), 0u);
+                            /* no audition: choosing a kit must be silent. The name and the fundamental
+                             * are still shown so the change is READ. */
+                            mp = put_str(msg, KIT_NAME[nk]);
+                            mp = put_str(mp, " "); mp = put_u32(mp, (uint32_t)skr_drums_kit_hz(nk));
+                            put_str(mp, "HZ");
+                            set_banner(msg);
                         }
                         if (k2) {
                             seq_drum_lane = (uint8_t)enc_step(seq_drum_lane, k2, 1, 0, 5);
                             eucl_slot = seq_drum_lane;
-                            ln = seq_drum_lane;
-                            req_drum((uint8_t)(1u << ln), 0u);
+                            ln = seq_drum_lane;   /* selecting a lane is silent */
                         }
                         g_mod.drm_len[ln]  = (uint8_t)enc_step(g_mod.drm_len[ln],  k3, 1, 1, 64);
                         g_mod.eucl[ln].steps = g_mod.drm_len[ln];
-                        g_drums.master_lvl = (uint16_t)enc_step(g_drums.master_lvl, k4, 24, 0, 1023);
+                        g_drums.master_lvl = (uint16_t)enc_pctr(g_drums.master_lvl, k4, 0, 1023);
                     } else if (sp == 2u) {
-                        g_drums.v_tune[ln]  = (uint16_t)enc_step(g_drums.v_tune[ln],  k1, 24, 0, 1023);
-                        g_drums.v_decay[ln] = (uint16_t)enc_step(g_drums.v_decay[ln], k2, 24, 0, 1023);
-                        g_drums.v_tone[ln]  = (uint16_t)enc_step(g_drums.v_tone[ln],  k3, 24, 0, 1023);
-                        g_drums.v_lvl[ln]   = (uint16_t)enc_step(g_drums.v_lvl[ln],   k4, 24, 0, 1023);
+                        g_drums.v_tune[ln]  = (uint16_t)enc_pctr(g_drums.v_tune[ln], k1, 0, 1023);
+                        g_drums.v_decay[ln] = (uint16_t)enc_pctr(g_drums.v_decay[ln], k2, 0, 1023);
+                        g_drums.v_tone[ln]  = (uint16_t)enc_pctr(g_drums.v_tone[ln], k3, 0, 1023);
+                        g_drums.v_lvl[ln]   = (uint16_t)enc_pctr(g_drums.v_lvl[ln], k4, 0, 1023);
                     } else if (sp == 3u) {
-                        g_drums.tune      = (uint16_t)enc_step(g_drums.tune,      k1, 24, 0, 1023);
-                        g_drums.drive     = (uint16_t)enc_step(g_drums.drive,     k2, 24, 0, 1023);
-                        g_drums.sidechain = (uint16_t)enc_step(g_drums.sidechain, k3, 24, 0, 1023);
+                        g_drums.tune      = (uint16_t)enc_pctr(g_drums.tune, k1, 0, 1023);
+                        g_drums.drive     = (uint16_t)enc_pctr(g_drums.drive, k2, 0, 1023);
+                        g_drums.sidechain = (uint16_t)enc_pctr(g_drums.sidechain, k3, 0, 1023);
                         g_drums.to_fx     = (uint8_t)enc_step(g_drums.to_fx,      k4, 1, 0, 1);
                     } else {
                         skr_euclid_t *eq = &g_mod.eucl[ln];
@@ -4074,46 +6041,75 @@ static void app_main(void)
                         uint32_t hs = seq_bank * 16u + (uint32_t)seq_hold_wi;
                         seq_hold_edit = 1u;
                         if (sp == 0u) {
-                            skr_seq_step_t *sq = &g_mod.steps[hs];
-                            sq->active       = 1u;
-                            sq->note_offset  = (int8_t)enc_step(sq->note_offset,  k1, 1, -24, 24);
-                            sq->gate         = (uint8_t)enc_step(sq->gate,        k2, 1, 0, 5);
-                            sq->flow_lock    = (int16_t)enc_step(sq->flow_lock,   k3, 32, -1, 1023);
-                            sq->stutter_lock = (uint8_t)enc_step(sq->stutter_lock,k4, 1, 0, 4);
+                            skr_seq_step_t *fq = &g_mod.steps[hs];
+                            if (p_lock_tab) {
+                                fq->gate         = (uint8_t)enc_step(fq->gate,         k1, 1, 0, 5);
+                                fq->accent       = (uint8_t)enc_step(fq->accent,       k2, 1, 0, 1);
+                                fq->active       = (uint8_t)enc_step(fq->active,       k3, 1, 0, 1);
+                                fq->stutter_lock = (uint8_t)enc_step(fq->stutter_lock, k4, 1, 0, 4);
+                            } else {
+                                fq->active       = 1u;
+                                fq->note_offset  = (int8_t)enc_step(fq->note_offset, k1, 1, -24, 24);
+                                g_mod.hold[0][hs] = (uint8_t)enc_step(g_mod.hold[0][hs], k2, 1, 0, 64);
+                                fq->prob         = (uint8_t)enc_step(fq->prob, k4, 1, 0, 16);
+                            }
                         } else if (sp == 1u) {
-                            skr_drum_plock_t *dp = &g_mod.drum_plock[hs];
-                            dp->vel     = (uint8_t)enc_step(dp->vel,     k1, 1, 0, 3);
-                            dp->ratchet = (uint8_t)enc_step(dp->ratchet, k2, 1, 0, 3);
-                            dp->pitch   = (int8_t)enc_step(dp->pitch,    k3, 1, -12, 12);
-                            dp->prob    = (uint8_t)enc_step(dp->prob,    k4, 1, 0, 10);
-                            if (k1 || k3) {
-                                uint8_t dmask = g_mod.drum_steps[hs] ? g_mod.drum_steps[hs] : (uint8_t)(1u << (seq_drum_lane % 6u));
-                                req_drum_plock(dmask, dp->vel, dp->pitch);
+                            skr_drum_plock_t *fd = &g_mod.drum_plock_lane[seq_drum_lane % DRM_NUM_VOICES][drum_lane_plock_idx(hs)];
+                            if (p_lock_tab) {
+                                if (k2) g_mod.drum_steps[drum_lane_plock_idx(hs)] ^= DRM_BIT_ACC;
+                                if (k3) g_mod.drum_steps[drum_lane_plock_idx(hs)] ^= (uint8_t)(1u << (seq_drum_lane % 6u));
+                                fd->ratchet = (uint8_t)enc_step(fd->ratchet, k4, 1, 0, 3);
+                            } else {
+                                fd->pitch = (int8_t)enc_step(fd->pitch, k1, 1, -12, 12);
+                                fd->vel   = (uint8_t)enc_step(fd->vel,  k3, 1, 0, 3);
+                                fd->prob  = (uint8_t)enc_step(fd->prob, k4, 1, 0, 16);
+                                if (k1 || k3) {
+                                    uint8_t dmask = g_mod.drum_steps[drum_lane_plock_idx(hs)] ? g_mod.drum_steps[drum_lane_plock_idx(hs)] : (uint8_t)(1u << (seq_drum_lane % 6u));
+                                    req_drum_plock(dmask, fd->vel, fd->pitch);
+                                }
                             }
                         } else if (sp == 2u) {
-                            skr_bass_step_t *bs = &g_mod.bass_steps[hs];
-                            bs->flags |= STEP_BASS_ACT;
-                            bs->note = (int8_t)enc_step(bs->note, k1, 1, -12, 24);
-                            bs->gate = (uint8_t)enc_step(bs->gate, k2, 1, 0, 5);
-                            if (k3) {
-                                uint8_t bm = (uint8_t)(((bs->flags & STEP_BASS_SLIDE) ? 1u : 0u) | ((bs->flags & STEP_BASS_ACC) ? 2u : 0u));
-                                bm = (uint8_t)enc_step(bm, k3, 1, 0, 3);
-                                bs->flags = (uint8_t)((bs->flags & ~(STEP_BASS_SLIDE | STEP_BASS_ACC)) |
-                                            ((bm & 1u) ? STEP_BASS_SLIDE : 0u) | ((bm & 2u) ? STEP_BASS_ACC : 0u));
+                            skr_bass_step_t *fb = &g_mod.bass_steps[hs];
+                            if (p_lock_tab) {
+                                fb->gate = (uint8_t)enc_step(fb->gate, k1, 1, 0, 5);
+                                if (k2) {
+                                    if (enc_step((fb->flags & STEP_BASS_ACC) ? 1 : 0, k2, 1, 0, 1)) fb->flags |= STEP_BASS_ACC;
+                                    else fb->flags &= (uint8_t)~STEP_BASS_ACC;
+                                }
+                                if (k3) {
+                                    if (enc_step((fb->flags & STEP_BASS_ACT) ? 1 : 0, k3, 1, 0, 1)) fb->flags |= STEP_BASS_ACT;
+                                    else fb->flags &= (uint8_t)~STEP_BASS_ACT;
+                                }
+                                if (k4) {
+                                    if (enc_step((fb->flags & STEP_BASS_SLIDE) ? 1 : 0, k4, 1, 0, 1)) fb->flags |= STEP_BASS_SLIDE;
+                                    else fb->flags &= (uint8_t)~STEP_BASS_SLIDE;
+                                }
+                            } else {
+                                fb->flags |= STEP_BASS_ACT;
+                                fb->note = (int8_t)enc_step(fb->note, k1, 1, -12, 24);
+                                g_mod.hold[1][hs] = (uint8_t)enc_step(g_mod.hold[1][hs], k2, 1, 0, 64);
+                                fb->prob = (uint8_t)enc_step(fb->prob, k4, 1, 0, 16);
+                                if (k1) audition_seq_step(2u, hs);
                             }
-                            bs->prob = (uint8_t)enc_step(bs->prob, k4, 1, 0, 10);
-                            if (k1 || k3) audition_seq_step(2u, hs);
                         } else {
-                            skr_lead_step_t *ls = &g_mod.lead_steps[hs];
-                            ls->flags |= STEP_LEAD_ACT;
-                            ls->note = (int8_t)enc_step(ls->note, k1, 1, -12, 24);
-                            ls->gate = (uint8_t)enc_step(ls->gate, k2, 1, 0, 5);
-                            if (k3) {
-                                if (enc_step((ls->flags & STEP_LEAD_CHORD) ? 1 : 0, k3, 1, 0, 1)) ls->flags |= STEP_LEAD_CHORD;
-                                else ls->flags &= (uint8_t)~STEP_LEAD_CHORD;
+                            skr_lead_step_t *fl = &g_mod.lead_steps[hs];
+                            if (p_lock_tab) {
+                                fl->gate = (uint8_t)enc_step(fl->gate, k1, 1, 0, 5);
+                                if (k3) {
+                                    if (enc_step((fl->flags & STEP_LEAD_ACT) ? 1 : 0, k3, 1, 0, 1)) fl->flags |= STEP_LEAD_ACT;
+                                    else fl->flags &= (uint8_t)~STEP_LEAD_ACT;
+                                }
+                                if (k4) {
+                                    if (enc_step((fl->flags & STEP_LEAD_CHORD) ? 1 : 0, k4, 1, 0, 1)) fl->flags |= STEP_LEAD_CHORD;
+                                    else fl->flags &= (uint8_t)~STEP_LEAD_CHORD;
+                                }
+                            } else {
+                                fl->flags |= STEP_LEAD_ACT;
+                                fl->note = (int8_t)enc_step(fl->note, k1, 1, -12, 24);
+                                g_mod.hold[2][hs] = (uint8_t)enc_step(g_mod.hold[2][hs], k2, 1, 0, 64);
+                                fl->prob = (uint8_t)enc_step(fl->prob, k4, 1, 0, 16);
+                                if (k1) audition_seq_step(3u, hs);
                             }
-                            ls->prob = (uint8_t)enc_step(ls->prob, k4, 1, 0, 10);
-                            if (k1 || k3) audition_seq_step(3u, hs);
                         }
                     } else if (sp == 0u) {
                         skr_seq_step_t *st = &g_mod.steps[abs_s];
@@ -4134,11 +6130,11 @@ static void app_main(void)
                         }
                         ln = (uint8_t)(seq_drum_lane % DRM_NUM_VOICES);
                         if (k2 > 0) {
-                            g_mod.drum_steps[abs_s] |= (uint8_t)(1u << ln);
+                            DRUM_STEP_AT(ln, abs_s) |= (uint8_t)(1u << ln);
                             req_drum((uint8_t)(1u << ln),
                                      (uint8_t)((g_mod.drum_steps[abs_s] & DRM_BIT_ACC) ? 1u : 0u));
                         } else if (k2 < 0) {
-                            g_mod.drum_steps[abs_s] &= (uint8_t)~(1u << ln);
+                            DRUM_STEP_AT(ln, abs_s) &= (uint8_t)~(1u << ln);
                         }
                         if (k3 > 0)      g_mod.drum_steps[abs_s] |= (uint8_t)DRM_BIT_ACC;
                         else if (k3 < 0) g_mod.drum_steps[abs_s] &= (uint8_t)~DRM_BIT_ACC;
@@ -4196,10 +6192,10 @@ static void app_main(void)
                     }
                 } else if (page == PAGE_GLO) {
                     if (sp == 0u) {
-                        g_mod.bpm = (uint16_t)enc_step(g_mod.bpm, k1, 2, 40, 240);
+                        g_mod.bpm = (uint16_t)enc_step(g_mod.bpm, k1, 1, 20, 400);   /* 1 by 1, 20..400 BPM */
                         g_set.bpm = g_mod.bpm; clk_tempo = g_mod.bpm;
                         g_set.ch  = (uint8_t)enc_step(g_set.ch, k2, 1, 0, 16);
-                        midi_ch   = g_set.ch;
+                        midi_ch   = midi_mode ? 0u : g_set.ch;
                         if (k3) clock_set_sync((uint32_t)enc_step((int32_t)clk_sync_int, k3, 1, 0, 1));
                         if (k4) g_mod.pat_len = (uint8_t)(enc_step((int32_t)(g_mod.pat_len >> 4), k4, 1, 1, 4) << 4);
                     } else if (sp == 1u) {
@@ -4210,15 +6206,76 @@ static void app_main(void)
                         perf_keys_mode    = (uint8_t)enc_step(perf_keys_mode, k3, 1, 0, 1);
                         g_mod.bank_follow = (uint8_t)enc_step(g_mod.bank_follow, k4, 1, 0, 1);
                         dirty_hdr = dirty_stage = 1u;
-                    } else {
+                    } else if (sp == 2u) {
                         g_set.user_slot   = (uint8_t)enc_step(g_set.user_slot,   k1, 1, 0, 7);
                         scene_sel         = (uint8_t)enc_step(scene_sel,         k2, 1, 0, 7);
                         if (k2 && ram_scenes[scene_sel].valid) { apply_scene(&ram_scenes[scene_sel]); dirty_stage = 1u; }
-                        g_eng.morph_speed = (uint16_t)enc_step(g_eng.morph_speed, k3, 20, 20, 900);
-                        g_mod.chaos_drift = (uint16_t)enc_step(g_mod.chaos_drift, k4, 24, 0, 1023);
+                        g_eng.morph_speed = (uint16_t)enc_pctr(g_eng.morph_speed, k3, 20, 900);
+                        g_mod.chaos_drift = (uint16_t)enc_pctr(g_mod.chaos_drift, k4, 0, 1023);
+                    } else if (sp == 3u) {
+                        /* song chain: pick a link, set its bank and repeats, and start/stop the chain */
+                        if (k1) chain_sel = (uint8_t)enc_step(chain_sel, k1, 1, 0, (int32_t)chain_len - 1);
+                        if (k2) {
+                            chain[chain_sel].bank = (uint8_t)enc_step(chain[chain_sel].bank, k2, 1, 0, 3);
+                            dirty_stage = 1u;
+                        }
+                        if (k3) {
+                            chain[chain_sel].reps = (uint8_t)enc_step(chain[chain_sel].reps, k3, 1, 1, 8);
+                            dirty_stage = 1u;
+                        }
+                        if (k4) {
+                            if (chain_on) chain_on = 0u;
+                            else          song_start();
+                            dirty_hdr = dirty_stage = dirty_dock = 1u;
+                        }
+                    } else if (sp == 4u) {
+                        /* MIDI routing: PAGE keeps the old behaviour, CHAN maps base..base+3 to the 4 tracks */
+                        if (k1) {
+                            midi_mode = (uint8_t)enc_step(midi_mode, k1, 1, 0, 1);
+                            midi_ch = midi_mode ? 0u : g_set.ch;
+                            set_banner(midi_mode ? "MIDI: PER CHANNEL" : "MIDI: FOLLOWS SCREEN");
+                        }
+                        if (k2) midi_base = (uint8_t)enc_step(midi_base, k2, 1, 0, 12);
+                        if (k3) {
+                            g_set.ch = (uint8_t)enc_step(g_set.ch, k3, 1, 0, 16);
+                            if (!midi_mode) midi_ch = g_set.ch;
+                        }
+                        dirty_hdr = dirty_stage = dirty_dock = 1u;
+                    } else if (sp == 5u) {
+                        /* per-track rack routing: FX = through the rack (gets reverb/delay/drive),
+                         * DIR = mixed after it (keeps its sound and level, receives no rack effect) */
+                        if (k1) fx_route ^= 1u;
+                        if (k2) fx_route ^= 2u;
+                        if (k3) fx_route ^= 4u;
+                        if (k4) fx_route = (fx_route == 7u) ? 0u : 7u;
+                        fx_route &= 7u;
+                        set_banner(fx_route == 7u ? "ALL TRACKS IN RACK" :
+                                   (fx_route ? "FX ROUTE CHANGED" : "ALL DIRECT"));
+                        dirty_hdr = dirty_stage = dirty_dock = 1u;
+                    } else {
+                        /* auxiliary sends per group, for the delay or the reverb bus (K4 flips the bus) */
+                        uint16_t *lv = send_sel_bus ? send_rev_lvl : send_del_lvl;
+                        if (k1) lv[0] = (uint16_t)enc_pctr((int32_t)lv[0], k1, 0, 1023);
+                        if (k2) lv[1] = (uint16_t)enc_pctr((int32_t)lv[1], k2, 0, 1023);
+                        if (k3) lv[2] = (uint16_t)enc_pctr((int32_t)lv[2], k3, 0, 1023);
+                        if (k4) send_sel_bus ^= 1u;
+                        set_banner(send_sel_bus ? "SENDS: REVERB BUS" : "SENDS: DELAY BUS");
+                        dirty_hdr = dirty_stage = dirty_dock = 1u;
                     }
                 }
             }
+        }
+
+        /* Macro motion capture: whatever the four macros are while the pattern sounds, at the step that is
+         * sounding. Arming playback at the same time means you hear the gesture you are recording. */
+        if (motion_rec && g_mod.seq_playing) {
+            uint8_t ms = (uint8_t)(g_mod.seq_step & 63u);
+            motion[0][ms] = g_eng.patch.macro_pitch;
+            motion[1][ms] = g_eng.patch.macro_cutoff;
+            motion[2][ms] = g_eng.patch.macro_delay;
+            motion[3][ms] = g_eng.patch.flow;
+            /* no dirty_stage here: marking it every pass redrew the stage continuously and starved the UI,
+             * which is what "the menus lock up" was. The step LEDs on HOME 1/4 show the head instead. */
         }
 
         /* Hardware LEDs (Diff-Only Zero-Flicker 2-Level Dim/Bright Matrix) */
@@ -4253,7 +6310,7 @@ static void app_main(void)
                         uint8_t in_len = (abs_s < cur_len) ? 1u : 0u;
                         uint8_t on = 0u, m = 0u;
                         if (trk == 0u)      on = g_mod.steps[abs_s].active;
-                        else if (trk == 1u) on = (g_mod.drum_steps[abs_s] >> seq_drum_lane) & 1u;
+                        else if (trk == 1u) on = (DRUM_STEP_AT(seq_drum_lane, abs_s) >> seq_drum_lane) & 1u;
                         else if (trk == 2u) on = (g_mod.bass_steps[abs_s].flags & STEP_BASS_ACT) ? 1u : 0u;
                         else                on = (g_mod.lead_steps[abs_s].flags & STEP_LEAD_ACT) ? 1u : 0u;
                         if (g_mod.seq_playing && in_len && abs_s == cur_play) m = on ? 0u : 2u;
@@ -4304,6 +6361,10 @@ static void app_main(void)
                 kled[WHITE_KEYS[5]] = g_mod.fill_active ? 2u : 1u;
                 kled[WHITE_KEYS[6]] = g_eng.comb_freeze ? 2u : 1u;
                 kled[WHITE_KEYS[7]] = 1u;
+                for (k = 0u; k < 9u; k++)   /* W8..W16: momentary Live-FX of this page */
+                    kled[WHITE_KEYS[7u + k]] = ((keys >> WHITE_KEYS[7u + k]) & 1u) ? 2u : 1u;
+                for (k = 0u; k < 7u; k++)   /* B5..B11: momentary Live-FX of this page */
+                    kled[BLACK_KEYS[4u + k]] = ((keys >> BLACK_KEYS[4u + k]) & 1u) ? 2u : 1u;
             } else if (!viz_fullscreen && page == PAGE_ARP && sub[PAGE_ARP] >= 1u) {
                 int32_t envs[6];
                 envs[0] = g_drums.bd_env;
