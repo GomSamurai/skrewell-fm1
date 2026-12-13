@@ -145,25 +145,8 @@ python tools\check_pkg.py build\skrewell-fm1.fwsc --product FM-1_757185
 
 The four macro bars under the header are the live graph of the lanes, and the settings travel with the project.
 
-### Factory demos
+### Verifying the flashed image
 
-Six complete songs, one per genre, written to their real conventions. They live in firmware code, so they
-**never touch your eight project slots**:
-
-| Demo | BPM | The pattern, as it is played |
-|---|---|---|
-| `DARKTECH` | 132 | Four-on-the-floor, offbeat hats, clap on 2 and 4, rolling acid bass with slides and accents, chord stab on the 3 |
-| `DUBTECH` | 125 | Kick 4/4, probabilistic offbeat hats, deep sub and a dub chord swimming in delay |
-| `DNB` | 174 | Kick on 1 and the 3.5, snare on 2 and 4, 16th hats, sub with slides: the classic break |
-| `DUBSTEP` | 140 | Half-time: kick on 1, snare on the 3, sparse hats, long sub notes with slides |
-| `IDM` | 110 | Euclidean broken drums, stuttered 16ths and short bleeps |
-| `MINIMAL` | 124 | Hollow kick, rim, offbeat hats, very long sub, one distant stab |
-
-**How to load one:** `SAVE` -> `W6:DEMOS` -> `K1` selects -> `W6` (or `W16`) loads **and starts playback**.
-`HOME` exits. Loading a demo replaces the current pattern, so save your work first.
-
-The chaotic Skrewell engine is gated and muted inside the demos (drums, bass and lead only), the lead sits
-low as an accent, and there is no drive, fold or crush in any of them.
 Three checks, in order; if any of them disagrees, the image on the unit is not the one you just built:
 
 1. On the unit, open **`GLO 1/7`**: the title shows `v1.8.5`. Any other version means another image.
