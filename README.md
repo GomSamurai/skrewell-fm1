@@ -4,7 +4,7 @@
 
 **Skrewell-FM1** is an open-source (`GPL-3.0-only`) **4-track, 64-step polymetric chaotic groovebox** for the **M-VAVE FM-1** (`FM-1_757185`, v1.8.5), built on the [Dinghy](https://github.com/zvenson/dinghy) / [Felucca](https://github.com/hugelton/Felucca) platform.
 
-Inspired by the chaotic coupled-comb architecture of Native Instruments' *Skrewell / TG-8H* — written from scratch in fixed-point C with **zero samples, zero ROMs, and zero third-party sound assets** — Skrewell-FM1 pairs a 3-voice (6-lever) chaotic synthesizer with an algorithmic 6-voice Drum Kit, Acid/Sub/Reese Bass, 3-Osc Chord/Bell/Pluck Lead, a 5-stage stereo FX rack, momentary live-performance black/white keys, and a **fullscreen 240×240 reactive visualizer**.
+Inspired by the chaotic coupled-comb architecture of Native Instruments' *Skrewell* — written from scratch in fixed-point C with **zero samples, zero ROMs, and zero third-party sound assets** — Skrewell-FM1 pairs a 3-voice (6-lever) chaotic synthesizer with an algorithmic 6-voice Drum Kit, Acid/Sub/Reese Bass, 3-Osc Chord/Bell/Pluck Lead, a 5-stage stereo FX rack, momentary live-performance black/white keys, and a **fullscreen 240×240 reactive visualizer**.
 
 - **Try in Browser (WebAudio Simulator):** [gomsamurai.github.io/skrewell-fm1/web/](https://gomsamurai.github.io/skrewell-fm1/web/)
 - **Quick Reference Cheat Sheet:** [gomsamurai.github.io/skrewell-fm1/docs/cheatsheet.html](https://gomsamurai.github.io/skrewell-fm1/docs/cheatsheet.html)
