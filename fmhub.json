@@ -1,5 +1,5 @@
 {
-  "what": "4-track 64-step polymetric groovebox: 3-voice Skrewell + SHP visual engine (32 presets), 12 drum kits with microtiming, 16+16 Bass & Poly Lead presets, hold-key P-locks & trig conditions, song mode, macro motion rec, 16 combinable live FX, 8 A/B flash projects, and 240x240 visualisers.",
+  "what": "Inspired by Reaktor's chaotic Skrewell, turned into a 4-track polymetric groovebox for the FM-1. Sculpt living feedback drones and geometric XY visuals, then drive them with 12 algorithmic drum kits, acid bass, poly chords, Elektron-style P-locks, motion recording, and 16 combinable live FX.",
   "author": "GoM (T-Brothers)",
   "kinds": ["groove"],
   "play": "https://gomsamurai.github.io/skrewell-fm1/web/",
